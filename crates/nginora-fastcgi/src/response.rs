@@ -264,9 +264,13 @@ pub fn parse_cgi_headers(raw: &[u8]) -> Result<FastCgiResponseHead, FastCgiError
         }
 
         if raw_name.eq_ignore_ascii_case("x-accel-redirect") {
-            if !value.is_empty() {
-                x_accel_redirect = Some(value.to_owned());
+            if x_accel_redirect.is_some() {
+                return Err(FastCgiError::HeaderParse(
+                    "duplicate X-Accel-Redirect header from FastCGI backend".to_owned(),
+                ));
             }
+            validate_x_accel_redirect(value)?;
+            x_accel_redirect = Some(value.to_owned());
             continue;
         }
 
@@ -408,6 +412,95 @@ fn is_hop_by_hop_header(name: &str) -> bool {
         || name.eq_ignore_ascii_case("te")
         || name.eq_ignore_ascii_case("trailer")
         || name.eq_ignore_ascii_case("proxy-connection")
+}
+
+fn validate_x_accel_redirect(value: &str) -> Result<(), FastCgiError> {
+    if value.is_empty() {
+        return Err(FastCgiError::HeaderParse(
+            "empty X-Accel-Redirect header from FastCGI backend".to_owned(),
+        ));
+    }
+    if value
+        .bytes()
+        .any(|b| b <= 0x20 || b == 0x7f || b == b'\\' || b == b'#')
+    {
+        return Err(FastCgiError::HeaderParse(
+            "X-Accel-Redirect header contains disallowed control, whitespace, '\\', or '#' character"
+                .to_owned(),
+        ));
+    }
+
+    if let Some(named) = value.strip_prefix('@') {
+        if named.is_empty() || named.contains('/') || named.contains('?') {
+            return Err(FastCgiError::HeaderParse(
+                "invalid named location target in X-Accel-Redirect header".to_owned(),
+            ));
+        }
+        return Ok(());
+    }
+
+    if !value.starts_with('/') || value.starts_with("//") || value.starts_with("/\\") {
+        return Err(FastCgiError::HeaderParse(
+            "X-Accel-Redirect target must be an internal path starting with single '/' or '@location'"
+                .to_owned(),
+        ));
+    }
+
+    let path_part = value.split('?').next().unwrap_or(value);
+    if path_part.split(['/', '\\']).any(|seg| seg == "..") {
+        return Err(FastCgiError::HeaderParse(
+            "X-Accel-Redirect path contains disallowed '..' traversal segment".to_owned(),
+        ));
+    }
+
+    // Reject percent-encoded traversal (`%2e%2e`), encoded backslashes (`%5c`), or NUL (`%00`).
+    let bytes = path_part.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0_usize;
+    while i < bytes.len() {
+        let Some(&b) = bytes.get(i) else {
+            break;
+        };
+        if b == b'%'
+            && let (Some(&h1), Some(&h2)) = (
+                bytes.get(i.saturating_add(1)),
+                bytes.get(i.saturating_add(2)),
+            )
+            && let (Some(n1), Some(n2)) = (hex_nibble(h1), hex_nibble(h2))
+        {
+            let dec = (n1 << 4) | n2;
+            if dec == 0 || dec == b'\\' {
+                return Err(FastCgiError::HeaderParse(
+                    "X-Accel-Redirect path contains disallowed encoded NUL or backslash".to_owned(),
+                ));
+            }
+            decoded.push(dec);
+            i = i.saturating_add(3);
+            continue;
+        }
+        decoded.push(b);
+        i = i.saturating_add(1);
+    }
+
+    let decoded_str = String::from_utf8_lossy(&decoded);
+    if decoded_str.starts_with("//") || decoded_str.split(['/', '\\']).any(|seg| seg == "..") {
+        return Err(FastCgiError::HeaderParse(
+            "X-Accel-Redirect decoded path contains disallowed traversal or scheme-relative prefix"
+                .to_owned(),
+        ));
+    }
+
+    Ok(())
+}
+
+#[inline]
+const fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
 }
 
 /// Parses a CGI `Status:` header value such as `"404 Not Found"` or `"201"`.

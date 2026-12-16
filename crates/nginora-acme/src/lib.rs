@@ -29,15 +29,17 @@ pub use challenge::{
 };
 pub use client::{
     AcmeHttpClientFactory, AcmeOrderClient, ExternalAccountBindingConfig, InstantAcmeClient,
-    MockAcmeCaClient, base64url_no_pad, sha256_pure, sign_mock_certificate_chain,
+    MockAcmeCaClient, base64url_no_pad, resolve_and_validate_acme_directory_url, sha256_pure,
+    sign_mock_certificate_chain, validate_acme_directory_url,
 };
 pub use dns::{
     AwsSigV4Credentials, AwsSigV4SigningParams, BoxFuture, CloudflareDnsProvider, Dns01Provider,
     Dns01ProviderConfig, DnsHttpRequest, DnsHttpResponse, DnsHttpTransport, InMemoryDns01Provider,
-    Route53DnsProvider, SignedSigV4Headers, WebhookDnsPayload, WebhookDnsProvider,
-    build_dns01_provider, build_dns01_provider_with_env, dns01_record_fqdn, escape_xml_text,
-    format_aws_amz_date, sign_aws_sigv4_request, validate_acme_record_fqdn,
-    validate_dns_provider_https_url, validate_dns_provider_id, validate_dns01_txt_value,
+    PinnedReqwestDnsHttpTransport, Route53DnsProvider, SignedSigV4Headers, WebhookDnsPayload,
+    WebhookDnsProvider, build_dns01_provider, build_dns01_provider_with_env, dns01_record_fqdn,
+    escape_xml_text, format_aws_amz_date, resolve_and_validate_dns_url, sign_aws_sigv4_request,
+    validate_acme_record_fqdn, validate_dns_provider_https_url, validate_dns_provider_id,
+    validate_dns01_txt_value, validate_resolved_ssrf_addrs,
 };
 pub use error::AcmeError;
 pub use manager::{

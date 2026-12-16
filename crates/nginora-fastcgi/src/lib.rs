@@ -20,7 +20,8 @@ pub mod response;
 pub mod transport;
 
 pub use client::{
-    AsyncReadBody, FastCgiBodyStream, FastCgiClient, FastCgiRequestOptions, FastCgiResponseStream,
+    AsyncReadBody, DEFAULT_MAX_BUFFERED_BODY_BYTES, FastCgiBodyStream, FastCgiClient,
+    FastCgiRequestOptions, FastCgiResponseStream,
 };
 pub use error::FastCgiError;
 pub use nginora_config::FastCgiConfig;

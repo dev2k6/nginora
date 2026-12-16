@@ -15,7 +15,7 @@
 use std::any::Any;
 #[cfg(feature = "cache")]
 use std::collections::HashMap;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 #[cfg(feature = "cache")]
 use std::io::{Read, Seek, SeekFrom, Write};
 #[cfg(feature = "cache")]
@@ -58,6 +58,10 @@ use sha2::{Digest as Sha2Digest, Sha256};
 
 /// Maximum tracked raw keys / per-key purge epochs per cache zone before generation rollover.
 pub const MAX_TRACKED_CACHE_KEYS: usize = 65_536;
+/// Number of lock-free `ArcSwap` shards partitioning [`ZoneKeyShard`] (`65_536 / 512 = 128` keys/shard)
+/// so RCU writes stay O(1) instead of cloning 65k entries per insert.
+const KEY_INDEX_SHARDS: usize = 512;
+const SHARD_MAX_TRACKED_KEYS: usize = MAX_TRACKED_CACHE_KEYS / KEY_INDEX_SHARDS;
 
 /// Number of independent LRU shards in `pingora_cache::eviction::lru::Manager`.
 pub const CACHE_LRU_SHARDS: usize = 16;
@@ -972,6 +976,38 @@ fn read_disk_header_sync(path: &Path) -> Result<ParsedDiskHeader, ()> {
 }
 
 #[cfg(feature = "cache")]
+static CACHE_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[cfg(feature = "cache")]
+fn set_private_dir_mode(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+#[cfg(feature = "cache")]
+fn random_cache_nonce_u64() -> u64 {
+    let mut bytes = [0_u8; 8];
+    #[cfg(feature = "tls-openssl")]
+    if openssl::rand::rand_bytes(&mut bytes).is_ok() {
+        return u64::from_le_bytes(bytes);
+    }
+    #[cfg(unix)]
+    {
+        if let Ok(mut f) = std::fs::File::open("/dev/urandom")
+            && f.read_exact(&mut bytes).is_ok()
+        {
+            return u64::from_le_bytes(bytes);
+        }
+    }
+    CACHE_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+}
+
+#[cfg(feature = "cache")]
 fn atomic_write_disk_file_sync(
     final_path: &Path,
     entry_id: u64,
@@ -983,24 +1019,45 @@ fn atomic_write_disk_file_sync(
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "cache path has no parent")
     })?;
     std::fs::create_dir_all(parent)?;
+    set_private_dir_mode(parent);
+    if let Some(grand) = parent.parent() {
+        set_private_dir_mode(grand);
+    }
     let fname = final_path
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("entry.cache");
-    let tmp_path = parent.join(format!(".{fname}.{entry_id}.tmp"));
+    let seq = CACHE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nonce = random_cache_nonce_u64();
+    let tmp_path = parent.join(format!(
+        ".{fname}.{entry_id}.{}.{seq}.{nonce:016x}.tmp",
+        std::process::id()
+    ));
     let hdr = encode_disk_cache_header(entry_id, internal.len(), header.len(), body.len())
         .ok_or_else(|| {
             std::io::Error::new(std::io::ErrorKind::InvalidInput, "metadata exceeds u32")
         })?;
 
     let write_res: std::io::Result<u64> = (|| {
-        let mut f = std::fs::File::create(&tmp_path)?;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp_path)?;
         f.write_all(&hdr)?;
         f.write_all(internal)?;
         f.write_all(header)?;
         f.write_all(body)?;
         f.sync_data()?;
         drop(f);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
+        }
         std::fs::rename(&tmp_path, final_path)?;
         Ok((DISK_CACHE_HEADER_LEN + internal.len() + header.len() + body.len()) as u64)
     })();
@@ -1183,9 +1240,43 @@ struct HybridMissHandler {
 }
 
 #[cfg(feature = "cache")]
+const MAX_DEFAULT_DISK_CACHE_ENTRY_BYTES: usize = 256 * 1024 * 1024;
+
+#[cfg(feature = "cache")]
 #[async_trait]
 impl HandleMiss for HybridMissHandler {
     async fn write_body(&mut self, data: Bytes, _eof: bool) -> PingoraResult<()> {
+        let meta_len = self
+            .meta_bytes
+            .0
+            .len()
+            .saturating_add(self.meta_bytes.1.len());
+        let max_entry_total = if self.storage.disk_root.is_some() {
+            self.storage.max_disk_size.map_or_else(
+                || {
+                    self.storage
+                        .memory_limit
+                        .max(MAX_DEFAULT_DISK_CACHE_ENTRY_BYTES)
+                },
+                |cap| {
+                    usize::try_from(cap)
+                        .unwrap_or(usize::MAX)
+                        .max(self.storage.memory_limit)
+                        .min(MAX_DEFAULT_DISK_CACHE_ENTRY_BYTES)
+                },
+            )
+        } else {
+            self.storage.memory_limit
+        };
+        let total_with_chunk = meta_len
+            .saturating_add(self.body.len())
+            .saturating_add(data.len());
+        if total_with_chunk > max_entry_total {
+            return Err(Error::explain(
+                ErrorType::Custom("CacheEntryTooLarge"),
+                "cached response exceeded cache zone entry size ceiling",
+            ));
+        }
         self.body.extend_from_slice(&data);
         Ok(())
     }
@@ -1697,15 +1788,49 @@ impl Storage for HybridCacheStorage {
     }
 }
 
+fn cache_key_shard_index(raw_key: &str) -> usize {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for &b in raw_key.as_bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    ((hash ^ (hash >> 16)) as usize) & (KEY_INDEX_SHARDS - 1)
+}
+
 #[derive(Debug, Clone, Default)]
-struct ZoneKeyIndex {
-    /// Currently admitted raw keys (for prefix purge enumeration).
-    tracked_keys: BTreeSet<String>,
+struct ZoneKeyShard {
+    /// Currently admitted raw keys in this shard (for prefix purge enumeration).
+    tracked_keys: BTreeSet<Arc<str>>,
+    /// FIFO insertion order for bounded rotation at [`SHARD_MAX_TRACKED_KEYS`] (`NGN-AUDIT-047`).
+    key_order: VecDeque<Arc<str>>,
     /// Monotonic per-key invalidation epochs (`raw_key -> epoch`) incremented on exact/prefix purge.
-    key_epochs: BTreeMap<String, u64>,
+    key_epochs: BTreeMap<Arc<str>, u64>,
     /// Admitted `([u8; 16] combined_bin, String combined_hex)` per raw key for L1/L2 deletion.
     #[cfg(feature = "cache")]
-    admitted_hashes: BTreeMap<String, Vec<([u8; 16], String)>>,
+    admitted_hashes: BTreeMap<Arc<str>, Vec<([u8; 16], String)>>,
+    /// Recorded RFC 9111 `Vary` header names per raw key for buffered lookup (`NGN-AUDIT-020`).
+    #[cfg(feature = "cache")]
+    vary_headers: BTreeMap<Arc<str>, Vec<String>>,
+}
+
+impl ZoneKeyShard {
+    fn evict_oldest_if_full(&mut self, incoming_key: &str) {
+        if self.tracked_keys.contains(incoming_key) {
+            return;
+        }
+        while self.tracked_keys.len() >= SHARD_MAX_TRACKED_KEYS {
+            let Some(oldest) = self.key_order.pop_front() else {
+                break;
+            };
+            if self.tracked_keys.remove(oldest.as_ref()) {
+                #[cfg(feature = "cache")]
+                {
+                    self.admitted_hashes.remove(oldest.as_ref());
+                    self.vary_headers.remove(oldest.as_ref());
+                }
+            }
+        }
+    }
 }
 
 /// Live runtime state of a single named `cache_zone` / `proxy_cache_path`.
@@ -1716,8 +1841,8 @@ pub struct CacheZoneRuntime {
     pub config: CacheZoneConfig,
     /// Generation epoch incremented on zone-wide purge (or epoch table rollover).
     generation: AtomicU64,
-    /// Lock-free RCU-updated key tracking & per-key invalidation epochs (`NGN-SEC-003`).
-    key_index: ArcSwap<ZoneKeyIndex>,
+    /// Sharded lock-free RCU-updated key tracking & per-key invalidation epochs (`NGN-SEC-003`).
+    key_shards: Box<[ArcSwap<ZoneKeyShard>]>,
     #[cfg(feature = "cache")]
     pub(crate) storage: &'static HybridCacheStorage,
     #[cfg(feature = "cache")]
@@ -1769,11 +1894,16 @@ impl CacheZoneRuntime {
             None
         };
 
+        let key_shards: Box<[ArcSwap<ZoneKeyShard>]> = (0..KEY_INDEX_SHARDS)
+            .map(|_| ArcSwap::from_pointee(ZoneKeyShard::default()))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+
         Self {
             name: cfg.name.clone(),
             config: cfg,
             generation: AtomicU64::new(1),
-            key_index: ArcSwap::from_pointee(ZoneKeyIndex::default()),
+            key_shards,
             #[cfg(feature = "cache")]
             storage,
             #[cfg(feature = "cache")]
@@ -1846,16 +1976,41 @@ impl CacheZoneRuntime {
         &self,
         raw_key: &str,
     ) -> Option<(pingora_http::ResponseHeader, Vec<Bytes>)> {
+        let empty = http::HeaderMap::new();
+        self.lookup_buffered_with_req(raw_key, &empty).await
+    }
+
+    /// Looks up a fresh cached response enforcing RFC 9111 `Authorization` isolation and `Vary`
+    /// variance key matching (`NGN-AUDIT-020`).
+    #[cfg(feature = "cache")]
+    pub async fn lookup_buffered_with_req(
+        &self,
+        raw_key: &str,
+        req_headers: &http::HeaderMap,
+    ) -> Option<(pingora_http::ResponseHeader, Vec<Bytes>)> {
+        if req_headers.contains_key(http::header::AUTHORIZATION) {
+            return None;
+        }
         if self.is_key_purged(raw_key) {
             return None;
         }
-        let ck = self.build_cache_key(raw_key);
+        let mut ck = self.build_cache_key(raw_key);
+        if let Some(vary_names) = self
+            .shard_for(raw_key)
+            .and_then(|shard| shard.load().vary_headers.get(raw_key).cloned())
+            && let Some(vh) = compute_vary_hash_from_names(&vary_names, req_headers)
+        {
+            ck.set_variance_key(vh);
+        }
         let span = pingora_cache::trace::Span::inactive().handle();
         let (meta, mut hit) = self.storage.lookup(&ck, &span).await.ok()??;
         if meta.fresh_until() <= SystemTime::now() {
             return None;
         }
         let resp = meta.response_header().clone();
+        if !is_rfc9111_response_cacheable(&resp) {
+            return None;
+        }
         let mut chunks = Vec::new();
         loop {
             match hit.read_body().await {
@@ -1876,7 +2031,39 @@ impl CacheZoneRuntime {
         chunks: &[Bytes],
         ttl: Duration,
     ) {
-        let ck = self.build_cache_key(raw_key);
+        let empty = http::HeaderMap::new();
+        self.store_buffered_with_req(raw_key, &empty, resp, chunks, ttl)
+            .await;
+    }
+
+    /// Stores a buffered response enforcing RFC 9111 response cacheability, `Authorization`
+    /// bypass unless `Cache-Control: public`, and `Vary` secondary key hashing (`NGN-AUDIT-020`).
+    #[cfg(feature = "cache")]
+    pub async fn store_buffered_with_req(
+        &self,
+        raw_key: &str,
+        req_headers: &http::HeaderMap,
+        resp: &pingora_http::ResponseHeader,
+        chunks: &[Bytes],
+        ttl: Duration,
+    ) {
+        if !is_rfc9111_response_cacheable(resp) {
+            return;
+        }
+        if req_headers.contains_key(http::header::AUTHORIZATION)
+            && !response_has_cache_control_public(resp)
+        {
+            return;
+        }
+
+        let mut ck = self.build_cache_key(raw_key);
+        let vary_names = extract_vary_header_names(&resp.headers);
+        if !vary_names.is_empty()
+            && let Some(vh) = compute_vary_hash_from_names(&vary_names, req_headers)
+        {
+            ck.set_variance_key(vh);
+        }
+
         let now = SystemTime::now();
         let meta = pingora_cache::CacheMeta::new(now + ttl, now, 0, 0, resp.clone());
         let span = pingora_cache::trace::Span::inactive().handle();
@@ -1909,7 +2096,7 @@ impl CacheZoneRuntime {
                 .purge(PurgeTarget::Exact(&ev), PurgeType::Eviction, &span)
                 .await;
         }
-        self.record_admitted_cache_key(raw_key, &ck);
+        self.record_admitted_cache_key_with_vary(raw_key, &ck, &vary_names);
     }
 
     /// Current cache generation counter.
@@ -1918,10 +2105,23 @@ impl CacheZoneRuntime {
         self.generation.load(Ordering::Acquire)
     }
 
+    fn shard_for(&self, raw_key: &str) -> Option<&ArcSwap<ZoneKeyShard>> {
+        self.key_shards.get(cache_key_shard_index(raw_key))
+    }
+
+    fn reset_all_shards(&self) {
+        for shard in &self.key_shards {
+            shard.store(Arc::new(ZoneKeyShard::default()));
+        }
+    }
+
     /// Current per-key invalidation epoch for `raw_key` (`0` if never individually purged in this generation).
     #[must_use]
     pub fn key_epoch(&self, raw_key: &str) -> u64 {
-        let guard = self.key_index.load();
+        let Some(shard) = self.shard_for(raw_key) else {
+            return 0;
+        };
+        let guard = shard.load();
         if guard.key_epochs.is_empty() {
             return 0;
         }
@@ -1931,24 +2131,40 @@ impl CacheZoneRuntime {
     /// Returns `true` if `raw_key` was purged in the current generation and has not yet been re-admitted.
     #[must_use]
     pub fn is_key_purged(&self, raw_key: &str) -> bool {
-        let guard = self.key_index.load();
+        let Some(shard) = self.shard_for(raw_key) else {
+            return false;
+        };
+        let guard = shard.load();
         guard.key_epochs.contains_key(raw_key) && !guard.tracked_keys.contains(raw_key)
     }
 
-    /// Registers `raw_key` on admission (bounded to [`MAX_TRACKED_CACHE_KEYS`] entries via race-free
-    /// `ArcSwap::rcu` to guarantee bounded RAM).
+    /// Registers `raw_key` on admission (bounded to [`MAX_TRACKED_CACHE_KEYS`] total entries across
+    /// sharded `ArcSwap::rcu` buckets to guarantee O(1) inserts and bounded RAM).
     pub fn record_admitted_key(&self, raw_key: &str) {
+        let Some(shard) = self.shard_for(raw_key) else {
+            return;
+        };
         #[cfg(feature = "cache")]
         let default_pair = {
             let ck = self.build_cache_key(raw_key);
             (ck.combined_bin(), ck.combined())
         };
-        #[cfg(not(feature = "cache"))]
-        if self.key_index.load().tracked_keys.contains(raw_key) {
-            return;
+        {
+            let cur = shard.load();
+            #[cfg(feature = "cache")]
+            let already_has_pair = cur
+                .admitted_hashes
+                .get(raw_key)
+                .is_some_and(|v| v.contains(&default_pair));
+            #[cfg(not(feature = "cache"))]
+            let already_has_pair = true;
+            if cur.tracked_keys.contains(raw_key) && already_has_pair {
+                return;
+            }
         }
 
-        self.key_index.rcu(|current| {
+        let key_arc: Arc<str> = Arc::from(raw_key);
+        shard.rcu(|current| {
             #[cfg(feature = "cache")]
             let already_has_pair = current
                 .admitted_hashes
@@ -1960,16 +2176,17 @@ impl CacheZoneRuntime {
             if current.tracked_keys.contains(raw_key) && already_has_pair {
                 return Arc::clone(current);
             }
-            if !current.tracked_keys.contains(raw_key)
-                && current.tracked_keys.len() >= MAX_TRACKED_CACHE_KEYS
-            {
-                return Arc::clone(current);
-            }
             let mut next = (**current).clone();
-            next.tracked_keys.insert(raw_key.to_owned());
+            next.evict_oldest_if_full(raw_key);
+            if next.tracked_keys.insert(Arc::clone(&key_arc)) {
+                next.key_order.push_back(Arc::clone(&key_arc));
+            }
             #[cfg(feature = "cache")]
             {
-                let list = next.admitted_hashes.entry(raw_key.to_owned()).or_default();
+                let list = next
+                    .admitted_hashes
+                    .entry(Arc::clone(&key_arc))
+                    .or_default();
                 if !list.contains(&default_pair) && list.len() < 32 {
                     list.push(default_pair.clone());
                 }
@@ -1982,32 +2199,73 @@ impl CacheZoneRuntime {
     /// so subsequent `purge` calls delete the underlying L1/L2 entries for all variants.
     #[cfg(feature = "cache")]
     pub fn record_admitted_cache_key(&self, raw_key: &str, cache_key: &CacheKey) {
+        self.record_admitted_cache_key_with_vary(raw_key, cache_key, &[]);
+    }
+
+    #[cfg(feature = "cache")]
+    fn record_admitted_cache_key_with_vary(
+        &self,
+        raw_key: &str,
+        cache_key: &CacheKey,
+        vary_names: &[String],
+    ) {
+        let Some(shard) = self.shard_for(raw_key) else {
+            return;
+        };
         let pair = (cache_key.combined_bin(), cache_key.combined());
         let default_ck = self.build_cache_key(raw_key);
         let default_pair = (default_ck.combined_bin(), default_ck.combined());
 
-        self.key_index.rcu(|current| {
+        {
+            let cur = shard.load();
+            let has_both = cur.tracked_keys.contains(raw_key)
+                && cur
+                    .admitted_hashes
+                    .get(raw_key)
+                    .is_some_and(|v| v.contains(&pair) && v.contains(&default_pair));
+            let same_vary = vary_names.is_empty()
+                || cur
+                    .vary_headers
+                    .get(raw_key)
+                    .is_some_and(|existing| existing == vary_names);
+            if has_both && same_vary {
+                return;
+            }
+        }
+
+        let key_arc: Arc<str> = Arc::from(raw_key);
+        shard.rcu(|current| {
             let has_both = current.tracked_keys.contains(raw_key)
                 && current
                     .admitted_hashes
                     .get(raw_key)
                     .is_some_and(|v| v.contains(&pair) && v.contains(&default_pair));
-            if has_both {
-                return Arc::clone(current);
-            }
-            if !current.tracked_keys.contains(raw_key)
-                && current.tracked_keys.len() >= MAX_TRACKED_CACHE_KEYS
-            {
+            let same_vary = vary_names.is_empty()
+                || current
+                    .vary_headers
+                    .get(raw_key)
+                    .is_some_and(|existing| existing == vary_names);
+            if has_both && same_vary {
                 return Arc::clone(current);
             }
             let mut next = (**current).clone();
-            next.tracked_keys.insert(raw_key.to_owned());
-            let list = next.admitted_hashes.entry(raw_key.to_owned()).or_default();
+            next.evict_oldest_if_full(raw_key);
+            if next.tracked_keys.insert(Arc::clone(&key_arc)) {
+                next.key_order.push_back(Arc::clone(&key_arc));
+            }
+            let list = next
+                .admitted_hashes
+                .entry(Arc::clone(&key_arc))
+                .or_default();
             if !list.contains(&default_pair) && list.len() < 32 {
                 list.push(default_pair.clone());
             }
             if !list.contains(&pair) && list.len() < 32 {
                 list.push(pair.clone());
+            }
+            if !vary_names.is_empty() {
+                next.vary_headers
+                    .insert(Arc::clone(&key_arc), vary_names.to_vec());
             }
             Arc::new(next)
         });
@@ -2020,9 +2278,13 @@ impl CacheZoneRuntime {
         prefix: Option<&str>,
     ) -> (u64, Vec<PathBuf>) {
         if exact_key.is_none() && prefix.is_none() {
-            let count = self.key_index.load().tracked_keys.len() as u64;
+            let count: u64 = self
+                .key_shards
+                .iter()
+                .map(|s| s.load().tracked_keys.len() as u64)
+                .sum();
             self.generation.fetch_add(1, Ordering::AcqRel);
-            self.key_index.store(Arc::new(ZoneKeyIndex::default()));
+            self.reset_all_shards();
             let disk_paths = self.storage.flush_all_and_collect_disk_paths();
             return (count.max(1), disk_paths);
         }
@@ -2036,79 +2298,107 @@ impl CacheZoneRuntime {
             let ck = self.build_cache_key(k);
             pairs_to_delete.push((ck.combined_bin(), ck.combined()));
             compacts_for_eviction.push(ck.to_compact());
-        }
-
-        self.key_index.rcu(|current| {
-            purged_count = 0;
-            overflow_flush = false;
-            let mut next = (**current).clone();
-
-            if let Some(k) = exact_key {
-                if let Some(list) = next.admitted_hashes.remove(k) {
-                    for pair in list {
-                        if !pairs_to_delete.contains(&pair) {
-                            pairs_to_delete.push(pair);
-                        }
-                    }
-                }
-                if !next.key_epochs.contains_key(k)
-                    && next.key_epochs.len() >= MAX_TRACKED_CACHE_KEYS
-                {
-                    overflow_flush = true;
-                    purged_count = 1;
-                    return Arc::new(ZoneKeyIndex::default());
-                }
-                next.tracked_keys.remove(k);
-                let entry = next.key_epochs.entry(k.to_owned()).or_insert(0);
-                *entry = entry.saturating_add(1);
-                purged_count = 1;
-                return Arc::new(next);
-            }
-
-            if let Some(pfx) = prefix {
-                let matched: Vec<String> = next
-                    .tracked_keys
-                    .iter()
-                    .filter(|k| k.starts_with(pfx))
-                    .cloned()
-                    .collect();
-                if matched.is_empty() {
-                    return Arc::clone(current);
-                }
-                for k in &matched {
-                    let ck = self.build_cache_key(k);
-                    let default_pair = (ck.combined_bin(), ck.combined());
-                    if !pairs_to_delete.contains(&default_pair) {
-                        pairs_to_delete.push(default_pair);
-                    }
-                    compacts_for_eviction.push(ck.to_compact());
+            if let Some(shard) = self.shard_for(k) {
+                let key_arc: Arc<str> = Arc::from(k);
+                let mut shard_pairs = Vec::new();
+                shard.rcu(|current| {
+                    purged_count = 0;
+                    overflow_flush = false;
+                    shard_pairs.clear();
+                    let mut next = (**current).clone();
                     if let Some(list) = next.admitted_hashes.remove(k) {
-                        for pair in list {
-                            if !pairs_to_delete.contains(&pair) {
-                                pairs_to_delete.push(pair);
-                            }
-                        }
+                        shard_pairs.extend(list);
                     }
-                }
-                for k in &matched {
                     if !next.key_epochs.contains_key(k)
-                        && next.key_epochs.len() >= MAX_TRACKED_CACHE_KEYS
+                        && next.key_epochs.len() >= SHARD_MAX_TRACKED_KEYS
                     {
                         overflow_flush = true;
-                        purged_count = matched.len() as u64;
-                        return Arc::new(ZoneKeyIndex::default());
+                        purged_count = 1;
+                        return Arc::new(ZoneKeyShard::default());
                     }
                     next.tracked_keys.remove(k);
-                    let entry = next.key_epochs.entry(k.clone()).or_insert(0);
+                    next.vary_headers.remove(k);
+                    let entry = next.key_epochs.entry(Arc::clone(&key_arc)).or_insert(0);
                     *entry = entry.saturating_add(1);
+                    purged_count = 1;
+                    Arc::new(next)
+                });
+                for pair in shard_pairs {
+                    if !pairs_to_delete.contains(&pair) {
+                        pairs_to_delete.push(pair);
+                    }
                 }
-                purged_count = matched.len() as u64;
-                return Arc::new(next);
             }
+        } else if let Some(pfx) = prefix {
+            for shard in &self.key_shards {
+                if !shard
+                    .load()
+                    .tracked_keys
+                    .iter()
+                    .any(|k| k.as_ref().starts_with(pfx))
+                {
+                    continue;
+                }
+                let mut shard_matched = 0_u64;
+                let mut shard_overflow = false;
+                let mut shard_pairs: Vec<([u8; 16], String)> = Vec::new();
+                let mut shard_compacts: Vec<CompactCacheKey> = Vec::new();
+                shard.rcu(|current| {
+                    shard_matched = 0;
+                    shard_overflow = false;
+                    shard_pairs.clear();
+                    shard_compacts.clear();
+                    let matched: Vec<Arc<str>> = current
+                        .tracked_keys
+                        .iter()
+                        .filter(|k| k.as_ref().starts_with(pfx))
+                        .cloned()
+                        .collect();
+                    if matched.is_empty() {
+                        return Arc::clone(current);
+                    }
+                    let mut next = (**current).clone();
+                    for k in &matched {
+                        let ck = self.build_cache_key(k.as_ref());
+                        shard_pairs.push((ck.combined_bin(), ck.combined()));
+                        shard_compacts.push(ck.to_compact());
+                        if let Some(list) = next.admitted_hashes.remove(k.as_ref()) {
+                            shard_pairs.extend(list);
+                        }
+                    }
+                    for k in &matched {
+                        if !next.key_epochs.contains_key(k.as_ref())
+                            && next.key_epochs.len() >= SHARD_MAX_TRACKED_KEYS
+                        {
+                            shard_overflow = true;
+                            shard_matched = matched.len() as u64;
+                            return Arc::new(ZoneKeyShard::default());
+                        }
+                        next.tracked_keys.remove(k.as_ref());
+                        next.vary_headers.remove(k.as_ref());
+                        let entry = next.key_epochs.entry(Arc::clone(k)).or_insert(0);
+                        *entry = entry.saturating_add(1);
+                    }
+                    shard_matched = matched.len() as u64;
+                    Arc::new(next)
+                });
+                purged_count = purged_count.saturating_add(shard_matched);
+                for pair in shard_pairs {
+                    if !pairs_to_delete.contains(&pair) {
+                        pairs_to_delete.push(pair);
+                    }
+                }
+                compacts_for_eviction.extend(shard_compacts);
+                if shard_overflow {
+                    overflow_flush = true;
+                    break;
+                }
+            }
+        }
 
-            Arc::clone(current)
-        });
-
+        if overflow_flush {
+            self.reset_all_shards();
+        }
         for compact in compacts_for_eviction {
             self.eviction.remove(CacheEntryKeyRef::KeyOnly(&compact));
         }
@@ -2125,65 +2415,90 @@ impl CacheZoneRuntime {
     #[cfg(not(feature = "cache"))]
     fn prepare_purge_only(&self, exact_key: Option<&str>, prefix: Option<&str>) -> u64 {
         if exact_key.is_none() && prefix.is_none() {
-            let count = self.key_index.load().tracked_keys.len() as u64;
+            let count: u64 = self
+                .key_shards
+                .iter()
+                .map(|s| s.load().tracked_keys.len() as u64)
+                .sum();
             self.generation.fetch_add(1, Ordering::AcqRel);
-            self.key_index.store(Arc::new(ZoneKeyIndex::default()));
+            self.reset_all_shards();
             return count.max(1);
         }
 
         let mut purged_count = 0_u64;
         let mut overflow_flush = false;
 
-        self.key_index.rcu(|current| {
-            purged_count = 0;
-            overflow_flush = false;
-            let mut next = (**current).clone();
-
-            if let Some(k) = exact_key {
-                if !next.key_epochs.contains_key(k)
-                    && next.key_epochs.len() >= MAX_TRACKED_CACHE_KEYS
-                {
-                    overflow_flush = true;
-                    purged_count = 1;
-                    return Arc::new(ZoneKeyIndex::default());
-                }
-                next.tracked_keys.remove(k);
-                let entry = next.key_epochs.entry(k.to_owned()).or_insert(0);
-                *entry = entry.saturating_add(1);
-                purged_count = 1;
-                return Arc::new(next);
-            }
-
-            if let Some(pfx) = prefix {
-                let matched: Vec<String> = next
-                    .tracked_keys
-                    .iter()
-                    .filter(|k| k.starts_with(pfx))
-                    .cloned()
-                    .collect();
-                if matched.is_empty() {
-                    return Arc::clone(current);
-                }
-                for k in &matched {
+        if let Some(k) = exact_key {
+            if let Some(shard) = self.shard_for(k) {
+                let key_arc: Arc<str> = Arc::from(k);
+                shard.rcu(|current| {
+                    purged_count = 0;
+                    overflow_flush = false;
+                    let mut next = (**current).clone();
                     if !next.key_epochs.contains_key(k)
-                        && next.key_epochs.len() >= MAX_TRACKED_CACHE_KEYS
+                        && next.key_epochs.len() >= SHARD_MAX_TRACKED_KEYS
                     {
                         overflow_flush = true;
-                        purged_count = matched.len() as u64;
-                        return Arc::new(ZoneKeyIndex::default());
+                        purged_count = 1;
+                        return Arc::new(ZoneKeyShard::default());
                     }
                     next.tracked_keys.remove(k);
-                    let entry = next.key_epochs.entry(k.clone()).or_insert(0);
+                    let entry = next.key_epochs.entry(Arc::clone(&key_arc)).or_insert(0);
                     *entry = entry.saturating_add(1);
-                }
-                purged_count = matched.len() as u64;
-                return Arc::new(next);
+                    purged_count = 1;
+                    Arc::new(next)
+                });
             }
-
-            Arc::clone(current)
-        });
+        } else if let Some(pfx) = prefix {
+            for shard in &self.key_shards {
+                if !shard
+                    .load()
+                    .tracked_keys
+                    .iter()
+                    .any(|k| k.as_ref().starts_with(pfx))
+                {
+                    continue;
+                }
+                let mut shard_matched = 0_u64;
+                let mut shard_overflow = false;
+                shard.rcu(|current| {
+                    shard_matched = 0;
+                    shard_overflow = false;
+                    let matched: Vec<Arc<str>> = current
+                        .tracked_keys
+                        .iter()
+                        .filter(|k| k.as_ref().starts_with(pfx))
+                        .cloned()
+                        .collect();
+                    if matched.is_empty() {
+                        return Arc::clone(current);
+                    }
+                    let mut next = (**current).clone();
+                    for k in &matched {
+                        if !next.key_epochs.contains_key(k.as_ref())
+                            && next.key_epochs.len() >= SHARD_MAX_TRACKED_KEYS
+                        {
+                            shard_overflow = true;
+                            shard_matched = matched.len() as u64;
+                            return Arc::new(ZoneKeyShard::default());
+                        }
+                        next.tracked_keys.remove(k.as_ref());
+                        let entry = next.key_epochs.entry(Arc::clone(k)).or_insert(0);
+                        *entry = entry.saturating_add(1);
+                    }
+                    shard_matched = matched.len() as u64;
+                    Arc::new(next)
+                });
+                purged_count = purged_count.saturating_add(shard_matched);
+                if shard_overflow {
+                    overflow_flush = true;
+                    break;
+                }
+            }
+        }
 
         if overflow_flush {
+            self.reset_all_shards();
             self.generation.fetch_add(1, Ordering::AcqRel);
         }
         purged_count
@@ -2463,6 +2778,56 @@ pub fn compute_vary_hash(
             combined.extend_from_slice(val.as_bytes());
         }
         builder.add_owned_name_value(hdr_name, combined);
+    }
+    builder.finalize()
+}
+
+#[cfg(feature = "cache")]
+fn response_has_cache_control_public(resp: &ResponseHeader) -> bool {
+    resp.headers.get_all(header::CACHE_CONTROL).iter().any(|v| {
+        v.to_str().is_ok_and(|s| {
+            s.split(',')
+                .any(|tok| tok.trim().eq_ignore_ascii_case("public"))
+        })
+    })
+}
+
+#[cfg(feature = "cache")]
+fn extract_vary_header_names(resp_headers: &http::HeaderMap) -> Vec<String> {
+    let mut vary_names = BTreeSet::new();
+    for vary_val in resp_headers.get_all(header::VARY) {
+        if let Ok(vary_str) = vary_val.to_str() {
+            for tok in vary_str.split(',') {
+                let trimmed = tok.trim();
+                if !trimmed.is_empty() && trimmed != "*" {
+                    vary_names.insert(trimmed.to_ascii_lowercase());
+                }
+            }
+        }
+    }
+    vary_names.into_iter().collect()
+}
+
+#[cfg(feature = "cache")]
+fn compute_vary_hash_from_names(
+    vary_names: &[String],
+    req_headers: &http::HeaderMap,
+) -> Option<pingora_cache::key::HashBinary> {
+    if vary_names.is_empty() {
+        return None;
+    }
+    let mut builder = pingora_cache::VarianceBuilder::new();
+    for hdr_name in vary_names {
+        let mut combined = Vec::new();
+        let mut first = true;
+        for val in req_headers.get_all(hdr_name.as_str()) {
+            if !first {
+                combined.push(0x1f);
+            }
+            first = false;
+            combined.extend_from_slice(val.as_bytes());
+        }
+        builder.add_owned_name_value(hdr_name.clone(), combined);
     }
     builder.finalize()
 }

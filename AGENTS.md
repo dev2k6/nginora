@@ -50,7 +50,7 @@ Follow strict acyclic layering. Lower crates MUST NOT depend on higher crates.
 
 ```text
 nginora/
-├── Cargo.toml                     # Workspace root, Rust MSRV 1.85+, Edition 2024
+├── Cargo.toml                     # Workspace root, Rust MSRV 1.88+, Edition 2024
 ├── crates/
 │   ├── nginora-ast/               # Layer 0: Lexer, recursive-descent parser, spanned AST, .conf formatter
 │   ├── nginora-config/            # Layer 1: Include/glob resolver, validator/linter, serde IR, ConfigDiff, RuntimeOverlay
@@ -191,3 +191,15 @@ Before modifying any subsystem, read its canonical spec first:
 | `systemd`, Docker, K8s, metrics, SRE runbooks, migration | [docs/OPERATIONS_AND_DEPLOYMENT.md](docs/OPERATIONS_AND_DEPLOYMENT.md) |
 | Build commands, feature profiles, packaging, release & hotfix | [docs/BUILD_AND_RELEASE.md](docs/BUILD_AND_RELEASE.md) |
 | Milestones & phased execution order | [docs/ROADMAP.md](docs/ROADMAP.md) |
+
+---
+
+## 9. Disk Space & Build Artifact Hygiene
+
+Cargo `target/` directories (especially `target/debug/` and `/private/tmp/nginora-target-*` from E2E/conformance/fuzz runs) can grow to tens of gigabytes rapidly. Every agent session MUST prevent disk exhaustion:
+
+1. **Check Disk & Artifact Size**: Before and after running `cargo build`, `cargo test`, `cargo nextest`, or fuzzing suites, check free disk space (`df -h .`) and `target/` size (`du -sh target /private/tmp/nginora-target-* 2>/dev/null`).
+2. **Auto-Clean When Needed**: If available disk space drops below **30 GiB** or `target/` / temporary build directories exceed **15 GiB** after verification finishes:
+   - Stop any leftover test `nginora` daemon processes spawned by the session.
+   - Clean stale build artifacts (`cargo clean`, `cargo sweep -t 1` if installed, or `rm -rf target /private/tmp/nginora-target-*`).
+3. **Avoid Unbounded Duplication**: Reuse a single `CARGO_TARGET_DIR` when possible instead of spawning separate multi-gigabyte target directories per test run.

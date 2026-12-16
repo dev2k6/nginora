@@ -78,18 +78,27 @@ impl RuntimeOverlay {
         removed
     }
 
-    /// Adds or replaces a dynamically registered upstream server.
+    /// Adds or replaces a dynamically registered upstream server after validating its peer
+    /// address and weight (`weight >= 1`).
     pub fn add_dynamic_server(
         &mut self,
         upstream: impl Into<String>,
         server: DynamicUpstreamServer,
-    ) {
+    ) -> Result<(), String> {
+        validate_upstream_peer_addr(&server.addr)?;
+        if server.weight == 0 {
+            return Err(format!(
+                "dynamic server '{}' has weight 0 (expected >= 1)",
+                server.addr
+            ));
+        }
         let list = self.dynamic_servers.entry(upstream.into()).or_default();
         if let Some(existing) = list.iter_mut().find(|s| s.addr == server.addr) {
             *existing = server;
         } else {
             list.push(server);
         }
+        Ok(())
     }
 
     /// Removes a dynamically registered upstream server by address.
@@ -145,6 +154,9 @@ impl RuntimeOverlay {
         for (upstream_name, dyn_servers) in &self.dynamic_servers {
             if let Some(up) = merged.http.upstreams.get_mut(upstream_name) {
                 for dyn_srv in dyn_servers {
+                    if dyn_srv.weight == 0 || validate_upstream_peer_addr(&dyn_srv.addr).is_err() {
+                        continue;
+                    }
                     if let Some(existing) = up.servers.iter_mut().find(|s| s.addr == dyn_srv.addr) {
                         existing.weight = dyn_srv.weight;
                         existing.backup = dyn_srv.backup;

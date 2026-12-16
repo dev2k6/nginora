@@ -3,16 +3,18 @@
 
 use std::collections::BTreeMap;
 use std::io;
-use std::net::SocketAddr;
-use std::path::Path;
+use std::net::{IpAddr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ahash::AHashMap;
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use base64::Engine as _;
 use bytes::{Bytes, BytesMut};
+use hmac::{Hmac, Mac};
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
 use nginora_config::NginoraConfig;
 #[cfg(unix)]
@@ -20,9 +22,13 @@ use pingora_core::server::ListenFds;
 use pingora_core::server::ShutdownWatch;
 use pingora_core::services::Service;
 use quinn::crypto::rustls::{HandshakeData, QuicServerConfig};
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-use rustls::server::{ClientHello, ResolvesServerCert};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
+use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
+use rustls::server::{ClientHello, ResolvesServerCert, WebPkiClientVerifier};
 use rustls::sign::CertifiedKey;
+use sha1::{Digest as Sha1Digest, Sha1};
+use sha2::{Digest as Sha2Digest, Sha256};
+use subtle::ConstantTimeEq;
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -39,6 +45,14 @@ pub const DEFAULT_H3_MAX_FIELD_SECTION_SIZE: u64 = 65_536;
 pub const DEFAULT_H3_MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 /// Default `Alt-Svc` `ma` lifetime in seconds (24 hours).
 pub const DEFAULT_ALT_SVC_MAX_AGE_SECS: u64 = 86_400;
+/// Maximum decoded header lines allowed per HTTP/3 HEADERS block (`NGN-AUDIT-018`).
+pub const MAX_H3_HEADER_COUNT: usize = 100;
+/// Maximum buffered bytes allowed on a client HTTP/3 control stream (`NGN-AUDIT-018`).
+const MAX_H3_CONTROL_BUF_BYTES: usize = 65_536;
+/// Maximum timestamp skew accepted for signed HTTP/3->HTTP/1.1 loopback metadata (`NGN-AUDIT-001`).
+const MAX_H3_LOOPBACK_SKEW_SECS: u64 = 30;
+/// Prefix shared by internal authenticated HTTP/3 loopback headers (`NGN-AUDIT-001`).
+const H3_LOOPBACK_HEADER_PREFIX: &str = "x-nginora-h3-";
 
 // RFC 9114 §6.2 Unidirectional Stream Types
 const H3_UNI_CONTROL: u64 = 0x00;
@@ -109,21 +123,482 @@ pub enum Http3Error {
 // ============================================================================
 
 /// Lock-free certificate store for HTTP/3 QUIC listeners, swapped via `ArcSwap`.
+#[derive(Clone)]
+struct Http3CertEntry {
+    key: Arc<CertifiedKey>,
+    verify_client_policy: String,
+    client_ca_fingerprint: Option<[u8; 32]>,
+    client_ca_verifier: Option<Arc<dyn ClientCertVerifier>>,
+    reject_handshake: bool,
+}
+
 #[derive(Clone, Default)]
+struct Http3CertStoreInner {
+    default_entry: Option<Http3CertEntry>,
+    exact: AHashMap<String, Http3CertEntry>,
+    wildcards: Vec<(String, Http3CertEntry)>,
+    any_mtls: bool,
+    all_mandatory_mtls: bool,
+    any_optional_no_ca: bool,
+    ca_verifiers: Vec<Arc<dyn ClientCertVerifier>>,
+}
+
+impl Http3CertStoreInner {
+    fn resolve_entry(&self, server_name: Option<&str>) -> Option<&Http3CertEntry> {
+        if let Some(raw) = server_name {
+            let norm = normalize_sni_host(raw);
+            if let Some(found) = self.exact.get(&norm) {
+                return Some(found);
+            }
+            if let Some((_, dot_rest)) = norm.split_once('.') {
+                for (suffix, entry) in &self.wildcards {
+                    if dot_rest == suffix {
+                        return Some(entry);
+                    }
+                }
+            }
+        }
+        if self
+            .default_entry
+            .as_ref()
+            .is_some_and(|e| e.reject_handshake && server_name.is_some())
+        {
+            return None;
+        }
+        self.default_entry.as_ref()
+    }
+
+    fn recompute_mtls_flags(&mut self) {
+        let mut any_mtls = false;
+        let mut all_mandatory = false;
+        let mut first = true;
+        let mut any_opt_no_ca = false;
+        let mut verifiers = Vec::new();
+        let entries = self
+            .default_entry
+            .iter()
+            .chain(self.exact.values())
+            .chain(self.wildcards.iter().map(|(_, e)| e));
+        for entry in entries {
+            let is_mtls = !entry.verify_client_policy.eq_ignore_ascii_case("off");
+            let is_on = entry.verify_client_policy.eq_ignore_ascii_case("on");
+            if is_mtls {
+                any_mtls = true;
+            }
+            if entry
+                .verify_client_policy
+                .eq_ignore_ascii_case("optional_no_ca")
+            {
+                any_opt_no_ca = true;
+            }
+            if first {
+                all_mandatory = is_on;
+                first = false;
+            } else {
+                all_mandatory &= is_on;
+            }
+            if let Some(ref v) = entry.client_ca_verifier {
+                verifiers.push(Arc::clone(v));
+            }
+        }
+        self.any_mtls = any_mtls;
+        self.all_mandatory_mtls = !first && all_mandatory;
+        self.any_optional_no_ca = any_opt_no_ca;
+        self.ca_verifiers = verifiers;
+    }
+}
+
+/// Lock-free certificate store for HTTP/3 QUIC listeners, swapped via `ArcSwap`.
+#[derive(Default)]
 pub struct Http3CertStore {
-    default_cert: Option<Arc<CertifiedKey>>,
-    exact: AHashMap<String, Arc<CertifiedKey>>,
-    wildcards: Vec<(String, Arc<CertifiedKey>)>,
+    inner: Arc<ArcSwap<Http3CertStoreInner>>,
+}
+
+impl Clone for Http3CertStore {
+    fn clone(&self) -> Self {
+        let snapshot = self.inner.load().as_ref().clone();
+        Self {
+            inner: Arc::new(ArcSwap::from_pointee(snapshot)),
+        }
+    }
 }
 
 impl std::fmt::Debug for Http3CertStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let inner = self.inner.load();
         f.debug_struct("Http3CertStore")
-            .field("has_default", &self.default_cert.is_some())
-            .field("exact_domains", &self.exact.len())
-            .field("wildcards", &self.wildcards.len())
+            .field("has_default", &inner.default_entry.is_some())
+            .field("exact_domains", &inner.exact.len())
+            .field("wildcards", &inner.wildcards.len())
+            .field("any_mtls", &inner.any_mtls)
             .finish()
     }
+}
+
+fn resolve_h3_path(raw: &str, prefix: Option<&Path>) -> PathBuf {
+    let p = Path::new(raw);
+    if p.is_relative()
+        && let Some(pfx) = prefix
+    {
+        return pfx.join(p);
+    }
+    p.to_path_buf()
+}
+
+#[cfg(feature = "tls-openssl")]
+fn openssl_verify_handshake_sig(
+    message: &[u8],
+    cert_der: &[u8],
+    dss: &rustls::DigitallySignedStruct,
+) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+    use openssl::hash::MessageDigest;
+    use openssl::pkey::Id;
+    use openssl::rsa::Padding;
+    use openssl::sign::{RsaPssSaltlen, Verifier};
+    use openssl::x509::X509;
+    use rustls::SignatureScheme;
+
+    let x509 = X509::from_der(cert_der)
+        .map_err(|_| rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding))?;
+    let pkey = x509
+        .public_key()
+        .map_err(|_| rustls::Error::InvalidCertificate(rustls::CertificateError::BadSignature))?;
+
+    let ok = match dss.scheme {
+        SignatureScheme::ED25519 => {
+            if pkey.id() != Id::ED25519 {
+                return Err(rustls::Error::InvalidCertificate(
+                    rustls::CertificateError::BadSignature,
+                ));
+            }
+            let Ok(mut v) = Verifier::new_without_digest(&pkey) else {
+                return Err(rustls::Error::InvalidCertificate(
+                    rustls::CertificateError::BadSignature,
+                ));
+            };
+            v.verify_oneshot(dss.signature(), message).unwrap_or(false)
+        }
+        SignatureScheme::ECDSA_NISTP256_SHA256 | SignatureScheme::ECDSA_NISTP384_SHA384 => {
+            let md = if dss.scheme == SignatureScheme::ECDSA_NISTP384_SHA384 {
+                MessageDigest::sha384()
+            } else {
+                MessageDigest::sha256()
+            };
+            let Ok(mut v) = Verifier::new(md, &pkey) else {
+                return Err(rustls::Error::InvalidCertificate(
+                    rustls::CertificateError::BadSignature,
+                ));
+            };
+            v.verify_oneshot(dss.signature(), message).unwrap_or(false)
+        }
+        SignatureScheme::RSA_PSS_SHA256
+        | SignatureScheme::RSA_PSS_SHA384
+        | SignatureScheme::RSA_PSS_SHA512 => {
+            let md = match dss.scheme {
+                SignatureScheme::RSA_PSS_SHA384 => MessageDigest::sha384(),
+                SignatureScheme::RSA_PSS_SHA512 => MessageDigest::sha512(),
+                _ => MessageDigest::sha256(),
+            };
+            let Ok(mut v) = Verifier::new(md, &pkey) else {
+                return Err(rustls::Error::InvalidCertificate(
+                    rustls::CertificateError::BadSignature,
+                ));
+            };
+            if v.set_rsa_padding(Padding::PKCS1_PSS).is_err()
+                || v.set_rsa_pss_saltlen(RsaPssSaltlen::DIGEST_LENGTH).is_err()
+            {
+                return Err(rustls::Error::InvalidCertificate(
+                    rustls::CertificateError::BadSignature,
+                ));
+            }
+            v.verify_oneshot(dss.signature(), message).unwrap_or(false)
+        }
+        SignatureScheme::RSA_PKCS1_SHA256
+        | SignatureScheme::RSA_PKCS1_SHA384
+        | SignatureScheme::RSA_PKCS1_SHA512 => {
+            let md = match dss.scheme {
+                SignatureScheme::RSA_PKCS1_SHA384 => MessageDigest::sha384(),
+                SignatureScheme::RSA_PKCS1_SHA512 => MessageDigest::sha512(),
+                _ => MessageDigest::sha256(),
+            };
+            let Ok(mut v) = Verifier::new(md, &pkey) else {
+                return Err(rustls::Error::InvalidCertificate(
+                    rustls::CertificateError::BadSignature,
+                ));
+            };
+            if v.set_rsa_padding(Padding::PKCS1).is_err() {
+                return Err(rustls::Error::InvalidCertificate(
+                    rustls::CertificateError::BadSignature,
+                ));
+            }
+            v.verify_oneshot(dss.signature(), message).unwrap_or(false)
+        }
+        _ => {
+            return Err(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::BadSignature,
+            ));
+        }
+    };
+
+    if ok {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    } else {
+        Err(rustls::Error::InvalidCertificate(
+            rustls::CertificateError::BadSignature,
+        ))
+    }
+}
+
+fn verify_tls12_sig_dispatch(
+    message: &[u8],
+    cert: &CertificateDer<'_>,
+    dss: &rustls::DigitallySignedStruct,
+) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+    let provider = server_crypto_provider();
+    if !provider.signature_verification_algorithms.all.is_empty() {
+        return rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &provider.signature_verification_algorithms,
+        );
+    }
+    #[cfg(feature = "tls-openssl")]
+    {
+        openssl_verify_handshake_sig(message, cert.as_ref(), dss)
+    }
+    #[cfg(not(feature = "tls-openssl"))]
+    {
+        let _ = (message, cert, dss);
+        Err(rustls::Error::InvalidCertificate(
+            rustls::CertificateError::BadSignature,
+        ))
+    }
+}
+
+fn verify_tls13_sig_dispatch(
+    message: &[u8],
+    cert: &CertificateDer<'_>,
+    dss: &rustls::DigitallySignedStruct,
+) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+    let provider = server_crypto_provider();
+    if !provider.signature_verification_algorithms.all.is_empty() {
+        return rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &provider.signature_verification_algorithms,
+        );
+    }
+    #[cfg(feature = "tls-openssl")]
+    {
+        openssl_verify_handshake_sig(message, cert.as_ref(), dss)
+    }
+    #[cfg(not(feature = "tls-openssl"))]
+    {
+        let _ = (message, cert, dss);
+        Err(rustls::Error::InvalidCertificate(
+            rustls::CertificateError::BadSignature,
+        ))
+    }
+}
+
+fn supported_sig_schemes_dispatch() -> Vec<rustls::SignatureScheme> {
+    let provider = server_crypto_provider();
+    if !provider.signature_verification_algorithms.all.is_empty() {
+        return provider
+            .signature_verification_algorithms
+            .supported_schemes();
+    }
+    vec![
+        rustls::SignatureScheme::ECDSA_NISTP256_SHA256,
+        rustls::SignatureScheme::ECDSA_NISTP384_SHA384,
+        rustls::SignatureScheme::ED25519,
+        rustls::SignatureScheme::RSA_PSS_SHA256,
+        rustls::SignatureScheme::RSA_PSS_SHA384,
+        rustls::SignatureScheme::RSA_PSS_SHA512,
+        rustls::SignatureScheme::RSA_PKCS1_SHA256,
+        rustls::SignatureScheme::RSA_PKCS1_SHA384,
+        rustls::SignatureScheme::RSA_PKCS1_SHA512,
+    ]
+}
+
+#[cfg(feature = "tls-openssl")]
+struct OpensslClientCertVerifier {
+    store: Arc<openssl::x509::store::X509Store>,
+    mandatory: bool,
+}
+
+#[cfg(feature = "tls-openssl")]
+impl std::fmt::Debug for OpensslClientCertVerifier {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpensslClientCertVerifier")
+            .field("mandatory", &self.mandatory)
+            .finish()
+    }
+}
+
+#[cfg(feature = "tls-openssl")]
+impl ClientCertVerifier for OpensslClientCertVerifier {
+    fn offer_client_auth(&self) -> bool {
+        true
+    }
+
+    fn client_auth_mandatory(&self) -> bool {
+        self.mandatory
+    }
+
+    fn root_hint_subjects(&self) -> &[rustls::DistinguishedName] {
+        &[]
+    }
+
+    fn verify_client_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        _now: UnixTime,
+    ) -> Result<ClientCertVerified, rustls::Error> {
+        let leaf = openssl::x509::X509::from_der(end_entity.as_ref()).map_err(|_| {
+            rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding)
+        })?;
+        let mut chain = openssl::stack::Stack::new().map_err(|_| {
+            rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding)
+        })?;
+        for inter_der in intermediates {
+            let inter = openssl::x509::X509::from_der(inter_der.as_ref()).map_err(|_| {
+                rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding)
+            })?;
+            let _ = chain.push(inter);
+        }
+        let mut ctx = openssl::x509::X509StoreContext::new().map_err(|_| {
+            rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer)
+        })?;
+        let verified = ctx
+            .init(&self.store, &leaf, &chain, |c| c.verify_cert())
+            .map_err(|_| {
+                rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer)
+            })?;
+        if verified {
+            Ok(ClientCertVerified::assertion())
+        } else {
+            Err(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::UnknownIssuer,
+            ))
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        verify_tls12_sig_dispatch(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        verify_tls13_sig_dispatch(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        supported_sig_schemes_dispatch()
+    }
+}
+
+type H3ClientCaVerifierPair = (Option<[u8; 32]>, Option<Arc<dyn ClientCertVerifier>>);
+
+fn build_h3_client_ca_verifier(
+    ca_pem: Option<&[u8]>,
+    verify_policy: &str,
+) -> Result<H3ClientCaVerifierPair, Http3Error> {
+    let norm = verify_policy.to_ascii_lowercase();
+    if !matches!(norm.as_str(), "off" | "on" | "optional" | "optional_no_ca") {
+        return Err(Http3Error::InvalidTls(format!(
+            "unsupported ssl_verify_client mode '{verify_policy}'"
+        )));
+    }
+    let Some(ca_bytes) = ca_pem else {
+        if matches!(norm.as_str(), "on" | "optional") {
+            return Err(Http3Error::InvalidTls(format!(
+                "ssl_verify_client '{norm}' requires ssl_client_certificate"
+            )));
+        }
+        return Ok((None, None));
+    };
+
+    let ca_digest: [u8; 32] = {
+        let mut h = Sha256::new();
+        Sha2Digest::update(&mut h, ca_bytes);
+        h.finalize().into()
+    };
+    let ders = parse_pem_blocks(ca_bytes, "CERTIFICATE")?;
+    if ders.is_empty() {
+        return Err(Http3Error::InvalidTls(
+            "ssl_client_certificate contains zero CERTIFICATE blocks".to_owned(),
+        ));
+    }
+    if norm == "off" {
+        return Ok((Some(ca_digest), None));
+    }
+
+    let provider = server_crypto_provider();
+    if !provider.signature_verification_algorithms.all.is_empty() {
+        let mut roots = rustls::RootCertStore::empty();
+        for der in ders {
+            roots.add(CertificateDer::from(der)).map_err(|e| {
+                Http3Error::InvalidTls(format!("invalid ssl_client_certificate: {e}"))
+            })?;
+        }
+        let builder = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider);
+        let verifier: Arc<dyn ClientCertVerifier> = if norm == "on" {
+            builder.build()
+        } else {
+            builder.allow_unauthenticated().build()
+        }
+        .map_err(|e| {
+            Http3Error::InvalidTls(format!("failed building HTTP/3 mTLS verifier: {e}"))
+        })?;
+        return Ok((Some(ca_digest), Some(verifier)));
+    }
+
+    #[cfg(feature = "tls-openssl")]
+    {
+        let mut store_builder = openssl::x509::store::X509StoreBuilder::new()
+            .map_err(|e| Http3Error::InvalidTls(e.to_string()))?;
+        for der in ders {
+            let ca = openssl::x509::X509::from_der(&der).map_err(|e| {
+                Http3Error::InvalidTls(format!("invalid ssl_client_certificate: {e}"))
+            })?;
+            store_builder
+                .add_cert(ca)
+                .map_err(|e| Http3Error::InvalidTls(e.to_string()))?;
+        }
+        Ok((
+            Some(ca_digest),
+            Some(Arc::new(OpensslClientCertVerifier {
+                store: Arc::new(store_builder.build()),
+                mandatory: norm == "on",
+            })),
+        ))
+    }
+
+    #[cfg(not(feature = "tls-openssl"))]
+    {
+        Err(Http3Error::InvalidTls(
+            "no TLS signature verification provider available for mTLS".to_owned(),
+        ))
+    }
+}
+
+struct H3MtlsInsertSpec<'a> {
+    verify_client_policy: &'a str,
+    client_ca_pem: Option<&'a [u8]>,
+    reject_handshake: bool,
 }
 
 impl Http3CertStore {
@@ -136,9 +611,20 @@ impl Http3CertStore {
     /// Creates a store with a single default PEM certificate and private key.
     pub fn from_single_pem(cert_pem: &[u8], key_pem: &[u8]) -> Result<Self, Http3Error> {
         let key = load_certified_key_from_pem(cert_pem, key_pem)?;
-        let mut store = Self::new();
-        store.default_cert = Some(key);
-        Ok(store)
+        let mut inner = Http3CertStoreInner {
+            default_entry: Some(Http3CertEntry {
+                key,
+                verify_client_policy: "off".to_owned(),
+                client_ca_fingerprint: None,
+                client_ca_verifier: None,
+                reject_handshake: false,
+            }),
+            ..Http3CertStoreInner::default()
+        };
+        inner.recompute_mtls_flags();
+        Ok(Self {
+            inner: Arc::new(ArcSwap::from_pointee(inner)),
+        })
     }
 
     /// Inserts a certificate for `domains` and optionally promotes it as the default certificate.
@@ -149,9 +635,42 @@ impl Http3CertStore {
         key_pem: &[u8],
         set_default: bool,
     ) -> Result<(), Http3Error> {
+        self.insert_pem_with_mtls(
+            domains,
+            cert_pem,
+            key_pem,
+            set_default,
+            H3MtlsInsertSpec {
+                verify_client_policy: "off",
+                client_ca_pem: None,
+                reject_handshake: false,
+            },
+        )
+    }
+
+    /// Inserts a certificate for `domains` together with downstream `ssl_verify_client` policy.
+    fn insert_pem_with_mtls(
+        &mut self,
+        domains: &[String],
+        cert_pem: &[u8],
+        key_pem: &[u8],
+        set_default: bool,
+        mtls: H3MtlsInsertSpec<'_>,
+    ) -> Result<(), Http3Error> {
         let key = load_certified_key_from_pem(cert_pem, key_pem)?;
-        if set_default || self.default_cert.is_none() {
-            self.default_cert = Some(Arc::clone(&key));
+        let norm_policy = mtls.verify_client_policy.to_ascii_lowercase();
+        let (client_ca_fingerprint, client_ca_verifier) =
+            build_h3_client_ca_verifier(mtls.client_ca_pem, &norm_policy)?;
+        let entry = Http3CertEntry {
+            key,
+            verify_client_policy: norm_policy,
+            client_ca_fingerprint,
+            client_ca_verifier,
+            reject_handshake: mtls.reject_handshake,
+        };
+        let mut next = self.inner.load().as_ref().clone();
+        if set_default || next.default_entry.is_none() {
+            next.default_entry = Some(entry.clone());
         }
         for raw in domains {
             let norm = normalize_sni_host(raw);
@@ -159,16 +678,26 @@ impl Http3CertStore {
                 continue;
             }
             if let Some(suffix) = norm.strip_prefix("*.") {
-                self.wildcards.push((suffix.to_owned(), Arc::clone(&key)));
+                next.wildcards.push((suffix.to_owned(), entry.clone()));
             } else if norm != "*" {
-                self.exact.insert(norm, Arc::clone(&key));
+                next.exact.insert(norm, entry.clone());
             }
         }
+        next.recompute_mtls_flags();
+        self.inner.store(Arc::new(next));
         Ok(())
     }
 
     /// Builds an [`Http3CertStore`] from all QUIC/HTTP3-enabled `server {}` blocks in [`NginoraConfig`].
     pub fn from_nginora_config(cfg: &NginoraConfig) -> Result<Self, Http3Error> {
+        Self::from_nginora_config_with_prefix(cfg, None)
+    }
+
+    /// Builds an [`Http3CertStore`] resolving relative certificate paths against `prefix`.
+    pub fn from_nginora_config_with_prefix(
+        cfg: &NginoraConfig,
+        prefix: Option<&Path>,
+    ) -> Result<Self, Http3Error> {
         let mut store = Self::new();
         for srv in &cfg.http.servers {
             let has_quic = srv.http3 || srv.listens.iter().any(|l| l.quic);
@@ -180,31 +709,68 @@ impl Http3CertStore {
             else {
                 continue;
             };
-            let cert_pem = std::fs::read(Path::new(cert_path))?;
+            let cert_pem = std::fs::read(resolve_h3_path(cert_path, prefix))?;
             let key_pem: Zeroizing<Vec<u8>> =
-                read_private_key_zeroizing(Path::new(key_secret.expose()))
+                read_private_key_zeroizing(&resolve_h3_path(key_secret.expose(), prefix))
                     .map_err(|e| Http3Error::InvalidTls(e.to_string()))?;
+            let client_ca_pem = match &srv.ssl.client_certificate {
+                Some(ca_path) => Some(std::fs::read(resolve_h3_path(ca_path, prefix))?),
+                None => None,
+            };
+            let verify_policy = srv.ssl.verify_client.as_deref().unwrap_or("off");
             let is_default = srv.listens.iter().any(|l| l.default_server);
-            store.insert_pem(&srv.server_names, &cert_pem, &key_pem, is_default)?;
+            store.insert_pem_with_mtls(
+                &srv.server_names,
+                &cert_pem,
+                &key_pem,
+                is_default,
+                H3MtlsInsertSpec {
+                    verify_client_policy: verify_policy,
+                    client_ca_pem: client_ca_pem.as_deref(),
+                    reject_handshake: srv.ssl.reject_handshake,
+                },
+            )?;
         }
         Ok(store)
     }
 
+    /// Atomically reloads all QUIC server certificates and mTLS policies from `cfg` (`NGN-AUDIT-001`).
+    pub fn reload_from_nginora_config(
+        &self,
+        cfg: &NginoraConfig,
+        prefix: Option<&Path>,
+    ) -> Result<(), Http3Error> {
+        let compiled = Self::from_nginora_config_with_prefix(cfg, prefix)?;
+        let next = compiled.inner.load_full();
+        self.inner.store(next);
+        Ok(())
+    }
+
     fn resolve(&self, server_name: Option<&str>) -> Option<Arc<CertifiedKey>> {
-        if let Some(raw) = server_name {
-            let norm = normalize_sni_host(raw);
-            if let Some(found) = self.exact.get(&norm) {
-                return Some(Arc::clone(found));
-            }
-            if let Some((_, dot_rest)) = norm.split_once('.') {
-                for (suffix, cert) in &self.wildcards {
-                    if dot_rest == suffix {
-                        return Some(Arc::clone(cert));
-                    }
-                }
-            }
+        self.inner
+            .load()
+            .resolve_entry(server_name)
+            .map(|e| Arc::clone(&e.key))
+    }
+
+    fn resolve_mtls_policy(
+        &self,
+        server_name: Option<&str>,
+    ) -> (
+        String,
+        Option<[u8; 32]>,
+        Option<Arc<dyn ClientCertVerifier>>,
+    ) {
+        let inner = self.inner.load();
+        if let Some(entry) = inner.resolve_entry(server_name) {
+            (
+                entry.verify_client_policy.clone(),
+                entry.client_ca_fingerprint,
+                entry.client_ca_verifier.clone(),
+            )
+        } else {
+            ("off".to_owned(), None, None)
         }
-        self.default_cert.as_ref().map(Arc::clone)
     }
 }
 
@@ -215,6 +781,68 @@ impl ResolvesServerCert for Http3CertResolver {
     fn resolve(&self, client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
         let store = self.0.load();
         store.resolve(client_hello.server_name())
+    }
+}
+
+#[derive(Debug)]
+struct Http3ClientCertVerifier(Arc<ArcSwap<Http3CertStore>>);
+
+impl ClientCertVerifier for Http3ClientCertVerifier {
+    fn offer_client_auth(&self) -> bool {
+        self.0.load().inner.load().any_mtls
+    }
+
+    fn client_auth_mandatory(&self) -> bool {
+        self.0.load().inner.load().all_mandatory_mtls
+    }
+
+    fn root_hint_subjects(&self) -> &[rustls::DistinguishedName] {
+        &[]
+    }
+
+    fn verify_client_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        now: UnixTime,
+    ) -> Result<ClientCertVerified, rustls::Error> {
+        let store = self.0.load();
+        let inner = store.inner.load();
+        if !inner.any_mtls || inner.any_optional_no_ca {
+            return Ok(ClientCertVerified::assertion());
+        }
+        let mut last_err: Option<rustls::Error> = None;
+        for verifier in &inner.ca_verifiers {
+            match verifier.verify_client_cert(end_entity, intermediates, now) {
+                Ok(v) => return Ok(v),
+                Err(e) => last_err = Some(e),
+            }
+        }
+        Err(last_err.unwrap_or(rustls::Error::InvalidCertificate(
+            rustls::CertificateError::UnknownIssuer,
+        )))
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        verify_tls12_sig_dispatch(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        verify_tls13_sig_dispatch(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        supported_sig_schemes_dispatch()
     }
 }
 
@@ -305,7 +933,9 @@ impl rustls::crypto::SecureRandom for UrandomRandom {
     }
 }
 
-fn server_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+/// Returns the active `rustls` [`rustls::crypto::CryptoProvider`] configured for HTTP/3 QUIC
+/// endpoints and local TLS loopback connections.
+pub fn server_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
     #[cfg(feature = "tls-rustls")]
     pingora_rustls::install_default_crypto_provider();
 
@@ -356,6 +986,258 @@ pub fn load_certified_key_from_pem(
 // HTTP/3 Backend Handler Abstraction + Loopback HTTP/1.1 Forwarder
 // ============================================================================
 
+/// Authenticated QUIC/HTTP3 peer & mTLS metadata verified on the local HTTP/1.1 loopback (`NGN-AUDIT-001`).
+#[derive(Debug, Clone)]
+pub struct VerifiedH3LoopbackMeta {
+    pub peer_addr: SocketAddr,
+    pub server_port: u16,
+    pub sni: Option<String>,
+    pub verify_client_policy: String,
+    pub client_verify: String,
+    pub handshake_ca_fingerprint: Option<[u8; 32]>,
+    pub client_s_dn: String,
+    pub client_i_dn: String,
+    pub client_serial: String,
+    pub client_fingerprint: String,
+}
+
+/// Verified per-connection mTLS state extracted from the QUIC TLS 1.3 handshake (`NGN-AUDIT-001`).
+#[derive(Debug, Clone)]
+pub struct Http3MtlsMeta {
+    pub verify_client_policy: String,
+    pub client_verify: String,
+    pub handshake_ca_fingerprint: Option<[u8; 32]>,
+    pub client_s_dn: String,
+    pub client_i_dn: String,
+    pub client_serial: String,
+    pub client_fingerprint: String,
+}
+
+impl Default for Http3MtlsMeta {
+    fn default() -> Self {
+        Self {
+            verify_client_policy: "off".to_owned(),
+            client_verify: "NONE".to_owned(),
+            handshake_ca_fingerprint: None,
+            client_s_dn: String::new(),
+            client_i_dn: String::new(),
+            client_serial: String::new(),
+            client_fingerprint: String::new(),
+        }
+    }
+}
+
+fn h3_loopback_secret() -> &'static [u8; 32] {
+    static SECRET: OnceLock<[u8; 32]> = OnceLock::new();
+    SECRET.get_or_init(|| {
+        let mut key = [0_u8; 32];
+        #[cfg(feature = "tls-openssl")]
+        if openssl::rand::rand_bytes(&mut key).is_ok() {
+            return key;
+        }
+        if server_crypto_provider()
+            .secure_random
+            .fill(&mut key)
+            .is_ok()
+        {
+            return key;
+        }
+        #[cfg(unix)]
+        {
+            use std::io::Read as _;
+            if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+                let _ = f.read_exact(&mut key);
+            }
+        }
+        key
+    })
+}
+
+fn current_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn append_len_prefixed(mac: &mut Hmac<Sha256>, bytes: &[u8]) {
+    let len_u32 = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+    mac.update(&len_u32.to_be_bytes());
+    mac.update(bytes);
+}
+
+struct H3LoopbackMacFields<'a> {
+    peer: &'a str,
+    port: &'a str,
+    sni: &'a str,
+    vpol: &'a str,
+    cver: &'a str,
+    cafp: &'a str,
+    msdn_b64: &'a str,
+    midn_b64: &'a str,
+    mser: &'a str,
+    mfp: &'a str,
+    ts: &'a str,
+}
+
+fn compute_h3_loopback_mac(fields: &H3LoopbackMacFields<'_>) -> Option<[u8; 32]> {
+    let mut mac = Hmac::<Sha256>::new_from_slice(h3_loopback_secret()).ok()?;
+    for field in [
+        fields.peer,
+        fields.port,
+        fields.sni,
+        fields.vpol,
+        fields.cver,
+        fields.cafp,
+        fields.msdn_b64,
+        fields.midn_b64,
+        fields.mser,
+        fields.mfp,
+        fields.ts,
+    ] {
+        append_len_prefixed(&mut mac, field.as_bytes());
+    }
+    Some(mac.finalize().into_bytes().into())
+}
+
+/// Verifies signed HTTP/3 loopback metadata headers (`x-nginora-h3-*`) and unconditionally
+/// strips all `x-nginora-h3-*` headers from `headers` regardless of outcome (`NGN-AUDIT-001`).
+pub fn verify_and_strip_h3_loopback_headers(
+    headers: &mut pingora_http::RequestHeader,
+    socket_peer_ip: IpAddr,
+) -> Option<VerifiedH3LoopbackMeta> {
+    let mut vals: AHashMap<String, String> = AHashMap::new();
+    let mut duplicate = false;
+    let mut keys_to_remove = Vec::new();
+
+    for (k, v) in headers.headers.iter() {
+        let lower = k.as_str().to_ascii_lowercase();
+        if lower.starts_with(H3_LOOPBACK_HEADER_PREFIX) {
+            keys_to_remove.push(k.clone());
+            if let Ok(s) = v.to_str() {
+                if vals.insert(lower, s.trim().to_owned()).is_some() {
+                    duplicate = true;
+                }
+            } else {
+                duplicate = true;
+            }
+        }
+    }
+
+    for k in keys_to_remove {
+        headers.remove_header(&k);
+    }
+
+    if duplicate || vals.is_empty() || !socket_peer_ip.is_loopback() {
+        return None;
+    }
+
+    let peer_str = vals.get("x-nginora-h3-peer")?;
+    let port_str = vals.get("x-nginora-h3-port")?;
+    let sni_str = vals.get("x-nginora-h3-sni")?;
+    let vpol_str = vals.get("x-nginora-h3-vpol")?;
+    let cver_str = vals.get("x-nginora-h3-cver")?;
+    let cafp_str = vals.get("x-nginora-h3-cafp")?;
+    let msdn_b64 = vals.get("x-nginora-h3-msdn")?;
+    let midn_b64 = vals.get("x-nginora-h3-midn")?;
+    let mser_str = vals.get("x-nginora-h3-mser")?;
+    let mfp_str = vals.get("x-nginora-h3-mfp")?;
+    let ts_str = vals.get("x-nginora-h3-ts")?;
+    let sig_hex = vals.get("x-nginora-h3-sig")?;
+
+    let ts_val: u64 = ts_str.parse().ok()?;
+    if ts_val.abs_diff(current_unix_secs()) > MAX_H3_LOOPBACK_SKEW_SECS {
+        return None;
+    }
+
+    let sig_bytes = hex::decode(sig_hex).ok()?;
+    if sig_bytes.len() != 32 {
+        return None;
+    }
+    let expected = compute_h3_loopback_mac(&H3LoopbackMacFields {
+        peer: peer_str,
+        port: port_str,
+        sni: sni_str,
+        vpol: vpol_str,
+        cver: cver_str,
+        cafp: cafp_str,
+        msdn_b64,
+        midn_b64,
+        mser: mser_str,
+        mfp: mfp_str,
+        ts: ts_str,
+    })?;
+    if !bool::from(expected.as_slice().ct_eq(sig_bytes.as_slice())) {
+        return None;
+    }
+
+    let peer_addr: SocketAddr = peer_str.parse().ok()?;
+    let server_port: u16 = port_str.parse().ok()?;
+    let sni = (!sni_str.is_empty()).then(|| sni_str.clone());
+    let handshake_ca_fingerprint = if cafp_str.is_empty() {
+        None
+    } else {
+        let raw = hex::decode(cafp_str).ok()?;
+        let arr: [u8; 32] = raw.try_into().ok()?;
+        Some(arr)
+    };
+    let sdn_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(msdn_b64.as_bytes())
+        .ok()?;
+    let idn_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(midn_b64.as_bytes())
+        .ok()?;
+    let client_s_dn = String::from_utf8(sdn_bytes).ok()?;
+    let client_i_dn = String::from_utf8(idn_bytes).ok()?;
+
+    Some(VerifiedH3LoopbackMeta {
+        peer_addr,
+        server_port,
+        sni,
+        verify_client_policy: vpol_str.clone(),
+        client_verify: cver_str.clone(),
+        handshake_ca_fingerprint,
+        client_s_dn,
+        client_i_dn,
+        client_serial: mser_str.clone(),
+        client_fingerprint: mfp_str.clone(),
+    })
+}
+
+fn format_x509_name_rfc2253_h3(name: &x509_parser::x509::X509Name<'_>) -> String {
+    let mut parts = Vec::new();
+    let reg = x509_parser::objects::oid_registry();
+    for rdn in name.iter_rdn() {
+        for attr in rdn.iter() {
+            let label = x509_parser::objects::oid2abbrev(attr.attr_type(), reg).unwrap_or("OID");
+            if let Ok(val) = attr.as_str() {
+                parts.push(format!("{label}={val}"));
+            }
+        }
+    }
+    parts.reverse();
+    parts.join(",")
+}
+
+fn format_raw_serial_hex_h3(raw: &[u8]) -> String {
+    let trimmed: Vec<u8> = raw.iter().copied().skip_while(|&b| b == 0).collect();
+    if trimmed.is_empty() {
+        "00".to_owned()
+    } else {
+        hex::encode_upper(trimmed)
+    }
+}
+
+fn extract_peer_x509_meta_der_h3(peer_der: &[u8]) -> (String, String, String) {
+    let Ok((_, cert)) = x509_parser::parse_x509_certificate(peer_der) else {
+        return (String::new(), String::new(), String::new());
+    };
+    (
+        format_x509_name_rfc2253_h3(cert.subject()),
+        format_x509_name_rfc2253_h3(cert.issuer()),
+        format_raw_serial_hex_h3(cert.raw_serial()),
+    )
+}
+
 /// Decoded HTTP/3 request passed to [`Http3BackendHandler`].
 #[derive(Debug, Clone)]
 pub struct Http3Request {
@@ -369,8 +1251,12 @@ pub struct Http3Request {
     pub body: Bytes,
     /// Remote QUIC client socket address.
     pub peer_addr: SocketAddr,
+    /// Local QUIC listener port.
+    pub server_port: u16,
     /// Optional TLS SNI hostname from the QUIC handshake.
     pub server_name: Option<String>,
+    /// Verified QUIC/TLS mTLS metadata from the handshake.
+    pub mtls_meta: Http3MtlsMeta,
 }
 
 /// HTTP/3 response returned by [`Http3BackendHandler`].
@@ -409,12 +1295,13 @@ pub trait Http3BackendHandler: Send + Sync {
 }
 
 /// Default [`Http3BackendHandler`] forwarding HTTP/3 requests over local HTTP/1.1 loopback to a
-/// Nginora HTTP listener socket.
+/// Nginora HTTP or HTTPS listener socket.
 #[derive(Debug, Clone)]
 pub struct LoopbackHttp1Backend {
     target_addr: SocketAddr,
     io_timeout: Duration,
     max_response_bytes: usize,
+    use_tls: bool,
 }
 
 impl LoopbackHttp1Backend {
@@ -425,6 +1312,7 @@ impl LoopbackHttp1Backend {
             target_addr,
             io_timeout: Duration::from_secs(30),
             max_response_bytes: DEFAULT_H3_MAX_BODY_BYTES,
+            use_tls: false,
         }
     }
 
@@ -432,6 +1320,13 @@ impl LoopbackHttp1Backend {
     #[must_use]
     pub fn with_timeout(mut self, io_timeout: Duration) -> Self {
         self.io_timeout = io_timeout;
+        self
+    }
+
+    /// Enables or disables TLS encryption on the local loopback HTTP/1.1 hop (`NGN-AUDIT-001`).
+    #[must_use]
+    pub fn with_tls(mut self, use_tls: bool) -> Self {
+        self.use_tls = use_tls;
         self
     }
 }
@@ -444,6 +1339,7 @@ impl Http3BackendHandler for LoopbackHttp1Backend {
             &req,
             self.io_timeout,
             self.max_response_bytes,
+            self.use_tls,
         )
         .await
         {
@@ -463,11 +1359,186 @@ fn is_hop_by_hop_header(name: &str) -> bool {
     )
 }
 
+#[derive(Debug)]
+struct LoopbackTlsVerifier;
+
+impl rustls::client::danger::ServerCertVerifier for LoopbackTlsVerifier {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        verify_tls12_sig_dispatch(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        verify_tls13_sig_dispatch(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        supported_sig_schemes_dispatch()
+    }
+}
+
+fn loopback_tls_client_config() -> Result<Arc<rustls::ClientConfig>, Http3Error> {
+    static CFG: OnceLock<Result<Arc<rustls::ClientConfig>, String>> = OnceLock::new();
+    let res = CFG.get_or_init(|| {
+        let builder = rustls::ClientConfig::builder_with_provider(server_crypto_provider())
+            .with_safe_default_protocol_versions()
+            .map_err(|e| format!("TLS loopback client protocol config failed: {e}"))?;
+        let mut cfg = builder
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(LoopbackTlsVerifier))
+            .with_no_client_auth();
+        cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        Ok(Arc::new(cfg))
+    });
+    res.clone().map_err(Http3Error::Backend)
+}
+
+struct TokioNonBlockingTcp<'a>(&'a TcpStream);
+
+impl io::Read for TokioNonBlockingTcp<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.0.try_read(buf)
+    }
+}
+
+impl io::Write for TokioNonBlockingTcp<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.try_write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+async fn flush_rustls_writes(
+    stream: &TcpStream,
+    conn: &mut rustls::ClientConnection,
+) -> Result<(), Http3Error> {
+    while conn.wants_write() {
+        match conn.write_tls(&mut TokioNonBlockingTcp(stream)) {
+            Ok(0) => {
+                return Err(Http3Error::Backend("TLS loopback write EOF".to_owned()));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                stream.writable().await?;
+            }
+            Err(e) => return Err(Http3Error::Io(e)),
+        }
+    }
+    Ok(())
+}
+
+async fn exchange_over_tls_loopback(
+    stream: TcpStream,
+    target_addr: SocketAddr,
+    sni_hint: Option<&str>,
+    wire: &[u8],
+    max_response_bytes: usize,
+) -> Result<Vec<u8>, Http3Error> {
+    let sni_owned: ServerName<'static> = sni_hint
+        .filter(|s| !s.is_empty())
+        .and_then(|s| ServerName::try_from(s).ok().map(|sn| sn.to_owned()))
+        .unwrap_or_else(|| ServerName::IpAddress(target_addr.ip().into()));
+
+    let mut tls = rustls::ClientConnection::new(loopback_tls_client_config()?, sni_owned)
+        .map_err(|e| Http3Error::Backend(format!("TLS loopback init failed: {e}")))?;
+
+    while tls.is_handshaking() {
+        flush_rustls_writes(&stream, &mut tls).await?;
+        if tls.is_handshaking() && tls.wants_read() {
+            match tls.read_tls(&mut TokioNonBlockingTcp(&stream)) {
+                Ok(0) => {
+                    return Err(Http3Error::Backend(
+                        "TLS loopback EOF during handshake".to_owned(),
+                    ));
+                }
+                Ok(_) => {
+                    tls.process_new_packets().map_err(|e| {
+                        Http3Error::Backend(format!("TLS loopback handshake failed: {e}"))
+                    })?;
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    stream.readable().await?;
+                }
+                Err(e) => return Err(Http3Error::Io(e)),
+            }
+        }
+    }
+
+    let mut written = 0_usize;
+    while written < wire.len() {
+        let slice = wire.get(written..).unwrap_or(&[]);
+        let n = io::Write::write(&mut tls.writer(), slice)?;
+        written = written.saturating_add(n);
+        flush_rustls_writes(&stream, &mut tls).await?;
+    }
+    flush_rustls_writes(&stream, &mut tls).await?;
+
+    let mut raw = Vec::new();
+    let mut buf = [0_u8; 8192];
+    loop {
+        flush_rustls_writes(&stream, &mut tls).await?;
+        match io::Read::read(&mut tls.reader(), &mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if raw.len().saturating_add(n) > max_response_bytes.saturating_add(65_536) {
+                    return Err(Http3Error::Backend(
+                        "loopback HTTP/1.1 response exceeded size limit".to_owned(),
+                    ));
+                }
+                if let Some(chunk) = buf.get(..n) {
+                    raw.extend_from_slice(chunk);
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                match tls.read_tls(&mut TokioNonBlockingTcp(&stream)) {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        tls.process_new_packets().map_err(|err| {
+                            Http3Error::Backend(format!("TLS loopback decode failed: {err}"))
+                        })?;
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                        stream.readable().await?;
+                    }
+                    Err(err) => return Err(Http3Error::Io(err)),
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
+            Err(e) => return Err(Http3Error::Io(e)),
+        }
+    }
+    Ok(raw)
+}
+
 async fn forward_over_http1_loopback(
     target_addr: SocketAddr,
     req: &Http3Request,
     io_timeout: Duration,
     max_response_bytes: usize,
+    use_tls: bool,
 ) -> Result<Http3Response, Http3Error> {
     let mut stream = tokio::time::timeout(io_timeout, TcpStream::connect(target_addr))
         .await
@@ -478,7 +1549,7 @@ async fn forward_over_http1_loopback(
         .uri
         .path_and_query()
         .map_or("/", http::uri::PathAndQuery::as_str);
-    let mut wire = Vec::with_capacity(512 + req.body.len());
+    let mut wire = Vec::with_capacity(768 + req.body.len());
     let head = format!("{} {} HTTP/1.1\r\n", req.method.as_str(), path_and_query);
     wire.extend_from_slice(head.as_bytes());
 
@@ -487,7 +1558,7 @@ async fn forward_over_http1_loopback(
     let mut has_xfp = false;
     for (name, value) in &req.headers {
         let lower = name.as_str();
-        if is_hop_by_hop_header(lower) {
+        if is_hop_by_hop_header(lower) || lower.starts_with(H3_LOOPBACK_HEADER_PREFIX) {
             continue;
         }
         if lower == "host" {
@@ -517,31 +1588,109 @@ async fn forward_over_http1_loopback(
     if !has_content_length && !req.body.is_empty() {
         wire.extend_from_slice(format!("content-length: {}\r\n", req.body.len()).as_bytes());
     }
+
+    // Attach HMAC-signed internal QUIC/HTTP3 peer & mTLS envelope (`NGN-AUDIT-001`).
+    let peer_str = req.peer_addr.to_string();
+    let port_str = req.server_port.to_string();
+    let sni_str = req.server_name.as_deref().unwrap_or("");
+    let vpol_str = if req.mtls_meta.verify_client_policy.is_empty() {
+        "off"
+    } else {
+        req.mtls_meta.verify_client_policy.as_str()
+    };
+    let cver_str = if req.mtls_meta.client_verify.is_empty() {
+        "NONE"
+    } else {
+        req.mtls_meta.client_verify.as_str()
+    };
+    let cafp_str = req
+        .mtls_meta
+        .handshake_ca_fingerprint
+        .map(hex::encode)
+        .unwrap_or_default();
+    let msdn_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(req.mtls_meta.client_s_dn.as_bytes());
+    let midn_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(req.mtls_meta.client_i_dn.as_bytes());
+    let mser_str = req.mtls_meta.client_serial.as_str();
+    let mfp_str = req.mtls_meta.client_fingerprint.as_str();
+    let ts_str = current_unix_secs().to_string();
+    if let Some(sig) = compute_h3_loopback_mac(&H3LoopbackMacFields {
+        peer: &peer_str,
+        port: &port_str,
+        sni: sni_str,
+        vpol: vpol_str,
+        cver: cver_str,
+        cafp: &cafp_str,
+        msdn_b64: &msdn_b64,
+        midn_b64: &midn_b64,
+        mser: mser_str,
+        mfp: mfp_str,
+        ts: &ts_str,
+    }) {
+        let sig_hex = hex::encode(sig);
+        for (k, v) in [
+            ("x-nginora-h3-peer", peer_str.as_str()),
+            ("x-nginora-h3-port", port_str.as_str()),
+            ("x-nginora-h3-sni", sni_str),
+            ("x-nginora-h3-vpol", vpol_str),
+            ("x-nginora-h3-cver", cver_str),
+            ("x-nginora-h3-cafp", cafp_str.as_str()),
+            ("x-nginora-h3-msdn", msdn_b64.as_str()),
+            ("x-nginora-h3-midn", midn_b64.as_str()),
+            ("x-nginora-h3-mser", mser_str),
+            ("x-nginora-h3-mfp", mfp_str),
+            ("x-nginora-h3-ts", ts_str.as_str()),
+            ("x-nginora-h3-sig", sig_hex.as_str()),
+        ] {
+            wire.extend_from_slice(k.as_bytes());
+            wire.extend_from_slice(b": ");
+            wire.extend_from_slice(v.as_bytes());
+            wire.extend_from_slice(b"\r\n");
+        }
+    }
+
     wire.extend_from_slice(b"connection: close\r\n\r\n");
     wire.extend_from_slice(&req.body);
 
-    tokio::time::timeout(io_timeout, stream.write_all(&wire))
+    let raw = if use_tls {
+        tokio::time::timeout(
+            io_timeout,
+            exchange_over_tls_loopback(
+                stream,
+                target_addr,
+                req.server_name.as_deref(),
+                &wire,
+                max_response_bytes,
+            ),
+        )
         .await
-        .map_err(|_| Http3Error::Backend("loopback write timeout".to_owned()))??;
-
-    let mut raw = Vec::new();
-    let mut buf = [0_u8; 8192];
-    loop {
-        let n = tokio::time::timeout(io_timeout, stream.read(&mut buf))
+        .map_err(|_| Http3Error::Backend("TLS loopback I/O timeout".to_owned()))??
+    } else {
+        tokio::time::timeout(io_timeout, stream.write_all(&wire))
             .await
-            .map_err(|_| Http3Error::Backend("loopback read timeout".to_owned()))??;
-        if n == 0 {
-            break;
+            .map_err(|_| Http3Error::Backend("loopback write timeout".to_owned()))??;
+
+        let mut plain_raw = Vec::new();
+        let mut buf = [0_u8; 8192];
+        loop {
+            let n = tokio::time::timeout(io_timeout, stream.read(&mut buf))
+                .await
+                .map_err(|_| Http3Error::Backend("loopback read timeout".to_owned()))??;
+            if n == 0 {
+                break;
+            }
+            if plain_raw.len().saturating_add(n) > max_response_bytes.saturating_add(65_536) {
+                return Err(Http3Error::Backend(
+                    "loopback HTTP/1.1 response exceeded size limit".to_owned(),
+                ));
+            }
+            if let Some(chunk) = buf.get(..n) {
+                plain_raw.extend_from_slice(chunk);
+            }
         }
-        if raw.len().saturating_add(n) > max_response_bytes.saturating_add(65_536) {
-            return Err(Http3Error::Backend(
-                "loopback HTTP/1.1 response exceeded size limit".to_owned(),
-            ));
-        }
-        if let Some(chunk) = buf.get(..n) {
-            raw.extend_from_slice(chunk);
-        }
-    }
+        plain_raw
+    };
 
     parse_http1_response(&raw, req.method == Method::HEAD, max_response_bytes)
 }
@@ -631,6 +1780,7 @@ fn parse_http1_response(
 
 fn decode_http1_chunked(mut input: &[u8], max_body_bytes: usize) -> Result<Bytes, Http3Error> {
     let mut out = BytesMut::new();
+    let mut saw_terminator = false;
     while let Some(crlf) = input.windows(2).position(|w| w == b"\r\n") {
         let size_line = input
             .get(..crlf)
@@ -639,8 +1789,13 @@ fn decode_http1_chunked(mut input: &[u8], max_body_bytes: usize) -> Result<Bytes
         let hex_part = size_line.split(';').next().unwrap_or("").trim();
         let chunk_len = usize::from_str_radix(hex_part, 16)
             .map_err(|_| Http3Error::Backend(format!("invalid chunk size '{hex_part}'")))?;
-        input = input.get(crlf + 2..).unwrap_or(&[]);
+        input = input
+            .get(crlf + 2..)
+            .ok_or_else(|| Http3Error::Backend("truncated chunked line".to_owned()))?;
         if chunk_len == 0 {
+            if input.starts_with(b"\r\n") || input.windows(4).any(|w| w == b"\r\n\r\n") {
+                saw_terminator = true;
+            }
             break;
         }
         if out.len().saturating_add(chunk_len) > max_body_bytes {
@@ -651,8 +1806,18 @@ fn decode_http1_chunked(mut input: &[u8], max_body_bytes: usize) -> Result<Bytes
         let chunk = input
             .get(..chunk_len)
             .ok_or_else(|| Http3Error::Backend("truncated chunk payload".to_owned()))?;
+        if input.get(chunk_len..chunk_len + 2) != Some(b"\r\n") {
+            return Err(Http3Error::Backend(
+                "missing CRLF after chunk payload".to_owned(),
+            ));
+        }
         out.extend_from_slice(chunk);
         input = input.get(chunk_len + 2..).unwrap_or(&[]);
+    }
+    if !saw_terminator {
+        return Err(Http3Error::Backend(
+            "truncated chunked HTTP/1.1 body (missing 0\\r\\n\\r\\n)".to_owned(),
+        ));
     }
     Ok(out.freeze())
 }
@@ -1157,8 +2322,22 @@ pub fn qpack_encode_headers(headers: &[(&str, &str)]) -> Vec<u8> {
     out
 }
 
-/// Decodes a QPACK Header Block assuming `QPACK_MAX_TABLE_CAPACITY = 0` (static table + literals).
+/// Decodes a QPACK Header Block assuming `QPACK_MAX_TABLE_CAPACITY = 0` (static table + literals)
+/// with default `SETTINGS_MAX_FIELD_SECTION_SIZE` and header count limits (`NGN-AUDIT-018`).
 pub fn qpack_decode_headers(block: &[u8]) -> Result<Vec<(String, String)>, Http3Error> {
+    qpack_decode_headers_with_limits(
+        block,
+        DEFAULT_H3_MAX_FIELD_SECTION_SIZE,
+        MAX_H3_HEADER_COUNT,
+    )
+}
+
+/// Decodes a QPACK Header Block enforcing explicit field-section size and header count limits (`NGN-AUDIT-018`).
+pub fn qpack_decode_headers_with_limits(
+    block: &[u8],
+    max_field_section_bytes: u64,
+    max_header_count: usize,
+) -> Result<Vec<(String, String)>, Http3Error> {
     let (req_insert_count, ric_len) = decode_prefixed_int(block, 8)?;
     if req_insert_count != 0 {
         return Err(Http3Error::Qpack(
@@ -1173,8 +2352,14 @@ pub fn qpack_decode_headers(block: &[u8]) -> Result<Vec<(String, String)>, Http3
     let mut rest = after_ric.get(db_len..).unwrap_or(&[]);
 
     let mut headers = Vec::new();
+    let mut field_section_bytes = 0_u64;
     while let Some(&first) = rest.first() {
-        if (first & 0x80) != 0 {
+        if headers.len() >= max_header_count {
+            return Err(Http3Error::Qpack(
+                "HTTP/3 header count exceeded limit".to_owned(),
+            ));
+        }
+        let (name, value, next_rest) = if (first & 0x80) != 0 {
             // Indexed Field Line: 1 T Index(6+)
             let is_static = (first & 0x40) != 0;
             if !is_static {
@@ -1188,8 +2373,11 @@ pub fn qpack_decode_headers(block: &[u8]) -> Result<Vec<(String, String)>, Http3
             let &(name, value) = QPACK_STATIC_TABLE
                 .get(idx)
                 .ok_or_else(|| Http3Error::Qpack(format!("invalid static table index {idx}")))?;
-            headers.push((name.to_owned(), value.to_owned()));
-            rest = rest.get(consumed..).unwrap_or(&[]);
+            (
+                name.to_owned(),
+                value.to_owned(),
+                rest.get(consumed..).unwrap_or(&[]),
+            )
         } else if (first & 0xc0) == 0x40 {
             // Literal Field Line with Name Reference: 01 N T NameIdx(4+)
             let is_static = (first & 0x10) != 0;
@@ -1208,8 +2396,11 @@ pub fn qpack_decode_headers(block: &[u8]) -> Result<Vec<(String, String)>, Http3
             let (val_bytes, val_len) = decode_qpack_string(after_idx, 7)?;
             let value = String::from_utf8(val_bytes)
                 .map_err(|_| Http3Error::Qpack("non-UTF-8 header value".to_owned()))?;
-            headers.push((name.to_owned(), value));
-            rest = after_idx.get(val_len..).unwrap_or(&[]);
+            (
+                name.to_owned(),
+                value,
+                after_idx.get(val_len..).unwrap_or(&[]),
+            )
         } else if (first & 0xe0) == 0x20 {
             // Literal Field Line with Literal Name: 001 N H NameLen(3+)
             let (name_bytes, name_len) = decode_qpack_string(rest, 3)?;
@@ -1219,14 +2410,24 @@ pub fn qpack_decode_headers(block: &[u8]) -> Result<Vec<(String, String)>, Http3
             let (val_bytes, val_len) = decode_qpack_string(after_name, 7)?;
             let value = String::from_utf8(val_bytes)
                 .map_err(|_| Http3Error::Qpack("non-UTF-8 header value".to_owned()))?;
-            headers.push((name, value));
-            rest = after_name.get(val_len..).unwrap_or(&[]);
+            (name, value, after_name.get(val_len..).unwrap_or(&[]))
         } else {
             // Post-base indexed (0001...) or post-base literal name ref (0000...)
             return Err(Http3Error::Qpack(
                 "post-base QPACK reference rejected with dynamic table capacity 0".to_owned(),
             ));
+        };
+        let entry_cost = (name.len() as u64)
+            .saturating_add(value.len() as u64)
+            .saturating_add(32);
+        field_section_bytes = field_section_bytes.saturating_add(entry_cost);
+        if field_section_bytes > max_field_section_bytes {
+            return Err(Http3Error::Qpack(
+                "QPACK decoded field section exceeded SETTINGS_MAX_FIELD_SECTION_SIZE".to_owned(),
+            ));
         }
+        headers.push((name, value));
+        rest = next_rest;
     }
     Ok(headers)
 }
@@ -1326,10 +2527,11 @@ impl Http3Service {
 
     fn build_quinn_server_config(&self) -> Result<quinn::ServerConfig, Http3Error> {
         let provider = server_crypto_provider();
+        let client_verifier = Arc::new(Http3ClientCertVerifier(Arc::clone(&self.cert_store)));
         let mut tls_cfg = rustls::ServerConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&rustls::version::TLS13])
             .map_err(|e| Http3Error::InvalidTls(format!("TLS 1.3 config failed: {e}")))?
-            .with_no_client_auth()
+            .with_client_cert_verifier(client_verifier)
             .with_cert_resolver(Arc::new(Http3CertResolver(Arc::clone(&self.cert_store))));
         tls_cfg.alpn_protocols = vec![H3_ALPN.to_vec()];
         tls_cfg.max_early_data_size = 0;
@@ -1396,12 +2598,14 @@ impl Service for Http3Service {
 
         for bound in endpoints {
             let backend = Arc::clone(&self.backend);
+            let cert_store = Arc::clone(&self.cert_store);
             let max_field_section_size = self.max_field_section_size;
             let max_body_bytes = self.max_body_bytes;
             let sd = shutdown.clone();
             handles.push(tokio::spawn(run_quic_endpoint(
                 bound.endpoint,
                 bound.local_addr,
+                cert_store,
                 backend,
                 max_field_section_size,
                 max_body_bytes,
@@ -1428,11 +2632,13 @@ impl Service for Http3Service {
 async fn run_quic_endpoint(
     endpoint: quinn::Endpoint,
     local_addr: SocketAddr,
+    cert_store: Arc<ArcSwap<Http3CertStore>>,
     backend: Arc<dyn Http3BackendHandler>,
     max_field_section_size: u64,
     max_body_bytes: usize,
     mut shutdown: ShutdownWatch,
 ) {
+    let server_port = local_addr.port();
     loop {
         if *shutdown.borrow() {
             break;
@@ -1444,12 +2650,15 @@ async fn run_quic_endpoint(
                     break;
                 };
                 let backend_c = Arc::clone(&backend);
+                let store_c = Arc::clone(&cert_store);
                 let sd = shutdown.clone();
                 tokio::spawn(async move {
                     match incoming.await {
                         Ok(conn) => {
                             handle_h3_connection(
                                 conn,
+                                server_port,
+                                store_c,
                                 backend_c,
                                 max_field_section_size,
                                 max_body_bytes,
@@ -1471,6 +2680,8 @@ async fn run_quic_endpoint(
 
 async fn handle_h3_connection(
     conn: quinn::Connection,
+    server_port: u16,
+    cert_store: Arc<ArcSwap<Http3CertStore>>,
     backend: Arc<dyn Http3BackendHandler>,
     max_field_section_size: u64,
     max_body_bytes: usize,
@@ -1481,6 +2692,64 @@ async fn handle_h3_connection(
         .handshake_data()
         .and_then(|d| d.downcast::<HandshakeData>().ok())
         .and_then(|hs| hs.server_name);
+
+    let (verify_client_policy, handshake_ca_fingerprint, ca_verifier) = {
+        let store = cert_store.load();
+        store.resolve_mtls_policy(server_name.as_deref())
+    };
+    let peer_certs = conn
+        .peer_identity()
+        .and_then(|id| id.downcast::<Vec<CertificateDer<'static>>>().ok());
+    let (client_verify, client_s_dn, client_i_dn, client_serial, client_fingerprint) =
+        if let Some(ref certs) = peer_certs
+            && let Some(end_entity) = certs.first()
+        {
+            let mut sha1_h = Sha1::new();
+            Sha1Digest::update(&mut sha1_h, end_entity.as_ref());
+            let fp = hex::encode(Sha1Digest::finalize(sha1_h));
+            let (s_dn, i_dn, serial) = extract_peer_x509_meta_der_h3(end_entity.as_ref());
+            let status = if verify_client_policy.eq_ignore_ascii_case("off") {
+                "NONE".to_owned()
+            } else if let Some(ref v) = ca_verifier {
+                let inters = certs.get(1..).unwrap_or(&[]);
+                match v.verify_client_cert(end_entity, inters, UnixTime::now()) {
+                    Ok(_) => "SUCCESS".to_owned(),
+                    Err(e) => format!("FAILED:{e}"),
+                }
+            } else {
+                "FAILED:no CA configured".to_owned()
+            };
+            (status, s_dn, i_dn, serial, fp)
+        } else {
+            (
+                "NONE".to_owned(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+            )
+        };
+
+    if (verify_client_policy.eq_ignore_ascii_case("on") && client_verify != "SUCCESS")
+        || (verify_client_policy.eq_ignore_ascii_case("optional")
+            && client_verify.starts_with("FAILED:"))
+    {
+        conn.close(
+            quinn::VarInt::from_u32(H3_GENERAL_PROTOCOL_ERROR),
+            b"client certificate verification failed",
+        );
+        return;
+    }
+
+    let mtls_meta = Http3MtlsMeta {
+        verify_client_policy,
+        client_verify,
+        handshake_ca_fingerprint,
+        client_s_dn,
+        client_i_dn,
+        client_serial,
+        client_fingerprint,
+    };
 
     // Open server HTTP/3 control stream (RFC 9114 §6.2.1) and keep it alive for connection lifetime.
     let mut ctrl_send = match conn.open_uni().await {
@@ -1503,11 +2772,14 @@ async fn handle_h3_connection(
     }
 
     // Accept client unidirectional streams (control, QPACK encoder/decoder, GREASE).
+    let seen_control = Arc::new(AtomicBool::new(false));
     let uni_conn = conn.clone();
+    let uni_seen_control = Arc::clone(&seen_control);
     let uni_task = tokio::spawn(async move {
         while let Ok(recv) = uni_conn.accept_uni().await {
             let c = uni_conn.clone();
-            tokio::spawn(handle_client_uni_stream(c, recv));
+            let sc = Arc::clone(&uni_seen_control);
+            tokio::spawn(handle_client_uni_stream(c, recv, sc));
         }
     });
 
@@ -1527,14 +2799,16 @@ async fn handle_h3_connection(
                     Ok((send, recv)) => {
                         let b = Arc::clone(&backend);
                         let sni = server_name.clone();
-                        tokio::spawn(handle_h3_request_stream(
-                            send,
-                            recv,
+                        let mtls = mtls_meta.clone();
+                        let stream_ctx = H3StreamCtx {
                             peer_addr,
-                            sni,
-                            b,
+                            server_port,
+                            server_name: sni,
+                            mtls_meta: mtls,
+                            max_field_section_size,
                             max_body_bytes,
-                        ));
+                        };
+                        tokio::spawn(handle_h3_request_stream(send, recv, stream_ctx, b));
                     }
                     Err(_) => break,
                 }
@@ -1546,7 +2820,11 @@ async fn handle_h3_connection(
     uni_task.abort();
 }
 
-async fn handle_client_uni_stream(conn: quinn::Connection, mut recv: quinn::RecvStream) {
+async fn handle_client_uni_stream(
+    conn: quinn::Connection,
+    mut recv: quinn::RecvStream,
+    seen_control: Arc<AtomicBool>,
+) {
     let mut buf = BytesMut::with_capacity(256);
     let stream_type = loop {
         if !buf.is_empty() {
@@ -1568,6 +2846,13 @@ async fn handle_client_uni_stream(conn: quinn::Connection, mut recv: quinn::Recv
         let mut tmp = [0_u8; 64];
         match recv.read(&mut tmp).await {
             Ok(Some(n)) => {
+                if buf.len().saturating_add(n) > MAX_H3_CONTROL_BUF_BYTES {
+                    conn.close(
+                        quinn::VarInt::from_u32(H3_EXCESSIVE_LOAD),
+                        b"uni stream header exceeded buffer limit",
+                    );
+                    return;
+                }
                 if let Some(slice) = tmp.get(..n) {
                     buf.extend_from_slice(slice);
                 }
@@ -1578,6 +2863,13 @@ async fn handle_client_uni_stream(conn: quinn::Connection, mut recv: quinn::Recv
 
     match stream_type {
         H3_UNI_CONTROL => {
+            if seen_control.swap(true, Ordering::AcqRel) {
+                conn.close(
+                    quinn::VarInt::from_u32(H3_STREAM_CREATION_ERROR),
+                    b"duplicate client control stream",
+                );
+                return;
+            }
             let mut seen_settings = false;
             loop {
                 while !buf.is_empty() {
@@ -1648,6 +2940,13 @@ async fn handle_client_uni_stream(conn: quinn::Connection, mut recv: quinn::Recv
                 let mut tmp = [0_u8; 512];
                 match recv.read(&mut tmp).await {
                     Ok(Some(n)) => {
+                        if buf.len().saturating_add(n) > MAX_H3_CONTROL_BUF_BYTES {
+                            conn.close(
+                                quinn::VarInt::from_u32(H3_EXCESSIVE_LOAD),
+                                b"control stream buffer exceeded 64 KiB",
+                            );
+                            return;
+                        }
                         if let Some(slice) = tmp.get(..n) {
                             buf.extend_from_slice(slice);
                         }
@@ -1702,15 +3001,32 @@ fn validate_settings_payload(mut payload: &[u8]) -> Result<(), Http3Error> {
     Ok(())
 }
 
+struct H3StreamCtx {
+    peer_addr: SocketAddr,
+    server_port: u16,
+    server_name: Option<String>,
+    mtls_meta: Http3MtlsMeta,
+    max_field_section_size: u64,
+    max_body_bytes: usize,
+}
+
 async fn handle_h3_request_stream(
     mut send: quinn::SendStream,
     mut recv: quinn::RecvStream,
-    peer_addr: SocketAddr,
-    server_name: Option<String>,
+    stream_ctx: H3StreamCtx,
     backend: Arc<dyn Http3BackendHandler>,
-    max_body_bytes: usize,
 ) {
-    let req = match read_h3_request(&mut recv, peer_addr, server_name, max_body_bytes).await {
+    let peer_addr = stream_ctx.peer_addr;
+    let max_field_section_size = stream_ctx.max_field_section_size;
+    let max_body_bytes = stream_ctx.max_body_bytes;
+    let req = match read_h3_request(
+        &mut recv,
+        stream_ctx,
+        max_field_section_size,
+        max_body_bytes,
+    )
+    .await
+    {
         Ok(r) => r,
         Err((code, msg)) => {
             debug!(peer = %peer_addr, code, error = %msg, "HTTP/3 request stream error");
@@ -1729,8 +3045,8 @@ async fn handle_h3_request_stream(
 
 async fn read_h3_request(
     recv: &mut quinn::RecvStream,
-    peer_addr: SocketAddr,
-    server_name: Option<String>,
+    stream_ctx: H3StreamCtx,
+    max_field_section_size: u64,
     max_body_bytes: usize,
 ) -> Result<Http3Request, (u32, String)> {
     let mut buf = BytesMut::with_capacity(1024);
@@ -1766,18 +3082,43 @@ async fn read_h3_request(
                 ));
             }
 
+            if frame_type == H3_FRAME_HEADERS && (payload_len as u64) > max_field_section_size {
+                return Err((
+                    H3_EXCESSIVE_LOAD,
+                    "HTTP/3 HEADERS payload exceeded max_field_section_size".to_owned(),
+                ));
+            }
+
             let _ = buf.split_to(header_len);
             let payload = buf.split_to(payload_len);
 
             match frame_type {
                 H3_FRAME_HEADERS => {
                     if parsed_headers.is_none() {
-                        let decoded = qpack_decode_headers(&payload)
-                            .map_err(|e| (H3_QPACK_DECOMPRESSION_FAILED, e.to_string()))?;
+                        let decoded = qpack_decode_headers_with_limits(
+                            &payload,
+                            max_field_section_size,
+                            MAX_H3_HEADER_COUNT,
+                        )
+                        .map_err(|e| (H3_QPACK_DECOMPRESSION_FAILED, e.to_string()))?;
                         parsed_headers = Some(decoded);
                     } else if !seen_trailers {
-                        let _ = qpack_decode_headers(&payload)
-                            .map_err(|e| (H3_QPACK_DECOMPRESSION_FAILED, e.to_string()))?;
+                        let decoded_trailers = qpack_decode_headers_with_limits(
+                            &payload,
+                            max_field_section_size,
+                            MAX_H3_HEADER_COUNT,
+                        )
+                        .map_err(|e| (H3_QPACK_DECOMPRESSION_FAILED, e.to_string()))?;
+                        for (t_name, _) in &decoded_trailers {
+                            if t_name.starts_with(':')
+                                || t_name.bytes().any(|b| b.is_ascii_uppercase())
+                            {
+                                return Err((
+                                    H3_MESSAGE_ERROR,
+                                    "invalid HTTP/3 trailer header name".to_owned(),
+                                ));
+                            }
+                        }
                         seen_trailers = true;
                     } else {
                         return Err((H3_FRAME_UNEXPECTED, "duplicate trailing HEADERS".to_owned()));
@@ -1837,24 +3178,28 @@ async fn read_h3_request(
             "request stream ended without HEADERS".to_owned(),
         )
     })?;
-    build_http3_request(raw_headers, body.freeze(), peer_addr, server_name)
+    build_http3_request(raw_headers, body.freeze(), stream_ctx)
         .map_err(|msg| (H3_MESSAGE_ERROR, msg))
 }
 
 fn build_http3_request(
     raw_headers: Vec<(String, String)>,
     body: Bytes,
-    peer_addr: SocketAddr,
-    server_name: Option<String>,
+    stream_ctx: H3StreamCtx,
 ) -> Result<Http3Request, String> {
     let mut method_str: Option<String> = None;
     let mut path_str: Option<String> = None;
     let mut scheme_str: Option<String> = None;
     let mut authority_str: Option<String> = None;
     let mut seen_regular = false;
+    let mut host_values: Vec<String> = Vec::new();
+    let mut cl_values: Vec<String> = Vec::new();
     let mut headers = HeaderMap::new();
 
     for (name, value) in raw_headers {
+        if name.bytes().any(|b| b.is_ascii_uppercase()) {
+            return Err(format!("uppercase HTTP/3 field name '{name}' rejected"));
+        }
         if let Some(pseudo) = name.strip_prefix(':') {
             if seen_regular {
                 return Err("pseudo-header appeared after regular header".to_owned());
@@ -1895,6 +3240,11 @@ fn build_http3_request(
                 .map_err(|_| format!("invalid HTTP/3 header name '{name}'"))?;
             let hv = HeaderValue::from_str(&value)
                 .map_err(|_| format!("invalid HTTP/3 header value for '{name}'"))?;
+            if name == "host" {
+                host_values.push(value.clone());
+            } else if name == "content-length" {
+                cl_values.push(value.clone());
+            }
             headers.append(hn, hv);
         }
     }
@@ -1904,11 +3254,50 @@ fn build_http3_request(
         Method::from_bytes(method_raw.as_bytes()).map_err(|_| "invalid :method".to_owned())?;
 
     if method != Method::CONNECT {
-        if scheme_str.is_none() {
-            return Err("missing :scheme".to_owned());
+        let scheme = scheme_str.ok_or_else(|| "missing :scheme".to_owned())?;
+        if scheme != "https" && scheme != "http" {
+            return Err(format!("unsupported :scheme '{scheme}'"));
         }
         if path_str.as_deref().is_none_or(str::is_empty) {
             return Err("missing or empty :path".to_owned());
+        }
+    }
+
+    if host_values.len() > 1 {
+        return Err("duplicate Host header in HTTP/3 request".to_owned());
+    }
+    if let Some(ref auth) = authority_str {
+        if auth.is_empty()
+            || auth.contains('@')
+            || auth
+                .bytes()
+                .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+            || auth.parse::<http::uri::Authority>().is_err()
+        {
+            return Err("invalid :authority pseudo-header".to_owned());
+        }
+        if let Some(host_val) = host_values.first()
+            && !host_val.eq_ignore_ascii_case(auth)
+        {
+            return Err("mismatched :authority and Host headers".to_owned());
+        }
+    }
+
+    if !cl_values.is_empty() {
+        if cl_values.len() > 1 {
+            return Err("duplicate content-length header in HTTP/3 request".to_owned());
+        }
+        if let Some(cl_raw) = cl_values.first() {
+            let trimmed = cl_raw.trim();
+            if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+                return Err("invalid content-length header".to_owned());
+            }
+            let declared_len: u64 = trimmed
+                .parse()
+                .map_err(|_| "content-length overflow".to_owned())?;
+            if declared_len != body.len() as u64 {
+                return Err("content-length does not match HTTP/3 request body length".to_owned());
+            }
         }
     }
 
@@ -1929,8 +3318,10 @@ fn build_http3_request(
         uri,
         headers,
         body,
-        peer_addr,
-        server_name,
+        peer_addr: stream_ctx.peer_addr,
+        server_port: stream_ctx.server_port,
+        server_name: stream_ctx.server_name,
+        mtls_meta: stream_ctx.mtls_meta,
     })
 }
 

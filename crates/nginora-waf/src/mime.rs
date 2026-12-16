@@ -117,7 +117,7 @@ pub fn classify_body_mime(content_type: Option<&str>, body: &[u8]) -> BodyMimeKi
     if starts_with_ignore_ascii_case_bytes(trimmed, b"<?xml") {
         return BodyMimeKind::Xml;
     }
-    if detect_multipart_boundary(None, body).is_some() {
+    if !detect_multipart_boundaries(None, body).0.is_empty() {
         return BodyMimeKind::MultipartFormData;
     }
     BodyMimeKind::PlainText
@@ -190,6 +190,13 @@ pub fn parse_json_tokens(input: &str, max_depth: usize) -> ParsedBodyTokens {
         let Some(&b) = bytes.get(pos) else {
             break;
         };
+        if tokens.len() >= MAX_EXTRACTED_TOKENS {
+            fallback_raw_tail = input
+                .get(pos..)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            break;
+        }
 
         let top = stack.last().copied();
         match top {
@@ -280,6 +287,10 @@ pub fn parse_json_tokens(input: &str, max_depth: usize) -> ParsedBodyTokens {
             b'{' => {
                 if stack.len() >= max_depth {
                     depth_exceeded = true;
+                    fallback_raw_tail = input
+                        .get(pos..)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
                     break;
                 }
                 stack.push(JsonContainer::ObjectExpectKeyOrEnd);
@@ -288,6 +299,10 @@ pub fn parse_json_tokens(input: &str, max_depth: usize) -> ParsedBodyTokens {
             b'[' => {
                 if stack.len() >= max_depth {
                     depth_exceeded = true;
+                    fallback_raw_tail = input
+                        .get(pos..)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
                     break;
                 }
                 stack.push(JsonContainer::ArrayExpectValueOrEnd);
@@ -436,11 +451,24 @@ fn consume_json_number(bytes: &[u8], mut pos: usize) -> Option<usize> {
 #[must_use]
 pub fn parse_form_urlencoded_tokens(input: &str) -> ParsedBodyTokens {
     let mut tokens = Vec::new();
-    for pair in input.split('&') {
+    let mut fallback_raw_tail: Option<String> = None;
+    let mut cursor = 0_usize;
+
+    while cursor < input.len() {
+        let rest = input.get(cursor..).unwrap_or("");
+        let (pair, next_cursor) = match rest.find('&') {
+            Some(amp_idx) => (
+                rest.get(..amp_idx).unwrap_or(""),
+                cursor.saturating_add(amp_idx).saturating_add(1),
+            ),
+            None => (rest, input.len()),
+        };
         if pair.is_empty() {
+            cursor = next_cursor;
             continue;
         }
         if tokens.len() >= MAX_EXTRACTED_TOKENS {
+            fallback_raw_tail = (!rest.is_empty()).then(|| rest.to_owned());
             break;
         }
         match pair.split_once('=') {
@@ -451,7 +479,13 @@ pub fn parse_form_urlencoded_tokens(input: &str) -> ParsedBodyTokens {
                         text: k.to_owned(),
                     });
                 }
-                if !v.is_empty() && tokens.len() < MAX_EXTRACTED_TOKENS {
+                if !v.is_empty() {
+                    if tokens.len() >= MAX_EXTRACTED_TOKENS {
+                        let tail_start = cursor.saturating_add(k.len()).saturating_add(1);
+                        let tail = input.get(tail_start..).unwrap_or(v);
+                        fallback_raw_tail = (!tail.is_empty()).then(|| tail.to_owned());
+                        break;
+                    }
                     tokens.push(BodyToken {
                         kind: BodyTokenKind::Value,
                         text: v.to_owned(),
@@ -465,13 +499,14 @@ pub fn parse_form_urlencoded_tokens(input: &str) -> ParsedBodyTokens {
                 });
             }
         }
+        cursor = next_cursor;
     }
 
     ParsedBodyTokens {
         mime_kind: BodyMimeKind::FormUrlEncoded,
         tokens,
         depth_exceeded: false,
-        fallback_raw_tail: None,
+        fallback_raw_tail,
     }
 }
 
@@ -482,7 +517,21 @@ pub fn parse_form_urlencoded_tokens(input: &str) -> ParsedBodyTokens {
 /// Extracts field names, filenames, and inspectable text/structured parts from `multipart/form-data`.
 #[must_use]
 pub fn parse_multipart_tokens(body: &[u8], content_type: Option<&str>) -> ParsedBodyTokens {
-    let Some(boundary) = detect_multipart_boundary(content_type, body) else {
+    let (candidates, has_ambiguous_boundaries) = detect_multipart_boundaries(content_type, body);
+    let mut selected: Option<(Vec<u8>, usize, usize, bool)> = None;
+    for boundary in &candidates {
+        let mut cand_delim = Vec::with_capacity(boundary.len().saturating_add(2));
+        cand_delim.extend_from_slice(b"--");
+        cand_delim.extend_from_slice(boundary.as_bytes());
+        if let Some((first_pos, after_first, first_closing)) =
+            find_boundary_marker(body, &cand_delim, 0)
+        {
+            selected = Some((cand_delim, first_pos, after_first, first_closing));
+            break;
+        }
+    }
+
+    let Some((delim, first_pos, mut cursor, first_is_closing)) = selected else {
         let text = String::from_utf8_lossy(body).into_owned();
         return ParsedBodyTokens {
             mime_kind: BodyMimeKind::MultipartFormData,
@@ -492,45 +541,58 @@ pub fn parse_multipart_tokens(body: &[u8], content_type: Option<&str>) -> Parsed
         };
     };
 
-    let mut delim = Vec::with_capacity(boundary.len().saturating_add(2));
-    delim.extend_from_slice(b"--");
-    delim.extend_from_slice(boundary.as_bytes());
-
     let mut tokens = Vec::new();
     let mut depth_exceeded = false;
-    let mut fallback_raw_tail: Option<String> = None;
+    let mut fallback_raw_tail: Option<String> = if has_ambiguous_boundaries {
+        let raw = String::from_utf8_lossy(body).into_owned();
+        (!raw.is_empty()).then_some(raw)
+    } else {
+        None
+    };
 
-    let Some(first_pos) = find_subslice(body, &delim, 0) else {
-        let text = String::from_utf8_lossy(body).into_owned();
+    // Inspect any non-whitespace preamble before the first boundary marker so payloads
+    // smuggled in the MIME preamble cannot evade inspection.
+    if first_pos > 0
+        && let Some(preamble) = body.get(..first_pos)
+        && !trim_ascii_bytes(preamble).is_empty()
+        && tokens.len() < MAX_EXTRACTED_TOKENS
+    {
+        tokens.push(BodyToken {
+            kind: BodyTokenKind::Value,
+            text: String::from_utf8_lossy(preamble).into_owned(),
+        });
+    }
+
+    if first_is_closing {
+        if let Some(epilogue) = body.get(cursor..)
+            && !trim_ascii_bytes(epilogue).is_empty()
+        {
+            if tokens.len() < MAX_EXTRACTED_TOKENS {
+                tokens.push(BodyToken {
+                    kind: BodyTokenKind::Value,
+                    text: String::from_utf8_lossy(epilogue).into_owned(),
+                });
+            } else if fallback_raw_tail.is_none() {
+                let tail = String::from_utf8_lossy(epilogue).into_owned();
+                fallback_raw_tail = (!tail.is_empty()).then_some(tail);
+            }
+        }
         return ParsedBodyTokens {
             mime_kind: BodyMimeKind::MultipartFormData,
             tokens,
             depth_exceeded: false,
-            fallback_raw_tail: (!text.is_empty()).then_some(text),
+            fallback_raw_tail,
         };
-    };
+    }
 
-    let mut cursor = first_pos.saturating_add(delim.len());
     let mut parts_seen = 0_usize;
 
     while cursor < body.len()
         && parts_seen < MAX_MULTIPART_PARTS
         && tokens.len() < MAX_EXTRACTED_TOKENS
     {
-        // Closing boundary `--{boundary}--` ends the multipart body.
-        if body.get(cursor..cursor.saturating_add(2)) == Some(b"--".as_slice()) {
-            break;
-        }
-        if body.get(cursor..cursor.saturating_add(2)) == Some(b"\r\n".as_slice()) {
-            cursor = cursor.saturating_add(2);
-        } else if body.get(cursor) == Some(&b'\n') {
-            cursor = cursor.saturating_add(1);
-        } else {
-            break;
-        }
-
-        let next_boundary_pos = find_subslice(body, &delim, cursor);
-        let part_end = next_boundary_pos.unwrap_or(body.len());
+        let next_boundary = find_boundary_marker(body, &delim, cursor);
+        let part_end = next_boundary.map_or(body.len(), |(pos, _, _)| pos);
         let raw_part = body.get(cursor..part_end).unwrap_or(&[]);
         // Trim trailing CRLF / LF before the boundary marker.
         let part = raw_part
@@ -573,6 +635,12 @@ pub fn parse_multipart_tokens(body: &[u8], content_type: Option<&str>) -> Parsed
                         }
                         for tok in nested.tokens {
                             if tokens.len() >= MAX_EXTRACTED_TOKENS {
+                                if fallback_raw_tail.is_none() {
+                                    let tail =
+                                        String::from_utf8_lossy(body.get(cursor..).unwrap_or(&[]))
+                                            .into_owned();
+                                    fallback_raw_tail = (!tail.is_empty()).then_some(tail);
+                                }
                                 break;
                             }
                             tokens.push(tok);
@@ -589,12 +657,47 @@ pub fn parse_multipart_tokens(body: &[u8], content_type: Option<&str>) -> Parsed
                     }
                 }
             }
+        } else if !trim_ascii_bytes(part).is_empty()
+            && !looks_binary_bytes(part)
+            && tokens.len() < MAX_EXTRACTED_TOKENS
+        {
+            tokens.push(BodyToken {
+                kind: BodyTokenKind::Value,
+                text: String::from_utf8_lossy(part).into_owned(),
+            });
         }
 
         parts_seen = parts_seen.saturating_add(1);
-        match next_boundary_pos {
-            Some(pos) => cursor = pos.saturating_add(delim.len()),
-            None => break,
+        match next_boundary {
+            Some((_, next_cursor, true)) => {
+                if let Some(epilogue) = body.get(next_cursor..)
+                    && !trim_ascii_bytes(epilogue).is_empty()
+                {
+                    if tokens.len() < MAX_EXTRACTED_TOKENS {
+                        tokens.push(BodyToken {
+                            kind: BodyTokenKind::Value,
+                            text: String::from_utf8_lossy(epilogue).into_owned(),
+                        });
+                    } else if fallback_raw_tail.is_none() {
+                        let tail = String::from_utf8_lossy(epilogue).into_owned();
+                        fallback_raw_tail = (!tail.is_empty()).then_some(tail);
+                    }
+                }
+                cursor = body.len();
+                break;
+            }
+            Some((_, next_cursor, false)) => cursor = next_cursor,
+            None => {
+                cursor = body.len();
+                break;
+            }
+        }
+    }
+
+    if cursor < body.len() && fallback_raw_tail.is_none() {
+        let tail = String::from_utf8_lossy(body.get(cursor..).unwrap_or(&[])).into_owned();
+        if !tail.is_empty() {
+            fallback_raw_tail = Some(tail);
         }
     }
 
@@ -603,6 +706,116 @@ pub fn parse_multipart_tokens(body: &[u8], content_type: Option<&str>) -> Parsed
         tokens,
         depth_exceeded,
         fallback_raw_tail,
+    }
+}
+
+fn find_boundary_marker(
+    body: &[u8],
+    delim: &[u8],
+    mut from: usize,
+) -> Option<(usize, usize, bool)> {
+    while let Some(marker_pos) = find_subslice(body, delim, from) {
+        let at_line_start =
+            marker_pos == 0 || body.get(marker_pos.saturating_sub(1)) == Some(&b'\n');
+        if at_line_start {
+            let mut after = marker_pos.saturating_add(delim.len());
+            let is_closing = body.get(after..after.saturating_add(2)) == Some(b"--".as_slice());
+            if is_closing {
+                after = after.saturating_add(2);
+            }
+            // RFC 2046 optional transport-padding LWSP (`SP` / `HTAB`) before line break.
+            while let Some(&b) = body.get(after) {
+                if matches!(b, b' ' | b'\t') {
+                    after = after.saturating_add(1);
+                } else {
+                    break;
+                }
+            }
+            if body.get(after..after.saturating_add(2)) == Some(b"\r\n".as_slice()) {
+                return Some((marker_pos, after.saturating_add(2), is_closing));
+            }
+            if body.get(after) == Some(&b'\n') {
+                return Some((marker_pos, after.saturating_add(1), is_closing));
+            }
+            if is_closing && after == body.len() {
+                return Some((marker_pos, after, true));
+            }
+        }
+        from = marker_pos.saturating_add(1);
+    }
+    None
+}
+
+fn trim_ascii_bytes(mut bytes: &[u8]) -> &[u8] {
+    while let Some(&first) = bytes.first() {
+        if first.is_ascii_whitespace() {
+            bytes = bytes.get(1..).unwrap_or(&[]);
+        } else {
+            break;
+        }
+    }
+    while let Some(&last) = bytes.last() {
+        if last.is_ascii_whitespace() {
+            bytes = bytes.get(..bytes.len().saturating_sub(1)).unwrap_or(&[]);
+        } else {
+            break;
+        }
+    }
+    bytes
+}
+
+fn split_header_params_quoted(input: &str) -> Vec<&str> {
+    let bytes = input.as_bytes();
+    let mut parts = Vec::new();
+    let mut start = 0_usize;
+    let mut in_quotes = false;
+    let mut escaped = false;
+
+    for (idx, &b) in bytes.iter().enumerate() {
+        if in_quotes {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_quotes = false;
+            }
+        } else if b == b'"' {
+            in_quotes = true;
+        } else if b == b';' {
+            if let Some(seg) = input.get(start..idx) {
+                parts.push(seg);
+            }
+            start = idx.saturating_add(1);
+        }
+    }
+    if let Some(seg) = input.get(start..) {
+        parts.push(seg);
+    }
+    parts
+}
+
+fn unquote_param_value(raw: &str) -> String {
+    let val = raw.trim();
+    if let Some(inner) = val.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        let mut out = String::with_capacity(inner.len());
+        let mut escaped = false;
+        for ch in inner.chars() {
+            if escaped {
+                out.push(ch);
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else {
+                out.push(ch);
+            }
+        }
+        if escaped {
+            out.push('\\');
+        }
+        out
+    } else {
+        val.to_owned()
     }
 }
 
@@ -646,18 +859,13 @@ fn parse_part_headers(headers: &str) -> PartHeaderMeta {
 }
 
 fn extract_disposition_param(header_val: &str, key: &str) -> Option<String> {
-    for part in header_val.split(';') {
+    for part in split_header_params_quoted(header_val) {
         let trimmed = part.trim();
         let Some((k, v)) = trimmed.split_once('=') else {
             continue;
         };
         if k.trim().eq_ignore_ascii_case(key) {
-            let val = v.trim();
-            let unquoted = val
-                .strip_prefix('"')
-                .and_then(|s| s.strip_suffix('"'))
-                .unwrap_or(val);
-            return Some(unquoted.to_owned());
+            return Some(unquote_param_value(v));
         }
     }
     None
@@ -666,7 +874,7 @@ fn extract_disposition_param(header_val: &str, key: &str) -> Option<String> {
 fn is_binary_part(part_ct: Option<&str>, has_filename: bool, part_body: &[u8]) -> bool {
     if let Some(ct) = part_ct {
         let base = ct.split(';').next().unwrap_or(ct).trim();
-        return base.eq_ignore_ascii_case("application/octet-stream")
+        let declared_binary = base.eq_ignore_ascii_case("application/octet-stream")
             || starts_with_ignore_ascii_case(base, "image/")
             || starts_with_ignore_ascii_case(base, "video/")
             || starts_with_ignore_ascii_case(base, "audio/")
@@ -675,12 +883,13 @@ fn is_binary_part(part_ct: Option<&str>, has_filename: bool, part_body: &[u8]) -
             || base.eq_ignore_ascii_case("application/zip")
             || base.eq_ignore_ascii_case("application/gzip")
             || base.eq_ignore_ascii_case("application/wasm");
+        return declared_binary && looks_binary_bytes(part_body);
     }
 
     has_filename && looks_binary_bytes(part_body)
 }
 
-fn looks_binary_bytes(bytes: &[u8]) -> bool {
+pub(crate) fn looks_binary_bytes(bytes: &[u8]) -> bool {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n")
         || bytes.starts_with(b"\xff\xd8\xff")
         || bytes.starts_with(b"%PDF-")
@@ -713,37 +922,47 @@ fn split_multipart_headers(part: &[u8]) -> Option<(&[u8], &[u8])> {
     None
 }
 
-fn detect_multipart_boundary(content_type: Option<&str>, body: &[u8]) -> Option<String> {
+fn detect_multipart_boundaries(content_type: Option<&str>, body: &[u8]) -> (Vec<String>, bool) {
+    let mut candidates: Vec<String> = Vec::new();
     if let Some(ct) = content_type {
-        for param in ct.split(';').skip(1) {
+        for param in split_header_params_quoted(ct).into_iter().skip(1) {
             let trimmed = param.trim();
             if let Some((k, v)) = trimmed.split_once('=')
                 && k.trim().eq_ignore_ascii_case("boundary")
             {
-                let unquoted = v
-                    .trim()
-                    .strip_prefix('"')
-                    .and_then(|s| s.strip_suffix('"'))
-                    .unwrap_or(v.trim());
-                if !unquoted.is_empty() && unquoted.len() <= 128 {
-                    return Some(unquoted.to_owned());
+                let unquoted = unquote_param_value(v);
+                if !unquoted.is_empty()
+                    && unquoted.len() <= 128
+                    && !candidates.contains(&unquoted)
+                    && candidates.len() < 4
+                {
+                    candidates.push(unquoted);
                 }
             }
         }
     }
 
+    let has_ambiguous = candidates.len() > 1;
+    if !candidates.is_empty() {
+        return (candidates, has_ambiguous);
+    }
+
     // Fallback when Content-Type wasn't passed: detect leading `--<boundary>\r\n` if the body
     // actually has multipart headers immediately after it.
     let trimmed = trim_ascii_start(body);
-    let after_dashes = trimmed.strip_prefix(b"--")?;
-    let line_end = after_dashes.iter().position(|&b| b == b'\n')?;
+    let Some(after_dashes) = trimmed.strip_prefix(b"--") else {
+        return (Vec::new(), false);
+    };
+    let Some(line_end) = after_dashes.iter().position(|&b| b == b'\n') else {
+        return (Vec::new(), false);
+    };
     let line = after_dashes
         .get(..line_end)
         .unwrap_or(&[])
         .strip_suffix(b"\r")
         .unwrap_or(after_dashes.get(..line_end).unwrap_or(&[]));
     if line.is_empty() || line.len() > 70 || line.ends_with(b"--") {
-        return None;
+        return (Vec::new(), false);
     }
     let after_line = after_dashes
         .get(line_end.saturating_add(1)..)
@@ -751,13 +970,16 @@ fn detect_multipart_boundary(content_type: Option<&str>, body: &[u8]) -> Option<
     if !starts_with_ignore_ascii_case_bytes(after_line, b"content-disposition:")
         && !starts_with_ignore_ascii_case_bytes(after_line, b"content-type:")
     {
-        return None;
+        return (Vec::new(), false);
     }
-    std::str::from_utf8(line)
+    if let Some(b) = std::str::from_utf8(line)
         .ok()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_owned)
+    {
+        candidates.push(b.to_owned());
+    }
+    (candidates, false)
 }
 
 // ============================================================================
@@ -773,8 +995,16 @@ pub fn parse_xml_tokens(input: &str, max_depth: usize) -> ParsedBodyTokens {
     let mut tokens = Vec::new();
     let mut depth = 0_usize;
     let mut depth_exceeded = false;
+    let mut fallback_raw_tail: Option<String> = None;
 
-    while pos < len && tokens.len() < MAX_EXTRACTED_TOKENS {
+    while pos < len {
+        if tokens.len() >= MAX_EXTRACTED_TOKENS {
+            fallback_raw_tail = input
+                .get(pos..)
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_owned);
+            break;
+        }
         let Some(lt_rel) = bytes
             .get(pos..)
             .and_then(|s| s.iter().position(|&b| b == b'<'))
@@ -839,6 +1069,10 @@ pub fn parse_xml_tokens(input: &str, max_depth: usize) -> ParsedBodyTokens {
                 pos = comment_start.saturating_add(end_rel).saturating_add(3);
                 continue;
             }
+            fallback_raw_tail = input
+                .get(lt_pos..)
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_owned);
             break;
         }
 
@@ -848,6 +1082,10 @@ pub fn parse_xml_tokens(input: &str, max_depth: usize) -> ParsedBodyTokens {
                 pos = pi_start.saturating_add(end_rel).saturating_add(2);
                 continue;
             }
+            fallback_raw_tail = input
+                .get(lt_pos..)
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_owned);
             break;
         }
 
@@ -866,6 +1104,10 @@ pub fn parse_xml_tokens(input: &str, max_depth: usize) -> ParsedBodyTokens {
                 pos = tag_end;
                 continue;
             }
+            fallback_raw_tail = input
+                .get(lt_pos..)
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_owned);
             break;
         }
 
@@ -929,7 +1171,14 @@ pub fn parse_xml_tokens(input: &str, max_depth: usize) -> ParsedBodyTokens {
             });
         }
 
-        extract_xml_attributes(attr_slice, &mut tokens);
+        if let Some(unparsed_attrs) = extract_xml_attributes(attr_slice, &mut tokens) {
+            let after_tag = input.get(tag_end..).unwrap_or("");
+            let combined = format!("{unparsed_attrs}{after_tag}");
+            if !combined.trim().is_empty() {
+                fallback_raw_tail = Some(combined);
+            }
+            break;
+        }
         pos = tag_end;
     }
 
@@ -937,7 +1186,7 @@ pub fn parse_xml_tokens(input: &str, max_depth: usize) -> ParsedBodyTokens {
         mime_kind: BodyMimeKind::Xml,
         tokens,
         depth_exceeded,
-        fallback_raw_tail: None,
+        fallback_raw_tail,
     }
 }
 
@@ -966,11 +1215,14 @@ fn split_xml_tag_and_attrs(tag_body: &str) -> (&str, &str) {
     }
 }
 
-fn extract_xml_attributes(mut attrs: &str, tokens: &mut Vec<BodyToken>) {
-    while !attrs.is_empty() && tokens.len() < MAX_EXTRACTED_TOKENS {
+fn extract_xml_attributes<'a>(mut attrs: &'a str, tokens: &mut Vec<BodyToken>) -> Option<&'a str> {
+    while !attrs.is_empty() {
         attrs = attrs.trim_start();
         if attrs.is_empty() {
             break;
+        }
+        if tokens.len() >= MAX_EXTRACTED_TOKENS {
+            return Some(attrs);
         }
         let Some(eq_idx) = attrs.find('=') else {
             break;
@@ -1021,6 +1273,7 @@ fn extract_xml_attributes(mut attrs: &str, tokens: &mut Vec<BodyToken>) {
 
         attrs = next_attrs;
     }
+    None
 }
 
 fn is_dangerous_html_tag(name: &str) -> bool {

@@ -6,6 +6,8 @@
 //! immutable `Arc<[u8]>` buffer with zero per-lookup locks.
 
 use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::Read;
 use std::net::IpAddr;
 use std::path::Path;
 use std::sync::Arc;
@@ -26,6 +28,9 @@ const DATA_SECTION_SEPARATOR_BYTES: usize = 16;
 
 /// Maximum pointer indirection hops while decoding an MMDB data value.
 const MAX_POINTER_DEPTH: usize = 16;
+
+/// Maximum `.mmdb` file size accepted from disk (`256 MiB`) to prevent OOM DoS.
+const MAX_MMDB_FILE_BYTES: usize = 256 * 1024 * 1024;
 
 /// Maximum nested container depth while decoding or skipping MMDB data values.
 const MAX_DATA_DEPTH: usize = 32;
@@ -131,12 +136,37 @@ impl MmdbReader {
 
     /// Reads an `.mmdb` v2 file from disk into an immutable `Arc<[u8]>` reader.
     pub fn from_file(path: &Path) -> Result<Self, WafError> {
-        let bytes = std::fs::read(path).map_err(|e| {
+        let file = File::open(path).map_err(|e| {
+            WafError::Compilation(format!(
+                "failed to open MMDB file '{}': {e}",
+                path.display()
+            ))
+        })?;
+        if let Ok(meta) = file.metadata()
+            && meta.len() > MAX_MMDB_FILE_BYTES as u64
+        {
+            return Err(WafError::Compilation(format!(
+                "MMDB file '{}' exceeds maximum size of {} bytes",
+                path.display(),
+                MAX_MMDB_FILE_BYTES
+            )));
+        }
+
+        let mut bytes = Vec::new();
+        let read_cap = (MAX_MMDB_FILE_BYTES as u64).saturating_add(1);
+        file.take(read_cap).read_to_end(&mut bytes).map_err(|e| {
             WafError::Compilation(format!(
                 "failed to read MMDB file '{}': {e}",
                 path.display()
             ))
         })?;
+        if bytes.len() > MAX_MMDB_FILE_BYTES {
+            return Err(WafError::Compilation(format!(
+                "MMDB file '{}' exceeds maximum size of {} bytes",
+                path.display(),
+                MAX_MMDB_FILE_BYTES
+            )));
+        }
         Self::from_bytes(Arc::from(bytes))
     }
 

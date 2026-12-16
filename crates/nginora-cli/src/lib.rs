@@ -36,9 +36,10 @@ pub use lifecycle::{
     EpochHistoryEntry, EpochMeta, LifecycleError, MAX_PID_FILE_BYTES, OverlayHandoff, PidFileGuard,
     PostDropPrivilegeSnapshot, PrivilegeOutcome, ResolvedPrivilegeTarget, RollbackRingBuffer,
     SdNotify, apply_global_directives, build_pingora_opt, build_pingora_server_conf,
-    check_privilege_id_invariants, ensure_secure_runtime_parent_dir, is_currently_root,
-    posix_signal_for_action, prepare_runtime_dirs_before_drop, process_is_alive, read_pid_file,
-    resolve_prefix_path, resolve_privilege_target, send_posix_signal,
+    check_privilege_id_invariants, ensure_secure_runtime_parent_dir,
+    ensure_secure_upgrade_sock_parent_dir, is_currently_root, posix_signal_for_action,
+    prepare_runtime_dirs_before_drop, process_is_alive, read_pid_file, resolve_prefix_path,
+    resolve_privilege_target, send_posix_signal, validate_privileged_user_policy,
     validate_runtime_security_paths, verify_or_drop_privileges, verify_post_drop_privilege_state,
     write_pid_file_atomic,
 };
@@ -50,7 +51,7 @@ pub use signal::{
     DefaultLogReopenHandler, DefaultSnapshotBuilder, LogReopenHandler, NginoraSignalWatch,
     OrchestratorOptions, ReloadCoordinator, ReloadError, ReloadOutcome, SignalEvent,
     SignalOrchestrator, SnapshotBuilder, load_and_validate_blocking,
-    load_and_validate_report_blocking,
+    load_and_validate_report_blocking, remove_stale_upgrade_sock_no_follow,
 };
 
 /// Canonical package version string reported by `nginora -v` / `nginora -V`.

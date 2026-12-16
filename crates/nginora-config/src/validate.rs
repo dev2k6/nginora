@@ -8,17 +8,27 @@ use nginora_ast::SourceSpan;
 use crate::include::MAX_MERGED_BLOCK_DEPTH;
 use crate::lower::{LocationCheckMeta, ValidationMeta};
 use crate::units::{
-    extract_listen_port, extract_var_references, is_loopback_listen_addr, normalize_listen_addr,
-    parse_cidr_or_ip, parse_proxy_pass_target, validate_grpc_pass_target, validate_so_keepalive,
-    validate_upstream_peer_addr,
+    contains_unescaped_var, extract_listen_port, extract_var_references, is_loopback_listen_addr,
+    normalize_listen_addr, parse_cidr_or_ip, parse_proxy_pass_target, validate_grpc_pass_target,
+    validate_outbound_https_url, validate_so_keepalive, validate_upstream_peer_addr,
 };
 use crate::{
-    AccessRule, AcmeChallenge, AddTrailerDirective, AuthHmacConfig, AuthJwtConfig, ClusterConfig,
-    CompressionExtConfig, DavConfig, Diagnostic, DiagnosticCode, IfBlockConfig, IfCondition,
-    LocationConfig, LocationModifier, NginoraConfig, ProxyCookieFlagRule, ProxyCookieRewriteRule,
-    ProxyRedirectRule, RewriteRule, StreamConfig, UpstreamConfig, ValidReferersConfig, WafConfig,
-    WafLocationConfig, WasmFilterConfig, WorkerProcesses,
+    AccessRule, AcmeChallenge, AddTrailerDirective, AuthApiKeyConfig, AuthBasicConfig,
+    AuthHmacConfig, AuthJwtConfig, ClusterConfig, CompressionExtConfig, DavConfig, Diagnostic,
+    DiagnosticCode, IfBlockConfig, IfCondition, LocationConfig, LocationModifier, NginoraConfig,
+    ProxyCookieFlagRule, ProxyCookieRewriteRule, ProxyRedirectRule, RewriteRule, StreamConfig,
+    UpstreamConfig, ValidReferersConfig, WafConfig, WafLocationConfig, WasmFilterConfig,
+    WorkerProcesses,
 };
+
+/// Maximum compiled NFA bytecode size per regular expression (`1 MiB`, `NGN-AUDIT-064`).
+pub(crate) const MAX_REGEX_SIZE_LIMIT: usize = 1024 * 1024;
+/// Maximum compiled lazy DFA cache size per regular expression (`1 MiB`, `NGN-AUDIT-064`).
+pub(crate) const MAX_REGEX_DFA_SIZE_LIMIT: usize = 1024 * 1024;
+/// Maximum aggregate compiled NFA size for a `RegexSet` (`4 MiB`, `NGN-AUDIT-064`).
+pub(crate) const MAX_REGEX_SET_SIZE_LIMIT: usize = 4 * 1024 * 1024;
+/// Maximum aggregate lazy DFA cache size for a `RegexSet` (`2 MiB`, `NGN-AUDIT-064`).
+pub(crate) const MAX_REGEX_SET_DFA_SIZE_LIMIT: usize = 2 * 1024 * 1024;
 
 /// Runs all cross-cutting semantic validations and lint checks over a lowered [`NginoraConfig`].
 pub(crate) fn validate_and_lint(
@@ -35,6 +45,8 @@ pub(crate) fn validate_and_lint(
     check_zone_references(config, meta, diagnostics);
     check_weak_tls_protocols(meta, diagnostics);
     check_shadowed_regex_locations(meta, diagnostics);
+    check_proxy_redirect_and_cookie_regexes(config, diagnostics);
+    check_aggregate_regex_sets(config, diagnostics);
 }
 
 /// `NGN-E0110`: Duplicate `default_server` on two or more `server` blocks for the same `(ip, port)`.
@@ -330,6 +342,18 @@ fn check_admin_api_security(
     let Some(admin) = &config.admin_api else {
         return;
     };
+    if let Some(m) = admin.mode
+        && (m > 0o777 || (m & 0o007) != 0)
+    {
+        diagnostics.push(Diagnostic::error(
+            DiagnosticCode::E0103,
+            format!(
+                "insecure or invalid admin_api UDS mode '0{m:o}': world permissions and special mode bits are forbidden (e.g. 0660 or 0600)"
+            ),
+            meta.admin_api_span,
+            None,
+        ));
+    }
     if admin.listen.starts_with("unix:") {
         return;
     }
@@ -468,6 +492,15 @@ fn check_rate_limit_backend(
         return;
     };
     let raw_url = rlb.url.expose();
+    if raw_url == "[REDACTED]" {
+        diagnostics.push(Diagnostic::error(
+            DiagnosticCode::E0103,
+            "rate_limit_backend.url cannot be the '[REDACTED]' placeholder",
+            meta.rate_limit_backend_span,
+            None,
+        ));
+        return;
+    }
     if !raw_url.starts_with("redis://")
         && !raw_url.starts_with("rediss://")
         && !raw_url.starts_with("unix:")
@@ -719,15 +752,14 @@ pub(crate) fn validate_ir_full(config: &NginoraConfig) -> Vec<Diagnostic> {
             ));
         }
         for tok in &admin.bearer_tokens {
-            if tok.expose().trim().is_empty()
-                || tok
-                    .expose()
-                    .chars()
-                    .any(|c| c.is_control() || c.is_whitespace())
+            let exposed = tok.expose();
+            if exposed == "[REDACTED]"
+                || exposed.trim().is_empty()
+                || exposed.chars().any(|c| c.is_control() || c.is_whitespace())
             {
                 diagnostics.push(Diagnostic::error(
                     DiagnosticCode::E0103,
-                    "admin_api.bearer_tokens cannot contain empty or whitespace/control tokens",
+                    "admin_api.bearer_tokens cannot contain empty, '[REDACTED]', or whitespace/control tokens",
                     None,
                     None,
                 ));
@@ -736,10 +768,26 @@ pub(crate) fn validate_ir_full(config: &NginoraConfig) -> Vec<Diagnostic> {
     }
 
     if let Some(acme) = &config.acme {
-        if !acme.directory.starts_with("https://") && !acme.directory.starts_with("http://") {
+        if let Err(msg) = validate_outbound_https_url(&acme.directory, "ACME directory URL", false)
+        {
+            diagnostics.push(Diagnostic::error(DiagnosticCode::E0103, msg, None, None));
+        }
+        if let Some(tok) = &acme.dns_token
+            && (tok.expose().trim().is_empty() || tok.expose() == "[REDACTED]")
+        {
             diagnostics.push(Diagnostic::error(
                 DiagnosticCode::E0103,
-                format!("invalid ACME directory URL '{}'", acme.directory),
+                "acme.dns_token cannot be empty or '[REDACTED]'",
+                None,
+                None,
+            ));
+        }
+        if let Some(key) = &acme.eab_hmac_key
+            && (key.expose().trim().is_empty() || key.expose() == "[REDACTED]")
+        {
+            diagnostics.push(Diagnostic::error(
+                DiagnosticCode::E0103,
+                "acme.eab_hmac_key cannot be empty or '[REDACTED]'",
                 None,
                 None,
             ));
@@ -876,16 +924,11 @@ pub(crate) fn validate_ir_full(config: &NginoraConfig) -> Vec<Diagnostic> {
             None,
         ));
     }
-    validate_proxy_redirect_rules_ir(&http.proxy_redirect_rules, &mut diagnostics);
-    validate_proxy_cookie_ir(
-        &http.proxy_cookie_domains,
-        &http.proxy_cookie_paths,
-        &http.proxy_cookie_flags,
-        &mut diagnostics,
-    );
     validate_waf_location_ir(&http.waf_location, &mut diagnostics);
     validate_auth_and_wasm_ir(
+        http.auth_basic.as_ref(),
         http.auth_jwt.as_ref(),
+        http.auth_apikey.as_ref(),
         http.auth_hmac.as_ref(),
         &http.wasm_filters,
         &mut diagnostics,
@@ -894,6 +937,9 @@ pub(crate) fn validate_ir_full(config: &NginoraConfig) -> Vec<Diagnostic> {
     for m in &http.maps {
         validate_var_ident_ir(&m.target, "map", &mut diagnostics);
         for (key, _) in &m.entries {
+            if key.starts_with('\\') {
+                continue;
+            }
             if let Some(pat) = key.strip_prefix("~*") {
                 validate_regex_ir(pat, true, "map", &mut diagnostics);
             } else if let Some(pat) = key.strip_prefix('~') {
@@ -1113,16 +1159,11 @@ pub(crate) fn validate_ir_full(config: &NginoraConfig) -> Vec<Diagnostic> {
                 None,
             ));
         }
-        validate_proxy_redirect_rules_ir(&srv.proxy_redirect_rules, &mut diagnostics);
-        validate_proxy_cookie_ir(
-            &srv.proxy_cookie_domains,
-            &srv.proxy_cookie_paths,
-            &srv.proxy_cookie_flags,
-            &mut diagnostics,
-        );
         validate_waf_location_ir(&srv.waf_location, &mut diagnostics);
         validate_auth_and_wasm_ir(
+            srv.auth_basic.as_ref(),
             srv.auth_jwt.as_ref(),
+            srv.auth_apikey.as_ref(),
             srv.auth_hmac.as_ref(),
             &srv.wasm_filters,
             &mut diagnostics,
@@ -1383,16 +1424,11 @@ fn validate_single_location_ir(
             None,
         ));
     }
-    validate_proxy_redirect_rules_ir(&loc.proxy_redirect_rules, diagnostics);
-    validate_proxy_cookie_ir(
-        &loc.proxy_cookie_domains,
-        &loc.proxy_cookie_paths,
-        &loc.proxy_cookie_flags,
-        diagnostics,
-    );
     validate_waf_location_ir(&loc.waf_location, diagnostics);
     validate_auth_and_wasm_ir(
+        loc.auth_basic.as_ref(),
         loc.auth_jwt.as_ref(),
+        loc.auth_apikey.as_ref(),
         loc.auth_hmac.as_ref(),
         &loc.wasm_filters,
         diagnostics,
@@ -1453,11 +1489,11 @@ fn validate_waf_ir(waf: &WafConfig, diagnostics: &mut Vec<Diagnostic>) {
             ));
         }
         if let Some(sec) = &jsc.secret
-            && sec.is_empty()
+            && (sec.expose().trim().is_empty() || sec.expose() == "[REDACTED]")
         {
             diagnostics.push(Diagnostic::error(
                 DiagnosticCode::E0103,
-                "js_challenge.secret cannot be empty",
+                "js_challenge.secret cannot be empty or '[REDACTED]'",
                 None,
                 None,
             ));
@@ -1543,6 +1579,8 @@ fn validate_regex_ir(
 ) {
     if let Err(err) = regex::RegexBuilder::new(pattern)
         .case_insensitive(case_insensitive)
+        .size_limit(MAX_REGEX_SIZE_LIMIT)
+        .dfa_size_limit(MAX_REGEX_DFA_SIZE_LIMIT)
         .build()
     {
         diagnostics.push(Diagnostic::error(
@@ -1551,6 +1589,153 @@ fn validate_regex_ir(
             None,
             None,
         ));
+    }
+}
+
+fn check_proxy_redirect_and_cookie_regexes(
+    config: &NginoraConfig,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    validate_proxy_redirect_rules_ir(&config.http.proxy_redirect_rules, diagnostics);
+    validate_proxy_cookie_ir(
+        &config.http.proxy_cookie_domains,
+        &config.http.proxy_cookie_paths,
+        &config.http.proxy_cookie_flags,
+        diagnostics,
+    );
+    for srv in &config.http.servers {
+        validate_proxy_redirect_rules_ir(&srv.proxy_redirect_rules, diagnostics);
+        validate_proxy_cookie_ir(
+            &srv.proxy_cookie_domains,
+            &srv.proxy_cookie_paths,
+            &srv.proxy_cookie_flags,
+            diagnostics,
+        );
+        let mut stack: Vec<(&[LocationConfig], usize)> = vec![(&srv.locations, 0)];
+        while let Some((locs, depth)) = stack.pop() {
+            for loc in locs {
+                validate_proxy_redirect_rules_ir(&loc.proxy_redirect_rules, diagnostics);
+                validate_proxy_cookie_ir(
+                    &loc.proxy_cookie_domains,
+                    &loc.proxy_cookie_paths,
+                    &loc.proxy_cookie_flags,
+                    diagnostics,
+                );
+                if !loc.nested_locations.is_empty() && depth < MAX_MERGED_BLOCK_DEPTH {
+                    stack.push((&loc.nested_locations, depth.saturating_add(1)));
+                }
+            }
+        }
+    }
+}
+
+fn check_aggregate_regex_sets(config: &NginoraConfig, diagnostics: &mut Vec<Diagnostic>) {
+    // 1. Aggregate `server_name ~...` RegexSet grouped per listener address.
+    let mut vhost_patterns_by_listen: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for srv in &config.http.servers {
+        let srv_regexes: Vec<String> = srv
+            .server_names
+            .iter()
+            .filter_map(|sn| sn.strip_prefix('~').map(|pat| format!("(?i:{pat})")))
+            .collect();
+        if srv_regexes.is_empty() {
+            continue;
+        }
+        if srv.listens.is_empty() {
+            vhost_patterns_by_listen
+                .entry("_default".to_owned())
+                .or_default()
+                .extend(srv_regexes);
+        } else {
+            for l in &srv.listens {
+                vhost_patterns_by_listen
+                    .entry(l.addr.clone())
+                    .or_default()
+                    .extend(srv_regexes.iter().cloned());
+            }
+        }
+    }
+    for (addr, patterns) in vhost_patterns_by_listen {
+        if let Err(err) = regex::RegexSetBuilder::new(&patterns)
+            .size_limit(MAX_REGEX_SET_SIZE_LIMIT)
+            .dfa_size_limit(MAX_REGEX_SET_DFA_SIZE_LIMIT)
+            .build()
+        {
+            diagnostics.push(Diagnostic::error(
+                DiagnosticCode::E0103,
+                format!(
+                    "aggregate server_name regex set on listener '{addr}' exceeds compiled size limits or is invalid: {err}"
+                ),
+                None,
+                None,
+            ));
+        }
+    }
+
+    // 2. Aggregate `location ~` / `~*` RegexSet per location scope.
+    for srv in &config.http.servers {
+        let mut stack: Vec<(&[LocationConfig], usize)> = vec![(&srv.locations, 0)];
+        while let Some((locs, depth)) = stack.pop() {
+            let mut patterns = Vec::new();
+            for loc in locs {
+                match loc.modifier {
+                    LocationModifier::RegexCaseSensitive => patterns.push(loc.pattern.clone()),
+                    LocationModifier::RegexCaseInsensitive => {
+                        patterns.push(format!("(?i:{})", loc.pattern));
+                    }
+                    _ => {}
+                }
+                if !loc.nested_locations.is_empty() && depth < MAX_MERGED_BLOCK_DEPTH {
+                    stack.push((&loc.nested_locations, depth.saturating_add(1)));
+                }
+            }
+            if !patterns.is_empty()
+                && let Err(err) = regex::RegexSetBuilder::new(&patterns)
+                    .size_limit(MAX_REGEX_SET_SIZE_LIMIT)
+                    .dfa_size_limit(MAX_REGEX_SET_DFA_SIZE_LIMIT)
+                    .build()
+            {
+                diagnostics.push(Diagnostic::error(
+                    DiagnosticCode::E0103,
+                    format!(
+                        "aggregate location regex set exceeds compiled size limits or is invalid: {err}"
+                    ),
+                    None,
+                    None,
+                ));
+            }
+        }
+    }
+
+    // 3. Aggregate `map` `~` / `~*` BytesRegexSet per map block.
+    for m in &config.http.maps {
+        let mut patterns = Vec::new();
+        for (key, _) in &m.entries {
+            if key.starts_with('\\') {
+                continue;
+            }
+            if let Some(pat) = key.strip_prefix("~*") {
+                patterns.push(format!("(?i:{pat})"));
+            } else if let Some(pat) = key.strip_prefix('~') {
+                patterns.push(pat.to_owned());
+            }
+        }
+        if !patterns.is_empty()
+            && let Err(err) = regex::bytes::RegexSetBuilder::new(&patterns)
+                .size_limit(MAX_REGEX_SET_SIZE_LIMIT)
+                .dfa_size_limit(MAX_REGEX_SET_DFA_SIZE_LIMIT)
+                .build()
+        {
+            diagnostics.push(Diagnostic::error(
+                DiagnosticCode::E0103,
+                format!(
+                    "aggregate map '${}' regex set exceeds compiled size limits or is invalid: {err}",
+                    m.target
+                ),
+                None,
+                None,
+            ));
+        }
     }
 }
 
@@ -1722,36 +1907,112 @@ fn validate_waf_location_ir(waf_loc: &WafLocationConfig, diagnostics: &mut Vec<D
 }
 
 fn validate_auth_and_wasm_ir(
+    basic: Option<&AuthBasicConfig>,
     jwt: Option<&AuthJwtConfig>,
+    apikey: Option<&AuthApiKeyConfig>,
     hmac: Option<&AuthHmacConfig>,
     wasm_filters: &[WasmFilterConfig],
     diagnostics: &mut Vec<Diagnostic>,
 ) {
-    if let Some(j) = jwt
-        && let Some(uri) = &j.jwks_uri
-        && !uri.starts_with("http://")
-        && !uri.starts_with("https://")
+    if let Some(b) = basic
+        && let Some(realm) = &b.realm
+        && realm.trim().is_empty()
     {
         diagnostics.push(Diagnostic::error(
             DiagnosticCode::E0103,
-            format!("invalid auth_jwt_jwks_uri '{uri}': expected 'http://' or 'https://'"),
+            "auth_basic realm cannot be empty",
             None,
             None,
         ));
     }
-    if let Some(h) = hmac
-        && let Some(alg) = &h.alg
-        && !matches!(
-            alg.to_ascii_lowercase().as_str(),
-            "sha256" | "sha384" | "sha512" | "hmac-sha256" | "hmac-sha384" | "hmac-sha512"
-        )
-    {
-        diagnostics.push(Diagnostic::error(
-            DiagnosticCode::E0103,
-            format!("invalid auth_hmac_alg '{alg}'"),
-            None,
-            None,
-        ));
+    if let Some(j) = jwt {
+        if let Some(realm) = &j.realm
+            && realm.trim().is_empty()
+        {
+            diagnostics.push(Diagnostic::error(
+                DiagnosticCode::E0103,
+                "auth_jwt realm cannot be empty",
+                None,
+                None,
+            ));
+        }
+        if let Some(sec) = &j.secret
+            && (sec.expose().trim().is_empty() || sec.expose() == "[REDACTED]")
+        {
+            diagnostics.push(Diagnostic::error(
+                DiagnosticCode::E0103,
+                "auth_jwt.secret cannot be empty or '[REDACTED]'",
+                None,
+                None,
+            ));
+        }
+        if let Some(uri) = &j.jwks_uri
+            && let Err(msg) = validate_outbound_https_url(uri, "auth_jwt_jwks_uri", false)
+        {
+            diagnostics.push(Diagnostic::error(DiagnosticCode::E0103, msg, None, None));
+        }
+        if let Some(alg) = &j.alg
+            && !matches!(
+                alg.as_str(),
+                "HS256"
+                    | "HS384"
+                    | "HS512"
+                    | "RS256"
+                    | "RS384"
+                    | "RS512"
+                    | "ES256"
+                    | "ES384"
+                    | "EdDSA"
+            )
+        {
+            diagnostics.push(Diagnostic::error(
+                DiagnosticCode::E0103,
+                format!("unsupported or insecure auth_jwt_alg '{alg}'"),
+                None,
+                None,
+            ));
+        }
+    }
+    if let Some(ak) = apikey {
+        for tok in &ak.clients {
+            let exposed = tok.expose();
+            if exposed == "[REDACTED]"
+                || exposed.is_empty()
+                || exposed.chars().any(|c| c.is_control() || c.is_whitespace())
+            {
+                diagnostics.push(Diagnostic::error(
+                    DiagnosticCode::E0103,
+                    "auth_apikey.clients cannot contain empty, '[REDACTED]', or whitespace/control tokens",
+                    None,
+                    None,
+                ));
+            }
+        }
+    }
+    if let Some(h) = hmac {
+        if let Some(sec) = &h.secret
+            && (sec.expose().trim().is_empty() || sec.expose() == "[REDACTED]")
+        {
+            diagnostics.push(Diagnostic::error(
+                DiagnosticCode::E0103,
+                "auth_hmac.secret cannot be empty or '[REDACTED]'",
+                None,
+                None,
+            ));
+        }
+        if let Some(alg) = &h.alg
+            && !matches!(
+                alg.to_ascii_lowercase().as_str(),
+                "sha256" | "sha384" | "sha512" | "hmac-sha256" | "hmac-sha384" | "hmac-sha512"
+            )
+        {
+            diagnostics.push(Diagnostic::error(
+                DiagnosticCode::E0103,
+                format!("invalid auth_hmac_alg '{alg}'"),
+                None,
+                None,
+            ));
+        }
     }
     for wf in wasm_filters {
         if wf.path.trim().is_empty() {
@@ -1786,21 +2047,36 @@ fn validate_stream_ir(stream: &StreamConfig, diagnostics: &mut Vec<Diagnostic>) 
                 diagnostics.push(Diagnostic::error(DiagnosticCode::E0103, msg, None, None));
             }
         }
-        if let Some(pp) = &srv.proxy_pass
-            && pp.trim().is_empty()
-        {
-            diagnostics.push(Diagnostic::error(
-                DiagnosticCode::E0103,
-                "stream server proxy_pass cannot be empty",
-                None,
-                None,
-            ));
+        if let Some(pp) = &srv.proxy_pass {
+            let trimmed = pp.trim();
+            if trimmed.is_empty() {
+                diagnostics.push(Diagnostic::error(
+                    DiagnosticCode::E0103,
+                    "stream server proxy_pass cannot be empty",
+                    None,
+                    None,
+                ));
+            } else if !contains_unescaped_var(trimmed)
+                && let Err(msg) = validate_upstream_peer_addr(trimmed)
+            {
+                diagnostics.push(Diagnostic::error(DiagnosticCode::E0103, msg, None, None));
+            }
         }
         validate_access_rules_ir(&srv.access_rules, diagnostics);
     }
 }
 
 fn validate_cluster_ir(cluster: &ClusterConfig, diagnostics: &mut Vec<Diagnostic>) {
+    if let Some(sec) = &cluster.secret
+        && (sec.expose().trim().is_empty() || sec.expose() == "[REDACTED]")
+    {
+        diagnostics.push(Diagnostic::error(
+            DiagnosticCode::E0103,
+            "cluster.secret cannot be empty or '[REDACTED]'",
+            None,
+            None,
+        ));
+    }
     for node in &cluster.nodes {
         if !node.starts_with("http://") && !node.starts_with("https://") {
             diagnostics.push(Diagnostic::error(
@@ -1846,6 +2122,8 @@ pub(crate) fn validate_trailer_field_name(name: &str) -> Result<(), String> {
             | "content-encoding"
             | "content-type"
             | "content-range"
+            | "set-cookie"
+            | "location"
     ) {
         return Err(format!(
             "add_trailer cannot set HTTP framing/control field '{trimmed}' (RFC 9110 §6.5.1)"

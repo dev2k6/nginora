@@ -1,6 +1,6 @@
 # SPECS.md — Nginora Master Product & Technical Specification
 
-- **Status**: Approved Baseline Specification (`v0.1.2` / `v1.0-spec`)
+- **Status**: Approved Baseline Specification (`v0.1.4` / `v1.0-spec`)
 - **Target Core**: Cloudflare Pingora `>= 0.9.1`, Rust `>= 1.88` (Edition 2024)
 - **Normative Language**: The key words **MUST**, **MUST NOT**, **REQUIRED**, **SHALL**, **SHOULD**, **SHOULD NOT**, and **MAY** in this document are to be interpreted as described in RFC 2119.
 

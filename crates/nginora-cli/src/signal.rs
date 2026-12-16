@@ -860,11 +860,8 @@ impl SignalOrchestrator {
 
         let upgrade_sock_path =
             resolve_prefix_path(&self.options.prefix, &validated_cfg.main.upgrade_sock);
-        if cfg!(target_os = "linux")
-            && let Ok(meta) = std::fs::symlink_metadata(&upgrade_sock_path)
-            && !meta.file_type().is_symlink()
-        {
-            let _ = std::fs::remove_file(&upgrade_sock_path);
+        if cfg!(target_os = "linux") {
+            remove_stale_upgrade_sock_no_follow(&upgrade_sock_path);
         }
 
         let exe = match &self.options.binary_path {
@@ -1290,6 +1287,44 @@ pub fn load_and_validate_report_blocking(
     }
 
     Ok(report)
+}
+
+/// Removes a stale non-symlink, non-directory `upgrade_sock` entry using an `O_DIRECTORY |
+/// O_NOFOLLOW` parent directory handle + `fstatat(AT_SYMLINK_NOFOLLOW)` + `unlinkat` (`NGN-AUDIT-033`).
+pub fn remove_stale_upgrade_sock_no_follow(sock_path: &Path) {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let Some(file_name) = sock_path.file_name() else {
+        return;
+    };
+    let parent = match sock_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let Ok(dir_file) = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW)
+        .open(parent)
+    else {
+        return;
+    };
+    let Ok(stat) = nix::sys::stat::fstatat(
+        Some(dir_file.as_raw_fd()),
+        file_name,
+        nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW,
+    ) else {
+        return;
+    };
+    let kind =
+        nix::sys::stat::SFlag::from_bits_truncate(stat.st_mode) & nix::sys::stat::SFlag::S_IFMT;
+    if kind != nix::sys::stat::SFlag::S_IFLNK && kind != nix::sys::stat::SFlag::S_IFDIR {
+        let _ = nix::unistd::unlinkat(
+            Some(dir_file.as_raw_fd()),
+            file_name,
+            nix::unistd::UnlinkatFlags::NoRemoveDir,
+        );
+    }
 }
 
 /// Blocking configuration loader + `-g` applier + certificate/runtime verifier used by startup,

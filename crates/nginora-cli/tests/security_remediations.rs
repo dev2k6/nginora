@@ -18,7 +18,8 @@ use nginora_admin::{
     PatchWafModeRequest, RuntimeHooks, spawn_isolated_admin_runtime,
 };
 use nginora_ast::{FileId, SourceSpan};
-use nginora_cli::commands::{execute_acme, execute_api, execute_reload};
+use nginora_cli::args::TopArgs;
+use nginora_cli::commands::{execute_acme, execute_api, execute_reload, resolve_top_bearer_token};
 use nginora_cli::diagnostics::{
     redact_conf_line, render_diagnostics_graphical, verify_configured_cert_files,
 };
@@ -27,9 +28,10 @@ use nginora_cli::{
     DefaultLogReopenHandler, OrchestratorOptions, OutputFormat, OverlayHandoff,
     PostDropPrivilegeSnapshot, ProxyAdminHooksInit, ProxyAdminRuntimeHooks, ReloadArgs, SdNotify,
     SignalAction, SignalEvent, SignalOrchestrator, apply_global_directives,
-    build_pingora_server_conf, check_privilege_id_invariants, load_and_validate_blocking,
-    read_pid_file, resolve_privilege_target, send_posix_signal, validate_runtime_security_paths,
-    write_pid_file_atomic,
+    build_pingora_server_conf, check_privilege_id_invariants,
+    ensure_secure_upgrade_sock_parent_dir, load_and_validate_blocking, read_pid_file,
+    remove_stale_upgrade_sock_no_follow, resolve_privilege_target, send_posix_signal,
+    validate_privileged_user_policy, validate_runtime_security_paths, write_pid_file_atomic,
 };
 use nginora_config::{
     Diagnostic, DiagnosticCode, JsChallengeConfig, NginoraConfig, RuntimeOverlay, SecretString,
@@ -946,5 +948,186 @@ async fn execute_reload_and_api_reload_succeed_with_allow_api_config_push_off() 
     );
 
     tokio::task::spawn_blocking(move || isolated_admin.shutdown_and_join()).await?;
+    Ok(())
+}
+
+// ============================================================================
+// NGN-AUDIT-032 / 033 / 059 / 073: Privilege Policy, upgrade_sock, Token File & Response Cap
+// ============================================================================
+
+#[test]
+fn audit_032_privileged_user_policy_fails_closed_without_allow_root() -> TestResult {
+    // 1. Root without `user` directive MUST fail closed unless NGINORA_ALLOW_ROOT=1.
+    assert!(validate_privileged_user_policy(true, false, None, false).is_err());
+    // 2. Root with `user` resolving to `uid == 0` MUST fail closed unless NGINORA_ALLOW_ROOT=1.
+    assert!(validate_privileged_user_policy(true, true, Some(0), false).is_err());
+    // 3. Explicit `NGINORA_ALLOW_ROOT=1` permits intentional root operation.
+    assert!(validate_privileged_user_policy(true, false, None, true).is_ok());
+    assert!(validate_privileged_user_policy(true, true, Some(0), true).is_ok());
+    // 4. Root with non-zero target UID passes validation and proceeds to drop.
+    assert!(validate_privileged_user_policy(true, true, Some(65_532), false).is_ok());
+    // 5. Unprivileged start without `user` remains permitted (`PrivilegeOutcome::Unconfigured`).
+    assert!(validate_privileged_user_policy(false, false, None, false).is_ok());
+    Ok(())
+}
+
+#[test]
+fn audit_033_upgrade_sock_0700_confinement_and_unlinkat_safety() -> TestResult {
+    let dir = TempDir::new()?;
+
+    // 1. Shared temporary directories (`/tmp`, `/var/tmp`) are rejected for `upgrade_sock`.
+    assert!(ensure_secure_upgrade_sock_parent_dir(std::path::Path::new("/tmp")).is_err());
+    assert!(ensure_secure_upgrade_sock_parent_dir(std::path::Path::new("/var/tmp")).is_err());
+
+    let mut tmp_sock_cfg = NginoraConfig::default();
+    tmp_sock_cfg.main.pid = dir
+        .path()
+        .join("nginora.pid")
+        .to_string_lossy()
+        .into_owned();
+    tmp_sock_cfg.main.upgrade_sock = "/tmp/nginora_audit033_upgrade.sock".to_owned();
+    let diags = validate_runtime_security_paths(&tmp_sock_cfg, dir.path());
+    assert!(
+        diags
+            .iter()
+            .any(|d| d.message.contains("shared temporary directory")),
+        "expected /tmp upgrade_sock parent rejection, got: {diags:?}"
+    );
+
+    // 2. Group-accessible `0o750` parent is rejected by `ensure_secure_upgrade_sock_parent_dir`,
+    //    whereas owner-only `0o700` is accepted.
+    let sock_dir_0750 = dir.path().join("sock_0750");
+    fs::create_dir_all(&sock_dir_0750)?;
+    fs::set_permissions(&sock_dir_0750, fs::Permissions::from_mode(0o750))?;
+    assert!(ensure_secure_upgrade_sock_parent_dir(&sock_dir_0750).is_err());
+
+    let sock_dir_0700 = dir.path().join("sock_0700");
+    fs::create_dir_all(&sock_dir_0700)?;
+    fs::set_permissions(&sock_dir_0700, fs::Permissions::from_mode(0o700))?;
+    ensure_secure_upgrade_sock_parent_dir(&sock_dir_0700)?;
+
+    // 3. `remove_stale_upgrade_sock_no_follow` removes a stale regular entry without following
+    //    or removing a symlink target.
+    let stale_file = sock_dir_0700.join("upgrade.sock");
+    fs::write(&stale_file, b"stale")?;
+    remove_stale_upgrade_sock_no_follow(&stale_file);
+    assert!(fs::symlink_metadata(&stale_file).is_err());
+
+    let victim = dir.path().join("victim.txt");
+    fs::write(&victim, b"keep-me")?;
+    let sym_sock = sock_dir_0700.join("sym.sock");
+    symlink(&victim, &sym_sock)?;
+    remove_stale_upgrade_sock_no_follow(&sym_sock);
+    assert!(
+        fs::symlink_metadata(&sym_sock).is_ok(),
+        "symlink upgrade_sock must never be followed or unlinked"
+    );
+    assert_eq!(fs::read(&victim)?, b"keep-me");
+    Ok(())
+}
+
+#[tokio::test]
+async fn audit_059_073_token_file_0600_and_unframed_response_size_limit() -> TestResult {
+    let dir = TempDir::new()?;
+
+    // 1. CLI parser supports `--token-file` and rejects simultaneous `--token`.
+    let parsed_file = Cli::try_parse_iter(["nginora", "top", "--token-file", "/etc/nginora/tok"])?;
+    match parsed_file.command {
+        Some(nginora_cli::Command::Top(top_args)) => {
+            assert_eq!(
+                top_args.token_file.as_deref(),
+                Some(std::path::Path::new("/etc/nginora/tok"))
+            );
+            assert!(top_args.token.is_none());
+        }
+        other => return Err(format!("unexpected command: {other:?}").into()),
+    }
+    assert!(
+        Cli::try_parse_iter([
+            "nginora",
+            "top",
+            "--token",
+            "abc",
+            "--token-file",
+            "/etc/nginora/tok",
+        ])
+        .is_err()
+    );
+
+    // 2. `resolve_top_bearer_token` reads `0600` files, rejects `0644` and symlinks.
+    let good_tok = dir.path().join("good.token");
+    fs::write(&good_tok, "super-secret-bearer\n")?;
+    fs::set_permissions(&good_tok, fs::Permissions::from_mode(0o600))?;
+    let resolved = resolve_top_bearer_token(&TopArgs {
+        admin_sock: None,
+        admin_url: None,
+        token: None,
+        token_file: Some(good_tok.clone()),
+        interval_ms: 1000,
+        once: true,
+        json: false,
+    })?
+    .ok_or("expected resolved token")?;
+    assert_eq!(resolved.as_str(), "super-secret-bearer");
+
+    let bad_mode_tok = dir.path().join("world.token");
+    fs::write(&bad_mode_tok, "secret\n")?;
+    fs::set_permissions(&bad_mode_tok, fs::Permissions::from_mode(0o644))?;
+    assert!(
+        resolve_top_bearer_token(&TopArgs {
+            admin_sock: None,
+            admin_url: None,
+            token: None,
+            token_file: Some(bad_mode_tok),
+            interval_ms: 1000,
+            once: true,
+            json: false,
+        })
+        .is_err()
+    );
+
+    let sym_tok = dir.path().join("sym.token");
+    symlink(&good_tok, &sym_tok)?;
+    assert!(
+        resolve_top_bearer_token(&TopArgs {
+            admin_sock: None,
+            admin_url: None,
+            token: None,
+            token_file: Some(sym_tok),
+            interval_ms: 1000,
+            once: true,
+            json: false,
+        })
+        .is_err()
+    );
+
+    // 3. Unframed (`Connection: close` without Content-Length) Admin API response > 16 MiB
+    //    must fail closed rather than silently truncating (`NGN-AUDIT-073`).
+    let listener = match tokio::net::TcpListener::bind("127.0.0.1:0").await {
+        Ok(l) => l,
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => return Ok(()),
+        Err(err) => return Err(err.into()),
+    };
+    let addr = listener.local_addr()?.to_string();
+    let srv = tokio::spawn(async move {
+        if let Ok((mut stream, _)) = listener.accept().await {
+            let mut req_buf = [0_u8; 1024];
+            let _ = stream.read(&mut req_buf).await;
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n")
+                .await;
+            let oversized = vec![b'A'; 16 * 1024 * 1024 + 256];
+            let _ = stream.write_all(&oversized).await;
+            let _ = stream.shutdown().await;
+        }
+    });
+
+    let client = AdminClient::new(AdminEndpoint::Tcp(addr)).with_bearer_token(None);
+    let res = client.get("/v1/stats").await;
+    assert!(
+        matches!(res, Err(AdminClientError::Protocol(ref m)) if m.contains("exceeded maximum size")),
+        "oversized unframed Admin API response must fail closed, got: {res:?}"
+    );
+    srv.await?;
     Ok(())
 }

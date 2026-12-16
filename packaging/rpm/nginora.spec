@@ -1,5 +1,5 @@
 Name:           nginora
-Version:        0.1.2
+Version:        0.1.4
 Release:        1%{?dist}
 Summary:        High-performance Pingora reverse proxy, API gateway, and WAF
 
@@ -72,7 +72,7 @@ exit 0
 %systemd_post nginora.service
 %tmpfiles_create %{_tmpfilesdir}/nginora.conf
 # On package upgrade ($1 >= 2), perform Tier-2 zero-downtime upgrade
-if [ "$1" -ge 2 ] && [ -f /run/nginora/nginora.pid ]; then
+if [ "$1" -ge 2 ] && [ ! -L /run/nginora/nginora.pid ] && [ -f /run/nginora/nginora.pid ]; then
     if %{_bindir}/nginora -t -q -c %{_sysconfdir}/nginora/nginora.conf; then
         %{_bindir}/nginora -s upgrade -c %{_sysconfdir}/nginora/nginora.conf || :
     else
@@ -106,6 +106,11 @@ fi
 %dir %attr(0750,nginora,adm) %{_localstatedir}/log/nginora
 
 %changelog
+* Wed Dec 16 2026 Nginora Maintainers <maintainers@nginora.io> - 0.1.4-1
+- Rewrite embedded /dashboard control plane UI with React 19 SSR, Vite, and Tailwind CSS v4 under strict CSP and zero-Node Cargo builds
+- Remediate all 75 security audit findings (NGN-AUDIT-001..075) across proxy, router, WAF, FastCGI, ACME, admin, telemetry, and CLI crates
+- Harden dashboard AuthFailureLimiter backoff, fetch timeouts, packaging hygiene (.dockerignore), and CI frontend drift checks
+
 * Tue Dec 15 2026 Nginora Maintainers <maintainers@nginora.io> - 0.1.2-1
 - Add classic Nginx/Apache HTTP compatibility directives: satisfy (any/all), limit_rate & limit_rate_after, valid_referers & $invalid_referer, ssi/ssi_types/ssi_silent_errors, opt-in .htaccess parsing with .ht* 403 hardening, WebDAV core (dav_methods/create_full_put_path/dav_access), and add_trailer
 - Bump workspace MSRV to Rust 1.88 (Edition 2024)

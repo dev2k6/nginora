@@ -1,6 +1,11 @@
 //! Authentication, fixed-length constant-time Bearer token verification, UDS peer credential
 //! extraction, mTLS X.509 peer identity mapping, and RBAC enforcement (`viewer`, `operator`, `admin`).
 
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
 use axum::http::HeaderMap;
 use nginora_config::{AdminApiConfig, SecretString};
 use serde::{Deserialize, Serialize};
@@ -143,43 +148,51 @@ pub struct ClientCertIdentity {
 }
 
 impl ClientCertIdentity {
-    /// Maps an X.509 Subject summary and optional Organizational Unit (`OU`) to [`Role`].
+    /// Maps an X.509 Subject summary and optional single Organizational Unit (`OU`) to [`Role`]
+    /// without parsing attacker-controllable comma delimiters from the subject string (`NGN-AUDIT-028`).
     #[must_use]
     pub fn from_verified_subject(
         subject: String,
         organizational_unit: Option<&str>,
         default_role: Role,
     ) -> Self {
-        let role = match organizational_unit.map(|s| s.trim().to_ascii_lowercase()) {
-            Some(ou) if ou == "viewer" || ou == "viewers" => Role::Viewer,
-            Some(ou) if ou == "operator" || ou == "operators" => Role::Operator,
-            Some(ou) if ou == "admin" || ou == "admins" => Role::Admin,
-            _ => infer_role_from_subject_dn(&subject).unwrap_or(default_role),
-        };
-        Self { subject, role }
+        let ous: Vec<String> = organizational_unit
+            .into_iter()
+            .map(ToOwned::to_owned)
+            .collect();
+        Self::from_verified_subject_ous(subject, &ous, default_role)
     }
-}
 
-fn infer_role_from_subject_dn(subject: &str) -> Option<Role> {
-    for part in subject.split(',') {
-        let trimmed = part.trim();
-        if let Some(ou) = trimmed
-            .strip_prefix("OU=")
-            .or_else(|| trimmed.strip_prefix("ou="))
-        {
-            let lower = ou.trim().to_ascii_lowercase();
-            if lower == "viewer" || lower == "viewers" {
-                return Some(Role::Viewer);
-            }
-            if lower == "operator" || lower == "operators" {
-                return Some(Role::Operator);
-            }
-            if lower == "admin" || lower == "admins" {
-                return Some(Role::Admin);
+    /// Maps an X.509 Subject summary and the complete list of ASN.1 `OU` RDN entries to [`Role`].
+    ///
+    /// When multiple `OU` entries match recognized roles, the least-privileged matching role wins
+    /// (`Viewer < Operator < Admin`) so multiple OUs can never escalate privileges.
+    #[must_use]
+    pub fn from_verified_subject_ous(
+        subject: String,
+        organizational_units: &[String],
+        default_role: Role,
+    ) -> Self {
+        let mut matched: Option<Role> = None;
+        for raw_ou in organizational_units {
+            let parsed = match raw_ou.trim().to_ascii_lowercase().as_str() {
+                "viewer" | "viewers" => Some(Role::Viewer),
+                "operator" | "operators" => Some(Role::Operator),
+                "admin" | "admins" => Some(Role::Admin),
+                _ => None,
+            };
+            if let Some(role) = parsed {
+                matched = Some(match matched {
+                    Some(prev) => prev.min(role),
+                    None => role,
+                });
             }
         }
+        Self {
+            subject,
+            role: matched.unwrap_or(default_role),
+        }
     }
-    None
 }
 
 /// Connection-level transport context injected into each HTTP request via Axum extensions.
@@ -279,17 +292,31 @@ impl AuthConfig {
             uds_uid_roles: Vec::new(),
             allow_unauthenticated_loopback: false,
             require_mtls: cfg.ssl_verify_client,
-            mtls_default_role: Role::Admin,
+            mtls_default_role: Role::Viewer,
             mtls_subject_roles: Vec::new(),
         }
     }
 
-    /// Resolves the effective [`Role`] for a verified mTLS certificate subject/OU.
+    /// Resolves the effective [`Role`] for a verified mTLS certificate subject and optional single `OU`.
     #[must_use]
     pub fn resolve_mtls_identity(
         &self,
         subject: String,
         organizational_unit: Option<&str>,
+    ) -> ClientCertIdentity {
+        let ous: Vec<String> = organizational_unit
+            .into_iter()
+            .map(ToOwned::to_owned)
+            .collect();
+        self.resolve_mtls_identity_with_ous(subject, &ous)
+    }
+
+    /// Resolves the effective [`Role`] for a verified mTLS certificate subject and all ASN.1 `OU`s.
+    #[must_use]
+    pub fn resolve_mtls_identity_with_ous(
+        &self,
+        subject: String,
+        organizational_units: &[String],
     ) -> ClientCertIdentity {
         if let Some((_, explicit_role)) = self
             .mtls_subject_roles
@@ -301,9 +328,9 @@ impl AuthConfig {
                 role: *explicit_role,
             };
         }
-        ClientCertIdentity::from_verified_subject(
+        ClientCertIdentity::from_verified_subject_ous(
             subject,
-            organizational_unit,
+            organizational_units,
             self.mtls_default_role,
         )
     }
@@ -481,4 +508,140 @@ pub fn parse_if_match_epoch(headers: &HeaderMap) -> Result<Option<u64>, AdminErr
         ))
     })?;
     Ok(Some(epoch))
+}
+
+/// Default failed-authentication burst allowance before `429 Too Many Requests` (`NGN-AUDIT-052`).
+pub const DEFAULT_AUTH_MAX_FAILURES: u32 = 8;
+
+/// Default sliding window for counting failed authentication attempts (`60s`).
+pub const DEFAULT_AUTH_FAILURE_WINDOW_SECS: u64 = 60;
+
+/// Hard upper bound on tracked peer IP buckets to prevent memory exhaustion.
+const MAX_AUTH_LIMITER_BUCKETS: usize = 1024;
+
+#[derive(Debug, Clone)]
+struct FailureBucket {
+    failures: u32,
+    window_start: Instant,
+    blocked_until: Option<Instant>,
+}
+
+/// Bounded, per-peer authentication failure rate limiter (`NGN-AUDIT-052`) protecting Bearer token
+/// and cluster HMAC endpoints against online brute-force attempts.
+#[derive(Debug)]
+pub struct AuthFailureLimiter {
+    max_failures: u32,
+    window: Duration,
+    buckets: Mutex<HashMap<String, FailureBucket>>,
+}
+
+impl Default for AuthFailureLimiter {
+    fn default() -> Self {
+        Self::new(
+            DEFAULT_AUTH_MAX_FAILURES,
+            Duration::from_secs(DEFAULT_AUTH_FAILURE_WINDOW_SECS),
+        )
+    }
+}
+
+impl AuthFailureLimiter {
+    /// Creates a new [`AuthFailureLimiter`] with the given threshold and sliding window.
+    #[must_use]
+    pub fn new(max_failures: u32, window: Duration) -> Self {
+        Self {
+            max_failures: max_failures.max(1),
+            window: window.max(Duration::from_secs(1)),
+            buckets: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Checks whether `peer_key` is currently locked out due to repeated auth failures.
+    pub fn check_allowed(&self, peer_key: &str) -> Result<(), AdminError> {
+        let now = Instant::now();
+        let Ok(mut guard) = self.buckets.lock() else {
+            return Ok(());
+        };
+        if let Some(bucket) = guard.get(peer_key)
+            && let Some(until) = bucket.blocked_until
+        {
+            if now < until {
+                let remaining = until.saturating_duration_since(now).as_secs().max(1);
+                return Err(AdminError::rate_limited(
+                    "too many failed authentication attempts; retry later",
+                    remaining,
+                ));
+            }
+            // Cooldown expired: prune stale entry.
+            guard.remove(peer_key);
+        }
+        Ok(())
+    }
+
+    /// Records a failed authentication attempt (`401 Unauthorized`) for `peer_key`.
+    pub fn record_failure(&self, peer_key: &str) {
+        let now = Instant::now();
+        let Ok(mut guard) = self.buckets.lock() else {
+            return;
+        };
+        if guard.len() >= MAX_AUTH_LIMITER_BUCKETS && !guard.contains_key(peer_key) {
+            guard.retain(|_, b| {
+                b.blocked_until.is_some_and(|u| u > now)
+                    || now.saturating_duration_since(b.window_start) <= self.window
+            });
+            if guard.len() >= MAX_AUTH_LIMITER_BUCKETS
+                && let Some(oldest_key) = guard
+                    .iter()
+                    .min_by_key(|(_, b)| b.window_start)
+                    .map(|(k, _)| k.clone())
+            {
+                guard.remove(&oldest_key);
+            }
+        }
+        let bucket = guard.entry(peer_key.to_owned()).or_insert(FailureBucket {
+            failures: 0,
+            window_start: now,
+            blocked_until: None,
+        });
+        if now.saturating_duration_since(bucket.window_start) > self.window
+            && bucket.blocked_until.is_none_or(|u| now >= u)
+        {
+            bucket.failures = 0;
+            bucket.window_start = now;
+            bucket.blocked_until = None;
+        }
+        bucket.failures = bucket.failures.saturating_add(1);
+        if bucket.failures >= self.max_failures {
+            let exp = bucket.failures.saturating_sub(self.max_failures).min(4);
+            let backoff_secs = (5u64 << exp).min(60);
+            bucket.blocked_until = Some(now + Duration::from_secs(backoff_secs));
+        }
+    }
+
+    /// Clears the failure counter for `peer_key` after a valid authentication.
+    pub fn record_success(&self, peer_key: &str) {
+        if let Ok(mut guard) = self.buckets.lock() {
+            guard.remove(peer_key);
+        }
+    }
+}
+
+/// Normalizes a [`ConnectionPeer`] into a stable rate-limiting bucket key (IP-only for TCP so
+/// ephemeral source-port rotation cannot bypass auth rate limits). Returns `None` for
+/// un-socketed in-process `oneshot` calls where no network/UDS peer is attached.
+#[must_use]
+pub fn peer_rate_limit_key(peer: Option<&ConnectionPeer>) -> Option<String> {
+    match peer {
+        Some(ConnectionPeer::Tcp { remote_addr, .. }) => {
+            if let Ok(sock) = remote_addr.parse::<SocketAddr>() {
+                Some(format!("ip:{}", sock.ip()))
+            } else {
+                let host = remote_addr
+                    .rsplit_once(':')
+                    .map_or(remote_addr.as_str(), |(h, _)| h);
+                Some(format!("ip:{host}"))
+            }
+        }
+        Some(ConnectionPeer::Unix(cred)) => Some(format!("uid:{}", cred.uid)),
+        None => None,
+    }
 }

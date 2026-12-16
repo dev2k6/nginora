@@ -2,6 +2,7 @@
 //! challenge-verifying `MockAcmeCaClient` for deterministic unit and conformance tests.
 
 use std::fmt;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -21,9 +22,12 @@ use rcgen::{
 };
 use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
+use zeroize::Zeroizing;
 
 use crate::challenge::{Alpn01ChallengeMap, Http01ChallengeMap};
-use crate::dns::{BoxFuture, Dns01Provider, dns01_record_fqdn};
+use crate::dns::{
+    BoxFuture, Dns01Provider, dns01_record_fqdn, extract_url_host_port, is_ssrf_denied_ip,
+};
 use crate::error::AcmeError;
 use crate::storage::{CertPersistence, IssuedCertificate, current_unix_timestamp};
 use crate::x509::{AcmeKeyType, extract_tls_alpn01_acme_identifier, generate_csr_async};
@@ -153,12 +157,156 @@ impl ExternalAccountBindingConfig {
 
     /// Converts this configuration into an [`instant_acme::ExternalAccountKey`].
     pub fn to_external_account_key(&self) -> Result<ExternalAccountKey, AcmeError> {
-        let key_bytes = self.decode_hmac_key()?;
+        let key_bytes = Zeroizing::new(self.decode_hmac_key()?);
         Ok(ExternalAccountKey::new(
             self.kid.trim().to_owned(),
-            &key_bytes,
+            key_bytes.as_slice(),
         ))
     }
+}
+
+fn parse_acme_directory_authority(raw_url: &str) -> Result<(String, String, u16, bool), AcmeError> {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return Err(AcmeError::Config(
+            "ACME `directory` URL must not be empty or contain whitespace/control characters"
+                .to_owned(),
+        ));
+    }
+
+    let (is_http, default_port, rest) = if let Some(after) = trimmed.strip_prefix("https://") {
+        (false, 443u16, after)
+    } else if trimmed
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+    {
+        (false, 443u16, trimmed.get(8..).unwrap_or(""))
+    } else if let Some(after) = trimmed.strip_prefix("http://") {
+        (true, 80u16, after)
+    } else if trimmed
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+    {
+        (true, 80u16, trimmed.get(7..).unwrap_or(""))
+    } else {
+        return Err(AcmeError::Config(
+            "ACME `directory` URL must use `https://` (or `http://` only for explicit loopback)"
+                .to_owned(),
+        ));
+    };
+
+    if rest.contains('#') {
+        return Err(AcmeError::Config(
+            "ACME `directory` URL must not contain a `#` fragment".to_owned(),
+        ));
+    }
+
+    let authority_end = rest.find(['/', '?']).unwrap_or(rest.len());
+    let authority = rest.get(..authority_end).unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return Err(AcmeError::Config(
+            "ACME `directory` URL has missing host authority or forbidden userinfo `@`".to_owned(),
+        ));
+    }
+
+    let (host, port) = extract_url_host_port(authority, default_port)?;
+    let lower_host = host.trim_end_matches('.').to_ascii_lowercase();
+    if lower_host.is_empty()
+        || lower_host.ends_with(".localhost")
+        || lower_host.ends_with(".local")
+        || lower_host == "metadata.google.internal"
+        || lower_host == "metadata"
+    {
+        return Err(AcmeError::Config(format!(
+            "ACME `directory` host `{lower_host}` is forbidden by SSRF policy"
+        )));
+    }
+
+    let is_explicit_loopback = lower_host == "localhost"
+        || lower_host.parse::<IpAddr>().is_ok_and(|ip| match ip {
+            IpAddr::V4(v4) => v4.is_loopback(),
+            IpAddr::V6(v6) => {
+                v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+            }
+        });
+
+    if is_http && !is_explicit_loopback {
+        return Err(AcmeError::Config(format!(
+            "ACME `directory` URL `{trimmed}` must use `https://` for non-loopback hosts"
+        )));
+    }
+
+    if let Ok(ip) = lower_host.parse::<IpAddr>() {
+        if !is_explicit_loopback && is_ssrf_denied_ip(ip) {
+            return Err(AcmeError::Config(format!(
+                "ACME `directory` IP `{ip}` is forbidden by SSRF policy"
+            )));
+        }
+    } else if lower_host != "localhost"
+        && (!lower_host.contains('.')
+            || lower_host.split('.').any(|label| {
+                label.is_empty()
+                    || label.len() > 63
+                    || label.starts_with('-')
+                    || label.ends_with('-')
+                    || !label
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            }))
+    {
+        return Err(AcmeError::Config(format!(
+            "ACME `directory` host `{lower_host}` must be a valid DNS hostname or IP literal"
+        )));
+    }
+
+    Ok((trimmed.to_owned(), lower_host, port, is_explicit_loopback))
+}
+
+/// Validates an ACME `directory` URL (`NGN-AUDIT-029`):
+/// - Enforces `https://` for all non-loopback hosts (`http://` allowed ONLY for `localhost`/`127.0.0.1`/`[::1]`)
+/// - Rejects whitespace, control characters, userinfo `@`, fragments `#`, `.local`, `metadata.*`
+/// - Rejects private, link-local/metadata (`169.254.0.0/16`), CGNAT, ULA, and unspecified IP literals.
+pub fn validate_acme_directory_url(raw_url: &str) -> Result<String, AcmeError> {
+    parse_acme_directory_authority(raw_url).map(|(url, _, _, _)| url)
+}
+
+/// Validates an ACME `directory` URL and resolves non-loopback hostnames asynchronously to guard
+/// against DNS rebinding into loopback, RFC1918, metadata, or link-local IP ranges (`NGN-AUDIT-029`).
+pub async fn resolve_and_validate_acme_directory_url(
+    raw_url: &str,
+) -> Result<(String, Vec<SocketAddr>), AcmeError> {
+    let (validated, lower_host, port, is_explicit_loopback) =
+        parse_acme_directory_authority(raw_url)?;
+    if let Ok(ip) = lower_host.parse::<IpAddr>() {
+        return Ok((validated, vec![SocketAddr::new(ip, port)]));
+    }
+    let resolved: Vec<SocketAddr> = tokio::net::lookup_host((lower_host.as_str(), port))
+        .await
+        .map_err(|err| {
+            AcmeError::Config(format!(
+                "failed to resolve ACME directory `{lower_host}`: {err}"
+            ))
+        })?
+        .collect();
+    if resolved.is_empty() {
+        return Err(AcmeError::Config(format!(
+            "ACME directory `{lower_host}` resolved to zero IP addresses"
+        )));
+    }
+    for addr in &resolved {
+        let allowed_loopback = is_explicit_loopback && addr.ip().is_loopback();
+        if !allowed_loopback && is_ssrf_denied_ip(addr.ip()) {
+            return Err(AcmeError::Config(format!(
+                "ACME directory `{lower_host}` resolved to forbidden SSRF IP `{}`",
+                addr.ip()
+            )));
+        }
+    }
+    Ok((validated, resolved))
 }
 
 /// Factory closure producing an [`instant_acme::HttpClient`] (used for custom TLS roots or tests).
@@ -299,14 +447,10 @@ impl InstantAcmeClient {
     /// disk, any deserialization or transient CA `from_credentials` failure is propagated strictly
     /// so persisted account credentials are NEVER overwritten.
     pub async fn get_or_create_account(&self, config: &AcmeConfig) -> Result<Account, AcmeError> {
-        if config.directory.trim().is_empty() {
-            return Err(AcmeError::Config(
-                "ACME `directory` URL must not be empty".to_owned(),
-            ));
-        }
+        let validated_dir = validate_acme_directory_url(&config.directory)?;
 
         if let Some((cached_dir, account)) = self.cached_account.load().as_ref()
-            && cached_dir == &config.directory
+            && cached_dir == &validated_dir
         {
             return Ok(account.clone());
         }
@@ -314,9 +458,13 @@ impl InstantAcmeClient {
         let _singleflight = self.account_init_lock.lock().await;
 
         if let Some((cached_dir, account)) = self.cached_account.load().as_ref()
-            && cached_dir == &config.directory
+            && cached_dir == &validated_dir
         {
             return Ok(account.clone());
+        }
+
+        if self.http_client_factory.is_none() {
+            let _resolved = resolve_and_validate_acme_directory_url(&validated_dir).await?;
         }
 
         if let Some(saved_json) = self.persistence.load_account_json().await? {
@@ -324,7 +472,7 @@ impl InstantAcmeClient {
             let builder = self.build_account_builder()?;
             let restored = builder.from_credentials(creds).await?;
             self.cached_account
-                .store(Arc::new(Some((config.directory.clone(), restored.clone()))));
+                .store(Arc::new(Some((validated_dir.clone(), restored.clone()))));
             return Ok(restored);
         }
 
@@ -357,7 +505,7 @@ impl InstantAcmeClient {
                     terms_of_service_agreed: true,
                     only_return_existing: false,
                 },
-                config.directory.clone(),
+                validated_dir.clone(),
                 eab_key.as_ref(),
             )
             .await?;
@@ -365,7 +513,7 @@ impl InstantAcmeClient {
         let creds_json = SecretString::new(serde_json::to_string_pretty(&credentials)?);
         self.persistence.save_account_json(creds_json).await?;
         self.cached_account
-            .store(Arc::new(Some((config.directory.clone(), account.clone()))));
+            .store(Arc::new(Some((validated_dir, account.clone()))));
         Ok(account)
     }
 

@@ -21,7 +21,7 @@
 #[cfg(any(feature = "tls-openssl", feature = "tls-rustls"))]
 use std::any::Any;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use ahash::AHashMap;
@@ -246,6 +246,28 @@ impl std::fmt::Debug for CompiledDownstreamSslPolicy {
 }
 
 impl CompiledDownstreamSslPolicy {
+    /// Parses `ssl_protocols` into `(allow_tls12, allow_tls13)` flags (TLS 1.2+ floor).
+    #[must_use]
+    pub fn parse_protocols(protocols: &[String]) -> (bool, bool) {
+        if protocols.is_empty() {
+            return (true, true);
+        }
+        let mut v12 = false;
+        let mut v13 = false;
+        for proto in protocols {
+            match proto.trim() {
+                "TLSv1.2" => v12 = true,
+                "TLSv1.3" => v13 = true,
+                _ => {}
+            }
+        }
+        if !v12 && !v13 {
+            (true, true)
+        } else {
+            (v12, v13)
+        }
+    }
+
     /// Compiles a [`CompiledDownstreamSslPolicy`] from [`SslConfig`] and optional `ssl_client_certificate` PEM bytes.
     ///
     /// Fails closed if `ssl_verify_client` is `on` or `optional` without a valid CA bundle, or if
@@ -1405,6 +1427,12 @@ impl SniLookupTable {
     }
 }
 
+static NEXT_CERT_STORE_GEN: AtomicU64 = AtomicU64::new(1);
+
+fn next_cert_store_generation() -> u64 {
+    NEXT_CERT_STORE_GEN.fetch_add(1, Ordering::Relaxed)
+}
+
 /// Immutable multi-domain SNI and ACME TLS-ALPN-01 certificate store swapped atomically via [`ArcSwap`].
 #[derive(Debug, Clone, Default)]
 pub struct CertStore {
@@ -1416,6 +1444,8 @@ pub struct CertStore {
     alpn_challenges: AHashMap<String, Arc<CompiledCert>>,
     /// Deduplicated list of loaded certificates for inspection and metrics.
     certs: Vec<Arc<CompiledCert>>,
+    /// Monotonic generation bumped on every mutation for lock-free verifier cache invalidation.
+    generation: u64,
 }
 
 impl CertStore {
@@ -1430,6 +1460,7 @@ impl CertStore {
             per_listener: AHashMap::new(),
             alpn_challenges: AHashMap::new(),
             certs: Vec::new(),
+            generation: next_cert_store_generation(),
         }
     }
 
@@ -1452,6 +1483,7 @@ impl CertStore {
             }
         }
         self.certs.push(cert);
+        self.generation = next_cert_store_generation();
     }
 
     /// Inserts a compiled certificate scoped to specific `listen` addresses (`NGN-SEC-036`).
@@ -1472,6 +1504,7 @@ impl CertStore {
             scope.insert(&cert, *is_def);
         }
         self.certs.push(cert);
+        self.generation = next_cert_store_generation();
     }
 
     /// Marks `listener_addr` as rejecting unknown SNI handshakes (`ssl_reject_handshake on;`),
@@ -1482,6 +1515,7 @@ impl CertStore {
             .entry(listener_addr.to_owned())
             .or_default();
         scope.reject_unknown_sni = true;
+        self.generation = next_cert_store_generation();
     }
 
     /// Preserves all non-file (`CertSource::Api` and `CertSource::Acme`) certificates and active
@@ -1497,6 +1531,7 @@ impl CertStore {
                 self.insert(Arc::clone(cert), false);
             }
         }
+        self.generation = next_cert_store_generation();
     }
 
     /// Returns a cloned [`CertStore`] with an additional uploaded/renewed certificate merged in
@@ -1616,6 +1651,7 @@ impl CertStore {
         let mut next = self.clone();
         next.alpn_challenges
             .insert(normalize_sni_host(domain), cert);
+        next.generation = next_cert_store_generation();
         next
     }
 
@@ -1624,6 +1660,7 @@ impl CertStore {
     pub fn without_alpn_challenge(&self, domain: &str) -> Self {
         let mut next = self.clone();
         next.alpn_challenges.remove(&normalize_sni_host(domain));
+        next.generation = next_cert_store_generation();
         next
     }
 
@@ -1657,6 +1694,23 @@ impl CertStore {
             return scope.resolve(sni);
         }
         self.global.resolve(sni)
+    }
+
+    /// Looks up a compiled certificate's `client_ca_fingerprint` for `server_names` (or default cert).
+    #[must_use]
+    pub fn lookup_client_ca_fingerprint(&self, server_names: &[String]) -> Option<[u8; 32]> {
+        for name in server_names {
+            let trimmed = name.trim();
+            if !trimmed.is_empty()
+                && let Some(cert) = self.global.resolve_explicit_host(Some(trimmed))
+                && cert.ssl_policy.client_ca_fingerprint.is_some()
+            {
+                return cert.ssl_policy.client_ca_fingerprint;
+            }
+        }
+        self.certs
+            .iter()
+            .find_map(|c| c.ssl_policy.client_ca_fingerprint)
     }
 
     /// Total number of loaded server certificates (excluding ephemeral ALPN challenges).
@@ -1834,7 +1888,9 @@ fn apply_openssl_cert_and_policy(
     let _ = ssl.set_min_proto_version(Some(min_ver));
     let _ = ssl.set_max_proto_version(Some(max_ver));
 
-    // Enforce per-server cipher lists (`NGN-SEC-002`)
+    // Enforce per-server cipher lists (`NGN-SEC-002`, `NGN-AUDIT-066`; `CIPHER_SERVER_PREFERENCE`
+    // is applied at `SslAcceptorBuilder` level via `apply_listener_cipher_preference` since
+    // `openssl` `SslRef` does not wrap `SSL_set_options` under `#![forbid(unsafe_code)]`).
     if let Some(ref c12) = cert.ssl_policy.tls12_cipher_list {
         let _ = ssl.set_cipher_list(c12);
     }
@@ -1928,11 +1984,14 @@ impl pingora_core::listeners::TlsAccept for NginoraTlsAccept {
             .and_then(|b| std::str::from_utf8(b).ok())
             .map(str::to_owned);
 
+        let matched_cert = if alpn_protocol.as_deref() == Some("acme-tls/1") {
+            None
+        } else {
+            store.resolve_sni_for_listener(self.listener_key.as_deref(), sni_host.as_deref())
+        };
         let (verify_policy, ca_fp) = if alpn_protocol.as_deref() == Some("acme-tls/1") {
             ("acme-tls/1".to_owned(), None)
-        } else if let Some(cert) =
-            store.resolve_sni_for_listener(self.listener_key.as_deref(), sni_host.as_deref())
-        {
+        } else if let Some(cert) = matched_cert {
             let pol = cert
                 .verify_client_policy
                 .clone()
@@ -1942,7 +2001,17 @@ impl pingora_core::listeners::TlsAccept for NginoraTlsAccept {
             ("off".to_owned(), None)
         };
 
-        let protocol_version = ssl.version_str().to_owned();
+        let mut protocol_version = ssl.version_str().to_owned();
+        if let Some(cert) = matched_cert {
+            let version_allowed = match protocol_version.as_str() {
+                "TLSv1.2" => cert.ssl_policy.allow_tls12,
+                "TLSv1.3" => cert.ssl_policy.allow_tls13,
+                _ => false,
+            };
+            if !version_allowed {
+                protocol_version = format!("DISALLOWED:{protocol_version}");
+            }
+        }
         let cipher = ssl
             .current_cipher()
             .map_or_else(|| "unknown".to_owned(), |c| c.name().to_owned());
@@ -2105,28 +2174,52 @@ impl pingora_rustls::ResolvesServerCert for RustlsDynamicCertResolver {
 
 #[cfg(all(feature = "tls-rustls", not(feature = "tls-openssl")))]
 #[derive(Debug)]
+struct CachedRootSubjects {
+    generation: u64,
+    subjects: &'static [rustls::DistinguishedName],
+}
+
+#[cfg(all(feature = "tls-rustls", not(feature = "tls-openssl")))]
+#[derive(Debug)]
 struct RustlsDynamicClientCertVerifier {
     cert_store: Arc<ArcSwap<CertStore>>,
     listener_key: Option<String>,
-    root_subjects: Vec<rustls::DistinguishedName>,
+    cached_subjects: ArcSwap<CachedRootSubjects>,
 }
 
 #[cfg(all(feature = "tls-rustls", not(feature = "tls-openssl")))]
 impl RustlsDynamicClientCertVerifier {
-    fn new(cert_store: Arc<ArcSwap<CertStore>>, listener_key: Option<String>) -> Self {
+    fn collect_listener_subjects(
+        store: &CertStore,
+        listener_key: Option<&str>,
+    ) -> Vec<rustls::DistinguishedName> {
         let mut root_subjects = Vec::new();
-        {
-            let store = cert_store.load();
-            for cert in store.certs_for_listener(listener_key.as_deref()) {
-                if let Some(ref roots) = cert.ssl_policy.client_root_store {
-                    root_subjects.extend(roots.subjects());
-                }
+        for cert in store.certs_for_listener(listener_key) {
+            if let Some(ref roots) = cert.ssl_policy.client_root_store {
+                root_subjects.extend(roots.subjects());
             }
         }
+        root_subjects
+    }
+
+    fn new(cert_store: Arc<ArcSwap<CertStore>>, listener_key: Option<String>) -> Self {
+        let (generation, subjects): (u64, &'static [rustls::DistinguishedName]) = {
+            let store = cert_store.load();
+            let collected = Self::collect_listener_subjects(&store, listener_key.as_deref());
+            let leaked: &'static [rustls::DistinguishedName] = if collected.is_empty() {
+                &[]
+            } else {
+                Box::leak(collected.into_boxed_slice())
+            };
+            (store.generation, leaked)
+        };
         Self {
             cert_store,
             listener_key,
-            root_subjects,
+            cached_subjects: ArcSwap::from_pointee(CachedRootSubjects {
+                generation,
+                subjects,
+            }),
         }
     }
 }
@@ -2154,7 +2247,29 @@ impl pingora_rustls::ClientCertVerifier for RustlsDynamicClientCertVerifier {
     }
 
     fn root_hint_subjects(&self) -> &[rustls::DistinguishedName] {
-        &self.root_subjects
+        let store = self.cert_store.load();
+        let cur = self.cached_subjects.load();
+        if cur.generation == store.generation {
+            return cur.subjects;
+        }
+        let collected = Self::collect_listener_subjects(&store, self.listener_key.as_deref());
+        let same_subjects = collected.len() == cur.subjects.len()
+            && collected
+                .iter()
+                .zip(cur.subjects.iter())
+                .all(|(a, b)| a.as_ref() == b.as_ref());
+        let subjects: &'static [rustls::DistinguishedName] = if same_subjects {
+            cur.subjects
+        } else if collected.is_empty() {
+            &[]
+        } else {
+            Box::leak(collected.into_boxed_slice())
+        };
+        self.cached_subjects.store(Arc::new(CachedRootSubjects {
+            generation: store.generation,
+            subjects,
+        }));
+        subjects
     }
 
     fn verify_client_cert(
@@ -2262,26 +2377,31 @@ impl pingora_core::listeners::TlsAccept for NginoraTlsAccept {
                 Sha1Digest::update(&mut hasher, peer_der);
                 let fp = hex::encode(Sha1Digest::finalize(hasher));
                 let (s_dn, i_dn, serial) = extract_peer_x509_meta_der(peer_der);
-                let status = if let Some(cert) = matched_cert
-                    && cert.ssl_policy.verify_mode == DownstreamVerifyMode::OptionalNoCa
-                {
-                    if let Some(ref verifier) = cert.ssl_policy.client_cert_verifier {
-                        let chain = ssl.peer_cert_chain_der().unwrap_or(&[]);
-                        let end_entity = pingora_rustls::CertificateDer::from(peer_der);
-                        let inters = chain.get(1..).unwrap_or(&[]);
-                        match verifier.verify_client_cert(
-                            &end_entity,
-                            inters,
-                            pingora_rustls::UnixTime::now(),
-                        ) {
-                            Ok(_) => "SUCCESS".to_owned(),
-                            Err(e) => format!("FAILED:{e}"),
+                let status = if let Some(cert) = matched_cert {
+                    match cert.ssl_policy.verify_mode {
+                        DownstreamVerifyMode::Off => "NONE".to_owned(),
+                        DownstreamVerifyMode::On
+                        | DownstreamVerifyMode::Optional
+                        | DownstreamVerifyMode::OptionalNoCa => {
+                            if let Some(ref verifier) = cert.ssl_policy.client_cert_verifier {
+                                let chain = ssl.peer_cert_chain_der().unwrap_or(&[]);
+                                let end_entity = pingora_rustls::CertificateDer::from(peer_der);
+                                let inters = chain.get(1..).unwrap_or(&[]);
+                                match verifier.verify_client_cert(
+                                    &end_entity,
+                                    inters,
+                                    pingora_rustls::UnixTime::now(),
+                                ) {
+                                    Ok(_) => "SUCCESS".to_owned(),
+                                    Err(e) => format!("FAILED:{e}"),
+                                }
+                            } else {
+                                "FAILED:no CA configured".to_owned()
+                            }
                         }
-                    } else {
-                        "FAILED:no CA configured".to_owned()
                     }
                 } else {
-                    "SUCCESS".to_owned()
+                    "FAILED:no matching server certificate".to_owned()
                 };
                 (status, s_dn, i_dn, serial, fp)
             } else {
@@ -2294,12 +2414,22 @@ impl pingora_core::listeners::TlsAccept for NginoraTlsAccept {
                 )
             };
 
-        let protocol_version = match ssl.version() {
+        let mut protocol_version = match ssl.version() {
             Some("TLSv1_3") | Some("TLSv1.3") => "TLSv1.3".to_owned(),
             Some("TLSv1_2") | Some("TLSv1.2") => "TLSv1.2".to_owned(),
             Some(other) => other.to_owned(),
             None => "TLSv1.3".to_owned(),
         };
+        if let Some(cert) = matched_cert {
+            let version_allowed = match protocol_version.as_str() {
+                "TLSv1.2" => cert.ssl_policy.allow_tls12,
+                "TLSv1.3" => cert.ssl_policy.allow_tls13,
+                _ => false,
+            };
+            if !version_allowed {
+                protocol_version = format!("DISALLOWED:{protocol_version}");
+            }
+        }
 
         Some(Arc::new(TlsConnectionMeta {
             sni_host,
@@ -2652,12 +2782,14 @@ pub fn build_tls_settings(
 ///
 /// Sharing one wrapper ensures [`ClientHelloFingerprinter`] preserves any
 /// [`crate::ProxyProtocolClientMeta`] (`NGN-SEC-020`) already attached before TLS.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct PreTlsConnectionMeta {
     /// Optional PROXY protocol client address captured before TLS.
     pub proxy_protocol: Option<crate::proxy::ProxyProtocolClientMeta>,
     /// Optional passive JA3/JA4 `ClientHello` fingerprint captured before TLS.
     pub tls_fingerprint: Option<Arc<nginora_waf::TlsFingerprint>>,
+    /// True when the `ClientHello` offered `acme-tls/1` exclusively in its ALPN extension.
+    pub exclusive_acme_tls_alpn: bool,
 }
 
 /// Pingora pre-TLS hook that reads the raw `ClientHello`, computes JA3/JA4
@@ -2682,10 +2814,24 @@ impl pingora_core::listeners::PreTlsProcess for ClientHelloFingerprinter {
     ) -> pingora_error::Result<()> {
         crate::proxy_protocol::PreTlsConnectionHook {
             expect_proxy_protocol: false,
+            read_timeout: None,
         }
         .process(stream)
         .await
     }
+}
+
+/// Returns `true` if the connection offered `acme-tls/1` exclusively in its pre-TLS `ClientHello` ALPN.
+#[must_use]
+pub fn extract_pre_tls_acme_alpn(digest: Option<&pingora_core::protocols::Digest>) -> bool {
+    let Some(ud) = digest
+        .and_then(|d| d.proxy_digest.as_ref())
+        .and_then(|pd| pd.user_data.as_deref())
+    else {
+        return false;
+    };
+    ud.downcast_ref::<PreTlsConnectionMeta>()
+        .is_some_and(|meta| meta.exclusive_acme_tls_alpn)
 }
 
 /// Returns the JA3/JA4 fingerprint captured by [`ClientHelloFingerprinter`] for this connection.

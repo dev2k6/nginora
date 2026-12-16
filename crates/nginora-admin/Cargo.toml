@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "Isolated Control Plane REST/JSON Admin API over UDS / mTLS with RBAC, mutation queue, and audit logging"
+exclude = ["dashboard-ui/node_modules", "dashboard-ui/dist", "dashboard-ui/dist-ssr"]
 
 [lints]
 workspace = true

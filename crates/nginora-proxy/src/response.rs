@@ -91,6 +91,14 @@ pub enum CompiledHeaderTemplate {
 }
 
 impl CompiledHeaderTemplate {
+    /// Returns the HTTP header name for this template.
+    #[must_use]
+    pub const fn name(&self) -> &HeaderName {
+        match self {
+            Self::Static { name, .. } | Self::Dynamic { name, .. } => name,
+        }
+    }
+
     /// Compiles a [`HeaderDirective`] into either [`Self::Static`] or [`Self::Dynamic`].
     pub fn compile(dir: &HeaderDirective) -> Option<Self> {
         let name = HeaderName::from_bytes(dir.name.trim().as_bytes()).ok()?;
@@ -490,6 +498,9 @@ impl CompiledResponsePolicy {
         let mut scratch = String::new();
         let mut out = Vec::with_capacity(self.add_trailers.len());
         for tmpl in self.add_trailers.iter() {
+            if is_forbidden_trailer_field(tmpl.name().as_str()) {
+                continue;
+            }
             match tmpl {
                 CompiledHeaderTemplate::Static {
                     name,
@@ -519,7 +530,7 @@ impl CompiledResponsePolicy {
         out
     }
 
-    /// Declares compiled `add_trailer` names in the `Trailer` response header.
+    /// Declares compiled `add_trailer` names in the `Trailer` response header (filtering RFC 9110 §6.5.1 forbidden fields).
     pub fn insert_trailer_declaration_header(
         resp: &mut ResponseHeader,
         trailers: &[(HeaderName, HeaderValue)],
@@ -528,13 +539,18 @@ impl CompiledResponsePolicy {
             return;
         }
         let mut names = String::new();
-        for (idx, (hn, _)) in trailers.iter().enumerate() {
-            if idx > 0 {
+        for (hn, _) in trailers {
+            if is_forbidden_trailer_field(hn.as_str()) {
+                continue;
+            }
+            if !names.is_empty() {
                 names.push_str(", ");
             }
             names.push_str(hn.as_str());
         }
-        if let Ok(hv) = HeaderValue::from_str(&names) {
+        if !names.is_empty()
+            && let Ok(hv) = HeaderValue::from_str(&names)
+        {
             let _ = resp.insert_header(header::TRAILER, hv);
         }
     }
@@ -612,14 +628,11 @@ impl CompiledResponsePolicy {
         }
     }
 
-    /// Negotiates response compression for `resp` given client `accept_encoding` and optional known body length.
-    ///
-    /// Mutates `resp` (`Content-Encoding`, `Vary: Accept-Encoding`, weakens `ETag`, strips `Content-Length`
-    /// when streaming compressed chunks) if compression applies.
+    /// Selects eligible response compression for `resp` without mutating headers yet.
     #[must_use]
-    pub fn negotiate_compression(
+    fn select_compression_without_mutating(
         &self,
-        resp: &mut ResponseHeader,
+        resp: &ResponseHeader,
         accept_encoding: Option<&str>,
         known_body_len: Option<usize>,
     ) -> Option<ContentEncoding> {
@@ -654,14 +667,53 @@ impl CompiledResponsePolicy {
         {
             return None;
         }
-
-        if cfg.gzip_vary {
-            ensure_vary_accept_encoding(resp);
-        }
-
         let ae = accept_encoding?;
-        let chosen = select_best_encoding(ae, cfg)?;
+        select_best_encoding(ae, cfg)
+    }
 
+    /// Negotiates response compression for `resp` given client `accept_encoding` and optional known body length.
+    ///
+    /// Mutates `resp` (`Content-Encoding`, `Vary: Accept-Encoding`, weakens `ETag`, strips `Content-Length`
+    /// when streaming compressed chunks) if compression applies.
+    #[must_use]
+    pub fn negotiate_compression(
+        &self,
+        resp: &mut ResponseHeader,
+        accept_encoding: Option<&str>,
+        known_body_len: Option<usize>,
+    ) -> Option<ContentEncoding> {
+        let cfg = &self.compression;
+        if !cfg.gzip && !cfg.brotli && !cfg.zstd {
+            return None;
+        }
+        if !cfg.gzip_vary && accept_encoding.is_none() {
+            return None;
+        }
+        let chosen =
+            self.select_compression_without_mutating(resp, accept_encoding, known_body_len);
+        if cfg.gzip_vary {
+            let status = resp.status.as_u16();
+            if status >= 200
+                && status != 204
+                && status != 206
+                && status != 304
+                && !resp.headers.contains_key(header::CONTENT_ENCODING)
+            {
+                let ct = resp
+                    .headers
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                let base_mime = ct.split(';').next().unwrap_or("").trim();
+                if !base_mime.eq_ignore_ascii_case("text/event-stream")
+                    && mime_matches_gzip_types(base_mime, &cfg.gzip_types)
+                    && known_body_len.is_none_or(|len| len >= cfg.gzip_min_length)
+                {
+                    ensure_vary_accept_encoding(resp);
+                }
+            }
+        }
+        let chosen = chosen?;
         ensure_vary_accept_encoding(resp);
         weaken_etag(resp);
         let _ = resp.insert_header(header::CONTENT_ENCODING, chosen.as_header_value());
@@ -684,6 +736,44 @@ const fn is_nginx_positive_status(status: u16) -> bool {
     matches!(
         status,
         200 | 201 | 204 | 206 | 301 | 302 | 303 | 304 | 307 | 308
+    )
+}
+
+/// Returns `true` if `name` is an RFC 9110 §6.5.1 forbidden response trailer field.
+#[must_use]
+pub(crate) fn is_forbidden_trailer_field(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "host"
+            | "content-length"
+            | "transfer-encoding"
+            | "trailer"
+            | "connection"
+            | "keep-alive"
+            | "upgrade"
+            | "proxy-connection"
+            | "te"
+            | "authorization"
+            | "www-authenticate"
+            | "proxy-authenticate"
+            | "proxy-authorization"
+            | "content-encoding"
+            | "content-type"
+            | "content-range"
+            | "set-cookie"
+            | "location"
+            | "content-location"
+            | "cache-control"
+            | "max-forwards"
+            | "date"
+            | "expires"
+            | "age"
+            | "etag"
+            | "last-modified"
+            | "vary"
+            | "warning"
+            | "retry-after"
     )
 }
 
@@ -1085,12 +1175,37 @@ impl LocalResponseWriter {
                 .headers
                 .get(header::ACCEPT_ENCODING)
                 .and_then(|v| v.to_str().ok());
-            let negotiated =
-                policy.negotiate_compression(&mut resp, accept_enc, Some(final_body.len()));
-            if let Some(enc) = negotiated {
+            if let Some(enc) = policy.select_compression_without_mutating(
+                &resp,
+                accept_enc,
+                Some(final_body.len()),
+            ) {
                 let level = policy.comp_level_for(enc, comp_ext);
                 if let Some(compressed) = compress_full_body(enc, level, &final_body) {
+                    ensure_vary_accept_encoding(&mut resp);
+                    weaken_etag(&mut resp);
+                    let _ = resp.insert_header(header::CONTENT_ENCODING, enc.as_header_value());
                     final_body = compressed;
+                } else if policy.compression.gzip_vary {
+                    ensure_vary_accept_encoding(&mut resp);
+                }
+            } else if policy.compression.gzip_vary
+                && !resp.headers.contains_key(header::CONTENT_ENCODING)
+                && status >= 200
+                && status != 204
+                && status != 206
+                && status != 304
+            {
+                let ct = resp
+                    .headers
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                let base_mime = ct.split(';').next().unwrap_or("").trim();
+                if !base_mime.eq_ignore_ascii_case("text/event-stream")
+                    && mime_matches_gzip_types(base_mime, &policy.compression.gzip_types)
+                {
+                    ensure_vary_accept_encoding(&mut resp);
                 }
             }
         }
@@ -1101,15 +1216,22 @@ impl LocalResponseWriter {
         } else {
             policy.applicable_trailers(status, resolve_var)
         };
-        if !trailers.is_empty() {
+        let is_h2_with_trailers = session.is_http2() && !trailers.is_empty() && !send_no_body;
+        let is_h11_chunked_with_trailers = !session.is_http2()
+            && session.req_header().version == http::Version::HTTP_11
+            && !trailers.is_empty()
+            && !send_no_body;
+        if is_h2_with_trailers || is_h11_chunked_with_trailers {
             CompiledResponsePolicy::insert_trailer_declaration_header(&mut resp, &trailers);
         }
 
-        if status != 204 && status != 304 && status >= 200 {
+        if is_h11_chunked_with_trailers {
+            resp.remove_header(&header::CONTENT_LENGTH);
+            let _ = resp.insert_header("transfer-encoding", "chunked");
+        } else if status != 204 && status != 304 && status >= 200 {
             let _ = resp.set_content_length(final_body.len());
         }
 
-        let is_h2_with_trailers = session.is_http2() && !trailers.is_empty() && !send_no_body;
         let header_eos = send_no_body || (final_body.is_empty() && !is_h2_with_trailers);
 
         session
@@ -1288,9 +1410,6 @@ impl LocalResponseWriter {
         } else {
             policy.applicable_trailers(status, resolve_var)
         };
-        if !trailers.is_empty() {
-            CompiledResponsePolicy::insert_trailer_declaration_header(&mut resp, &trailers);
-        }
 
         let accept_enc = session
             .req_header()
@@ -1303,10 +1422,19 @@ impl LocalResponseWriter {
             .negotiate_compression(&mut resp, accept_enc.as_deref(), known_body_len)
             .and_then(|enc| StreamCompressor::new(enc, policy.comp_level_for(enc, comp_ext)));
 
-        if compressor.is_none()
-            && let Some(len) = known_body_len
-        {
+        let set_content_len = compressor.is_none() && known_body_len.is_some();
+        if set_content_len && let Some(len) = known_body_len {
             let _ = resp.set_content_length(len);
+        }
+        let emit_trailer_decl = !trailers.is_empty()
+            && !is_head_request
+            && status >= 200
+            && status != 204
+            && status != 304
+            && (session.is_http2()
+                || (session.req_header().version == http::Version::HTTP_11 && !set_content_len));
+        if emit_trailer_decl {
+            CompiledResponsePolicy::insert_trailer_declaration_header(&mut resp, &trailers);
         }
 
         session
@@ -1543,8 +1671,11 @@ impl Default for RedirectUrlOptions<'_> {
     }
 }
 
+/// Policy authorizer predicate validating SSI `<!--#include virtual="..." -->` target URIs.
+pub type SsiVirtualUriAuthorizer = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
 /// Extended options for [`StaticFileHandler::serve_with_ext`].
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct StaticServeExtOptions<'a> {
     /// Pre-compressed static file lookup (`gzip_static`, `brotli_static`, `zstd_static`) & codec levels.
     pub compression_ext: CompressionExtConfig,
@@ -1558,6 +1689,25 @@ pub struct StaticServeExtOptions<'a> {
     pub ssi: Option<&'a SsiConfig>,
     /// Optional merged `.htaccess` response `Header` mutations.
     pub htaccess_headers: &'a [crate::htaccess::HtaccessHeaderOp],
+    /// Optional policy authorizer for SSI `<!--#include virtual="..." -->` target URIs.
+    pub ssi_allow_virtual_uri: Option<SsiVirtualUriAuthorizer>,
+}
+
+impl std::fmt::Debug for StaticServeExtOptions<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StaticServeExtOptions")
+            .field("compression_ext", &self.compression_ext)
+            .field("autoindex_options", &self.autoindex_options)
+            .field("redirect", &self.redirect)
+            .field("query_args", &self.query_args)
+            .field("ssi", &self.ssi)
+            .field("htaccess_headers_len", &self.htaccess_headers.len())
+            .field(
+                "has_ssi_allow_virtual_uri",
+                &self.ssi_allow_virtual_uri.is_some(),
+            )
+            .finish()
+    }
 }
 
 /// Path-traversal-hardened async static file server.
@@ -1638,6 +1788,23 @@ impl StaticFileHandler {
             });
         }
 
+        // NGN-AUDIT-005: Unconditionally block `.ht*` files (`.htaccess`, `.htpasswd`, etc.)
+        // regardless of whether `htaccess` parsing is enabled!
+        if crate::htaccess::is_hidden_ht_path(normalized_uri) {
+            let sent = LocalResponseWriter::write_sanitized_error(
+                session,
+                403,
+                is_head,
+                policy,
+                resolve_var,
+            )
+            .await?;
+            return Ok(StaticOutcome::Served {
+                status: 403,
+                bytes_sent: sent,
+            });
+        }
+
         let has_range = session.req_header().headers.contains_key(header::RANGE);
         let static_comp_active = has_any_static_compression(&ext.compression_ext);
         let ssi_active = ext.ssi.is_some_and(|s| s.enabled) && !is_head;
@@ -1691,6 +1858,9 @@ impl StaticFileHandler {
                 let check_dir = scratch.ends_with('/');
                 let cand_uri = scratch.trim_end_matches('/');
                 let probe_uri = if cand_uri.is_empty() { "/" } else { cand_uri };
+                if crate::htaccess::is_hidden_ht_path(probe_uri) {
+                    continue;
+                }
                 if let ContainedPathResolution::Resolved(resolved) = resolve_contained_path(
                     base_dir_str,
                     location_prefix,
@@ -2039,8 +2209,8 @@ impl StaticFileHandler {
                 .get(header::ACCEPT_ENCODING)
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_owned);
-            if let Some(enc) = policy.negotiate_compression(
-                &mut resp,
+            if let Some(enc) = policy.select_compression_without_mutating(
+                &resp,
                 accept_enc.as_deref(),
                 Some(final_body.len()),
             ) {
@@ -2049,9 +2219,24 @@ impl StaticFileHandler {
                     && let Some((cached_lvl, ref gz)) = asset.gzip_body
                     && cached_lvl == comp_cfg.gzip_comp_level
                 {
+                    ensure_vary_accept_encoding(&mut resp);
+                    weaken_etag(&mut resp);
+                    let _ = resp.insert_header(header::CONTENT_ENCODING, enc.as_header_value());
                     final_body = gz.clone();
                 } else if let Some(compressed) = compress_full_body(enc, level, &final_body) {
+                    ensure_vary_accept_encoding(&mut resp);
+                    weaken_etag(&mut resp);
+                    let _ = resp.insert_header(header::CONTENT_ENCODING, enc.as_header_value());
                     final_body = compressed;
+                } else if comp_cfg.gzip_vary {
+                    ensure_vary_accept_encoding(&mut resp);
+                }
+            } else if comp_cfg.gzip_vary && !resp.headers.contains_key(header::CONTENT_ENCODING) {
+                let base_mime = asset.content_type.split(';').next().unwrap_or("").trim();
+                if !base_mime.eq_ignore_ascii_case("text/event-stream")
+                    && mime_matches_gzip_types(base_mime, &comp_cfg.gzip_types)
+                {
+                    ensure_vary_accept_encoding(&mut resp);
                 }
             }
         }
@@ -2061,12 +2246,21 @@ impl StaticFileHandler {
         } else {
             policy.applicable_trailers(200, resolve_var)
         };
-        if !trailers.is_empty() {
+        let is_h2_with_trailers = session.is_http2() && !trailers.is_empty() && !is_head;
+        let is_h11_chunked_with_trailers = !session.is_http2()
+            && session.req_header().version == http::Version::HTTP_11
+            && !trailers.is_empty()
+            && !is_head;
+        if is_h2_with_trailers || is_h11_chunked_with_trailers {
             CompiledResponsePolicy::insert_trailer_declaration_header(&mut resp, &trailers);
         }
 
-        let _ = resp.set_content_length(final_body.len());
-        let is_h2_with_trailers = session.is_http2() && !trailers.is_empty() && !is_head;
+        if is_h11_chunked_with_trailers {
+            resp.remove_header(&header::CONTENT_LENGTH);
+            let _ = resp.insert_header("transfer-encoding", "chunked");
+        } else {
+            let _ = resp.set_content_length(final_body.len());
+        }
         let no_body = is_head || (final_body.is_empty() && !is_h2_with_trailers);
         session
             .write_response_header(Box::new(resp), no_body)
@@ -2152,7 +2346,11 @@ impl StaticFileHandler {
                 if idx_name.starts_with('/') {
                     return Ok(StaticOutcome::InternalRedirect(idx_name.clone()));
                 }
-                if idx_name.contains("..") || idx_name.contains('\\') || idx_name.contains('\0') {
+                if idx_name.contains("..")
+                    || idx_name.contains('\\')
+                    || idx_name.contains('\0')
+                    || crate::htaccess::is_hidden_ht_path(idx_name)
+                {
                     saw_forbidden_index = true;
                     continue;
                 }
@@ -2264,8 +2462,11 @@ impl StaticFileHandler {
                 .as_deref()
                 .or(params.cfg.root.as_deref())
                 .unwrap_or(".");
-            let doc_root = Path::new(doc_root_str);
-            let cur_dir = file_path.parent().unwrap_or(doc_root);
+            let doc_root_raw = Path::new(doc_root_str);
+            let doc_root = tokio::fs::canonicalize(doc_root_raw)
+                .await
+                .unwrap_or_else(|_| doc_root_raw.to_path_buf());
+            let cur_dir = file_path.parent().unwrap_or(&doc_root);
             let raw_text = String::from_utf8_lossy(&raw_bytes);
             let mut ssi_vars = BTreeMap::new();
             for key in [
@@ -2284,11 +2485,22 @@ impl StaticFileHandler {
                     ssi_vars.insert(key, val.into_owned());
                 }
             }
-            let rendered = crate::ssi::process_ssi_async(
+            let disable_symlinks = !matches!(params.cfg.disable_symlinks, DisableSymlinks::Off);
+            let allow_virtual = |uri: &str| {
+                if crate::htaccess::is_hidden_ht_path(uri) {
+                    return false;
+                }
+                ext.ssi_allow_virtual_uri
+                    .as_ref()
+                    .is_none_or(|auth| auth(uri))
+            };
+            let rendered = crate::ssi::process_ssi_async_hardened(
                 &raw_text,
-                doc_root,
+                &doc_root,
                 cur_dir,
                 ssi_cfg.silent_errors,
+                disable_symlinks,
+                &allow_virtual,
                 &|k| ssi_vars.get(k).cloned(),
             )
             .await;
@@ -3033,6 +3245,9 @@ async fn resolve_and_read_single_hop(
     is_alias: bool,
     opts: SingleHopOptions<'_>,
 ) -> SingleHopStaticResult {
+    if crate::htaccess::is_hidden_ht_path(normalized_uri) {
+        return SingleHopStaticResult::Forbidden;
+    }
     let disable_symlinks = opts.disable_symlinks;
     let indexes = opts.indexes;
     let allow_small_read = opts.allow_small_read;
@@ -3105,7 +3320,11 @@ async fn resolve_and_read_single_hop(
                 if idx_name.starts_with('/') {
                     return SingleHopStaticResult::InternalRedirect(idx_name.clone());
                 }
-                if idx_name.contains("..") || idx_name.contains('\\') || idx_name.contains('\0') {
+                if idx_name.contains("..")
+                    || idx_name.contains('\\')
+                    || idx_name.contains('\0')
+                    || crate::htaccess::is_hidden_ht_path(idx_name)
+                {
                     saw_forbidden = true;
                     continue;
                 }
@@ -3432,6 +3651,7 @@ fn parse_byte_ranges(raw: &str, file_len: u64) -> Option<Result<Vec<(u64, u64)>,
     }
     let mut ranges = Vec::new();
     let mut saw_unsatisfiable = false;
+    let mut total_bytes: u64 = 0;
 
     for part in spec.split(',') {
         let p = part.trim();
@@ -3441,14 +3661,14 @@ fn parse_byte_ranges(raw: &str, file_len: u64) -> Option<Result<Vec<(u64, u64)>,
         if start_s.is_empty() && end_s.is_empty() {
             return None;
         }
-        if start_s.is_empty() {
+        let next_range = if start_s.is_empty() {
             let suffix = end_s.parse::<u64>().ok()?;
             if suffix == 0 || file_len == 0 {
                 saw_unsatisfiable = true;
                 continue;
             }
             let start = file_len.saturating_sub(suffix);
-            ranges.push((start, file_len - 1));
+            (start, file_len - 1)
         } else {
             let start = start_s.parse::<u64>().ok()?;
             if end_s.is_empty() {
@@ -3456,7 +3676,7 @@ fn parse_byte_ranges(raw: &str, file_len: u64) -> Option<Result<Vec<(u64, u64)>,
                     saw_unsatisfiable = true;
                     continue;
                 }
-                ranges.push((start, file_len - 1));
+                (start, file_len - 1)
             } else {
                 let parsed_end = end_s.parse::<u64>().ok()?;
                 if parsed_end < start {
@@ -3466,9 +3686,16 @@ fn parse_byte_ranges(raw: &str, file_len: u64) -> Option<Result<Vec<(u64, u64)>,
                     saw_unsatisfiable = true;
                     continue;
                 }
-                ranges.push((start, parsed_end.min(file_len - 1)));
+                (start, parsed_end.min(file_len - 1))
             }
+        };
+        let span = next_range.1.saturating_sub(next_range.0).saturating_add(1);
+        total_bytes = total_bytes.saturating_add(span);
+        if total_bytes > file_len {
+            // Reject overlapping/duplicate Range amplification by falling back to `200 OK` (Nginx parity).
+            return None;
         }
+        ranges.push(next_range);
         if ranges.len() > MAX_MULTI_BYTE_RANGES {
             return None;
         }
@@ -3704,7 +3931,6 @@ pub fn percent_encode_href_component(name: &str, is_dir: bool) -> String {
                     | b','
                     | b';'
                     | b'='
-                    | b':'
                     | b'@'
             );
         if safe {
@@ -3872,7 +4098,7 @@ pub fn render_autoindex_listing(
                     format_autoindex_size(entry.size, opts.exact_size)
                 };
                 html.push_str(&format!(
-                    "<a href=\"{href}\">{esc_display}</a>  {mtime_str}  {size_str}\n"
+                    "<a href=\"./{href}\">{esc_display}</a>  {mtime_str}  {size_str}\n"
                 ));
             }
             html.push_str("</pre><hr></body>\n</html>\n");
@@ -4722,8 +4948,8 @@ mod tests {
             plus_two,
         );
         assert_eq!(ct_html, "text/html; charset=utf-8");
-        assert!(body_html.contains("href=\"sub%20dir/\""));
-        assert!(body_html.contains("href=\"file%20%231%3Fv=100%25.txt\""));
+        assert!(body_html.contains("href=\"./sub%20dir/\""));
+        assert!(body_html.contains("href=\"./file%20%231%3Fv=100%25.txt\""));
         assert!(body_html.contains("  2K\n"));
         assert!(body_html.contains("15-Nov-2023 00:13"));
 

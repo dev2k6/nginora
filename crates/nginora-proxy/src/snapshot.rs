@@ -630,6 +630,10 @@ pub struct CompiledServerExt {
     pub verify_client_policy: Box<str>,
     /// SHA-256 fingerprint of `ssl_client_certificate` if configured (`NGN-SEC-036`).
     pub client_ca_fingerprint: Option<[u8; 32]>,
+    /// Permit TLS 1.2 for this server (`ssl_protocols`).
+    pub allow_tls12: bool,
+    /// Permit TLS 1.3 for this server (`ssl_protocols`).
+    pub allow_tls13: bool,
     /// Effective `underscores_in_headers` (`false` by default; strips underscore request headers when `false`, `NGN-SEC-047`).
     pub underscores_in_headers: bool,
     /// Effective `merge_slashes` (`srv_cfg.merge_slashes.unwrap_or(http.merge_slashes)`).
@@ -952,6 +956,8 @@ pub struct SnapshotCompiler {
     pub dns_resolver: Arc<ArcSwap<AsyncDnsResolver>>,
     /// Global shared TLS SNI certificate store.
     pub cert_store: Arc<ArcSwap<CertStore>>,
+    /// Last `--prefix` used when loading file-backed TLS/CA paths.
+    cert_prefix: Arc<ArcSwap<Option<PathBuf>>>,
 }
 
 impl std::fmt::Debug for SnapshotCompiler {
@@ -977,6 +983,7 @@ impl SnapshotCompiler {
             subrequest_http_client: build_subrequest_http_client(),
             dns_resolver: Arc::new(ArcSwap::from_pointee(AsyncDnsResolver::from_config(None))),
             cert_store: CertStore::new(false).into_shared(),
+            cert_prefix: Arc::new(ArcSwap::from_pointee(None)),
         }
     }
 
@@ -996,6 +1003,7 @@ impl SnapshotCompiler {
             subrequest_http_client: build_subrequest_http_client(),
             dns_resolver,
             cert_store,
+            cert_prefix: Arc::new(ArcSwap::from_pointee(None)),
         }
     }
 
@@ -1045,6 +1053,8 @@ impl SnapshotCompiler {
         config: &NginoraConfig,
         prefix: Option<&Path>,
     ) -> Result<usize, SnapshotCompileError> {
+        self.cert_prefix
+            .store(Arc::new(prefix.map(Path::to_path_buf)));
         let all_servers_reject = !config.http.servers.is_empty()
             && config.http.servers.iter().all(|s| s.ssl.reject_handshake);
         let mut next_store = CertStore::new(all_servers_reject);
@@ -1272,16 +1282,23 @@ impl SnapshotCompiler {
             limit_rate_after: effective.http.limit_rate_after.map_or(0, |s| s.as_u64()),
         };
 
+        let cert_prefix = self.cert_prefix.load_full();
+        let cert_store = self.cert_store.load_full();
+        let srv_env = ServerCompileEnv {
+            effective: &effective,
+            upstream_ids: &upstream_ids_by_name,
+            caches: &active_caches,
+            cert_prefix: cert_prefix.as_deref(),
+            cert_store: &cert_store,
+        };
         let mut servers_ext = Vec::with_capacity(effective.http.servers.len());
         for (srv_idx, srv_cfg) in effective.http.servers.iter().enumerate() {
             let compiled_srv_router = router.server(ServerId(u32::try_from(srv_idx).unwrap_or(0)));
             servers_ext.push(compile_server_ext(
                 srv_idx,
                 srv_cfg,
-                &effective,
                 compiled_srv_router,
-                &upstream_ids_by_name,
-                &active_caches,
+                &srv_env,
                 &mut waf_caches,
             )?);
         }
@@ -1390,15 +1407,29 @@ struct WafCompileCaches {
     rulesets: BTreeMap<PathBuf, nginora_waf::LoadedCustomRuleset>,
 }
 
+#[derive(Clone, Copy)]
+struct ServerCompileEnv<'a> {
+    effective: &'a NginoraConfig,
+    upstream_ids: &'a BTreeMap<String, UpstreamId>,
+    caches: &'a BTreeMap<String, Arc<CacheZoneRuntime>>,
+    cert_prefix: Option<&'a Path>,
+    cert_store: &'a CertStore,
+}
+
 fn compile_server_ext(
     srv_idx: usize,
     srv_cfg: &ServerConfig,
-    effective: &NginoraConfig,
     compiled_srv: Option<&nginora_router::CompiledServer>,
-    upstream_ids: &BTreeMap<String, UpstreamId>,
-    caches: &BTreeMap<String, Arc<CacheZoneRuntime>>,
+    env: &ServerCompileEnv<'_>,
     waf_caches: &mut WafCompileCaches,
 ) -> Result<CompiledServerExt, SnapshotCompileError> {
+    let ServerCompileEnv {
+        effective,
+        upstream_ids,
+        caches,
+        cert_prefix,
+        cert_store,
+    } = *env;
     let http = &effective.http;
     let metrics_label: Arc<str> = Arc::from(
         srv_cfg
@@ -1418,16 +1449,23 @@ fn compile_server_ext(
         .to_ascii_lowercase()
         .into_boxed_str();
 
+    let (allow_tls12, allow_tls13) =
+        CompiledDownstreamSslPolicy::parse_protocols(&srv_cfg.ssl.protocols);
+
     let client_ca_fingerprint = srv_cfg
         .ssl
         .client_certificate
         .as_deref()
-        .and_then(|ca_path| {
-            std::fs::read(ca_path).ok().map(|bytes| {
-                let mut hasher = Sha256::new();
-                hasher.update(&bytes);
-                hasher.finalize().into()
-            })
+        .and_then(|ca_raw| {
+            let ca_path = resolve_optional_prefix(cert_prefix, ca_raw);
+            std::fs::read(&ca_path)
+                .ok()
+                .map(|bytes| {
+                    let mut hasher = Sha256::new();
+                    hasher.update(&bytes);
+                    hasher.finalize().into()
+                })
+                .or_else(|| cert_store.lookup_client_ca_fingerprint(&srv_cfg.server_names))
         });
 
     let eff_server_tokens = srv_cfg.server_tokens.unwrap_or(http.server_tokens);
@@ -1506,16 +1544,11 @@ fn compile_server_ext(
     let wasm_filters = compile_wasm_filters(&srv_cfg.wasm_filters)?;
 
     let eff_srv_waf = merge_waf_scope(http.waf.as_ref(), srv_cfg.waf.as_ref());
-    let waf_paranoia_crs = compile_paranoia_crs_override(
-        &eff_srv_waf,
-        &srv_cfg.waf_location,
-        &mut waf_caches.rulesets,
-    )?;
-    let waf_geo_acl = compile_scoped_geo_acl(
-        &http.waf_location,
-        &srv_cfg.waf_location,
-        &mut waf_caches.mmdb,
-    )?;
+    let eff_srv_waf_loc = merge_waf_location(&http.waf_location, &srv_cfg.waf_location);
+    let waf_paranoia_crs =
+        compile_paranoia_crs_override(&eff_srv_waf, &eff_srv_waf_loc, &mut waf_caches.rulesets)?;
+    let waf_geo_acl =
+        compile_scoped_geo_acl(&http.waf_location, &eff_srv_waf_loc, &mut waf_caches.mmdb)?;
 
     let http_access_log_enabled = resolve_access_log_enabled(true, &http.access_logs);
     let srv_access_log_enabled =
@@ -1535,7 +1568,7 @@ fn compile_server_ext(
         error_pages: &srv_cfg.error_pages,
         access_log_enabled: srv_access_log_enabled,
         waf: &eff_srv_waf,
-        http_waf_location: &http.waf_location,
+        waf_location: &eff_srv_waf_loc,
         valid_referers: srv_cfg
             .valid_referers
             .as_ref()
@@ -1559,6 +1592,8 @@ fn compile_server_ext(
         metrics_label,
         verify_client_policy,
         client_ca_fingerprint,
+        allow_tls12,
+        allow_tls13,
         underscores_in_headers: eff_underscores,
         merge_slashes: eff_merge_slashes,
         max_header_bytes,
@@ -1614,7 +1649,7 @@ struct ParentLocationContext<'a> {
     error_pages: &'a [ErrorPageDirective],
     access_log_enabled: bool,
     waf: &'a nginora_config::WafConfig,
-    http_waf_location: &'a WafLocationConfig,
+    waf_location: &'a WafLocationConfig,
     valid_referers: Option<&'a ValidReferersConfig>,
 }
 
@@ -1919,16 +1954,14 @@ fn compile_locations_ext_with_ctx(
         let wasm_filters = compile_wasm_filters(&loc.wasm_filters)?;
 
         let eff_loc_waf = merge_waf_scope(Some(parent.waf), loc.waf.as_ref());
+        let eff_loc_waf_loc = merge_waf_location(parent.waf_location, &loc.waf_location);
         let waf_paranoia_crs = compile_paranoia_crs_override(
             &eff_loc_waf,
-            &loc.waf_location,
+            &eff_loc_waf_loc,
             &mut waf_caches.rulesets,
         )?;
-        let waf_geo_acl = compile_scoped_geo_acl(
-            parent.http_waf_location,
-            &loc.waf_location,
-            &mut waf_caches.mmdb,
-        )?;
+        let waf_geo_acl =
+            compile_scoped_geo_acl(parent.waf_location, &eff_loc_waf_loc, &mut waf_caches.mmdb)?;
 
         out.push(CompiledRouteExt {
             upstream_id,
@@ -2021,7 +2054,7 @@ fn compile_locations_ext_with_ctx(
                 error_pages: &eff_errors,
                 access_log_enabled: eff_access_log,
                 waf: &eff_loc_waf,
-                http_waf_location: parent.http_waf_location,
+                waf_location: &eff_loc_waf_loc,
                 valid_referers: eff_vr_cfg,
             };
             compile_locations_ext_with_ctx(
@@ -2316,6 +2349,53 @@ fn build_asn_acl_for_waf_location(
         None => None,
     };
     Ok(acl.with_mmdb_readers(country_db, asn_db))
+}
+
+fn merge_waf_location(parent: &WafLocationConfig, child: &WafLocationConfig) -> WafLocationConfig {
+    let mut deny_countries = parent.deny_countries.clone();
+    for c in &child.deny_countries {
+        if !deny_countries.iter().any(|x| x.eq_ignore_ascii_case(c)) {
+            deny_countries.push(c.clone());
+        }
+    }
+    let mut deny_asns = parent.deny_asns.clone();
+    for &asn in &child.deny_asns {
+        if !deny_asns.contains(&asn) {
+            deny_asns.push(asn);
+        }
+    }
+    WafLocationConfig {
+        paranoia_level: if child.paranoia_level != 2 {
+            child.paranoia_level
+        } else {
+            parent.paranoia_level
+        },
+        custom_ruleset_path: child
+            .custom_ruleset_path
+            .clone()
+            .or_else(|| parent.custom_ruleset_path.clone()),
+        flood_threshold_rps: child.flood_threshold_rps.or(parent.flood_threshold_rps),
+        geoip_country_db: child
+            .geoip_country_db
+            .clone()
+            .or_else(|| parent.geoip_country_db.clone()),
+        geoip_asn_db: child
+            .geoip_asn_db
+            .clone()
+            .or_else(|| parent.geoip_asn_db.clone()),
+        allow_countries: if child.allow_countries.is_empty() {
+            parent.allow_countries.clone()
+        } else {
+            child.allow_countries.clone()
+        },
+        deny_countries,
+        allow_asns: if child.allow_asns.is_empty() {
+            parent.allow_asns.clone()
+        } else {
+            child.allow_asns.clone()
+        },
+        deny_asns,
+    }
 }
 
 fn compile_scoped_geo_acl(

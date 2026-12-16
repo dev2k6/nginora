@@ -9,18 +9,24 @@
 //!   ([`MAX_SSI_DEPTH`]), and output size cap ([`MAX_SSI_OUTPUT_BYTES`]).
 //! - Synchronous [`process_ssi_memory`] performs zero filesystem I/O for proxied responses.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
 
-use regex::Regex;
+use regex::RegexBuilder;
 
 /// Maximum nested `<!--#include ... -->` recursion depth.
 pub const MAX_SSI_DEPTH: usize = 8;
 
+/// Maximum total `<!--#include ... -->` directives expanded across an entire SSI document tree (`NGN-AUDIT-021`).
+pub const MAX_SSI_TOTAL_INCLUDES: usize = 32;
+
 /// Maximum rendered SSI document size in bytes (`4 MiB`).
 pub const MAX_SSI_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum compiled NFA/DFA size for SSI `#if` regex patterns (`NGN-AUDIT-021`).
+const MAX_SSI_REGEX_SIZE_BYTES: usize = 65_536;
 
 const DEFAULT_ERRMSG: &str = "[an error occurred while processing this directive]";
 
@@ -164,28 +170,88 @@ pub fn process_ssi_async<'a, F>(
 where
     F: Fn(&str) -> Option<String> + Send + Sync,
 {
-    Box::pin(process_ssi_depth(
-        input.to_owned(),
-        doc_root,
-        current_dir.to_path_buf(),
-        silent_errors,
-        resolve_var,
-        0,
-    ))
+    Box::pin(async move {
+        let allow_all = |_: &str| true;
+        process_ssi_async_hardened(
+            input,
+            doc_root,
+            current_dir,
+            silent_errors,
+            false,
+            &allow_all,
+            resolve_var,
+        )
+        .await
+    })
 }
 
-async fn process_ssi_depth<'a, F>(
-    input: String,
+/// Evaluates SSI directives asynchronously with hardened tree-wide include budget
+/// ([`MAX_SSI_TOTAL_INCLUDES`]), canonical include-cycle detection, `disable_symlinks` enforcement,
+/// and `allow_virtual_uri` subrequest/location authorization (`NGN-AUDIT-021`).
+pub fn process_ssi_async_hardened<'a, F, V>(
+    input: &'a str,
     doc_root: &'a Path,
+    current_dir: &'a Path,
+    silent_errors: bool,
+    disable_symlinks: bool,
+    allow_virtual_uri: &'a V,
+    resolve_var: &'a F,
+) -> Pin<Box<dyn Future<Output = String> + Send + 'a>>
+where
+    F: Fn(&str) -> Option<String> + Send + Sync,
+    V: Fn(&str) -> bool + Send + Sync,
+{
+    Box::pin(async move {
+        let mut state = SsiIncludeGuardState {
+            total_includes: 0,
+            active_paths: BTreeSet::new(),
+        };
+        let params = SsiHardenedParams {
+            doc_root,
+            disable_symlinks,
+            allow_virtual_uri,
+            resolve_var,
+        };
+        process_ssi_depth_inner(
+            input.to_owned(),
+            &params,
+            current_dir.to_path_buf(),
+            silent_errors,
+            DEFAULT_ERRMSG,
+            0,
+            &mut state,
+        )
+        .await
+    })
+}
+
+struct SsiIncludeGuardState {
+    total_includes: usize,
+    active_paths: BTreeSet<PathBuf>,
+}
+
+struct SsiHardenedParams<'a, F, V> {
+    doc_root: &'a Path,
+    disable_symlinks: bool,
+    allow_virtual_uri: &'a V,
+    resolve_var: &'a F,
+}
+
+async fn process_ssi_depth_inner<'a, F, V>(
+    input: String,
+    params: &SsiHardenedParams<'a, F, V>,
     current_dir: PathBuf,
     silent_errors: bool,
-    resolve_var: &'a F,
+    inherited_errmsg: &str,
     depth: usize,
+    guard_state: &mut SsiIncludeGuardState,
 ) -> String
 where
     F: Fn(&str) -> Option<String> + Send + Sync,
+    V: Fn(&str) -> bool + Send + Sync,
 {
     let mut ssi_ctx = SsiEvalContext::new(input.len(), silent_errors);
+    ssi_ctx.errmsg = inherited_errmsg.to_owned();
     let mut pos = 0_usize;
 
     while let Some(rel_start) = input.get(pos..).and_then(|s| s.find("<!--#")) {
@@ -210,7 +276,7 @@ where
         pos = end + "-->".len();
 
         let (cmd, rest_args) = split_command(directive);
-        if handle_control_cmd(cmd, rest_args, &mut ssi_ctx, resolve_var) {
+        if handle_control_cmd(cmd, rest_args, &mut ssi_ctx, params.resolve_var) {
             continue;
         }
         if !stack_active(&ssi_ctx.cond_stack) {
@@ -228,31 +294,46 @@ where
                     extract_attr(rest_args, "var"),
                     extract_attr(rest_args, "value"),
                 ) {
-                    let expanded = expand_inline_vars(&val, &ssi_ctx.local_vars, resolve_var);
+                    let expanded =
+                        expand_inline_vars(&val, &ssi_ctx.local_vars, params.resolve_var);
                     ssi_ctx.local_vars.insert(name, expanded);
                 } else {
                     emit_ssi_error(&mut ssi_ctx.out, ssi_ctx.silent_errors, &ssi_ctx.errmsg);
                 }
             }
             "echo" => {
-                emit_echo(rest_args, &mut ssi_ctx, resolve_var);
+                emit_echo(rest_args, &mut ssi_ctx, params.resolve_var);
             }
             "include" => {
-                if depth >= MAX_SSI_DEPTH {
+                if depth >= MAX_SSI_DEPTH || guard_state.total_includes >= MAX_SSI_TOTAL_INCLUDES {
                     emit_ssi_error(&mut ssi_ctx.out, ssi_ctx.silent_errors, &ssi_ctx.errmsg);
-                } else if let Some((_target_path, child_dir, included)) =
-                    load_include_target(rest_args, doc_root, &current_dir).await
+                } else if let Some((target_path, child_dir, included)) = load_include_target(
+                    rest_args,
+                    params.doc_root,
+                    &current_dir,
+                    params.disable_symlinks,
+                    params.allow_virtual_uri,
+                )
+                .await
                 {
-                    let rendered = Box::pin(process_ssi_depth(
-                        included,
-                        doc_root,
-                        child_dir,
-                        ssi_ctx.silent_errors,
-                        resolve_var,
-                        depth.saturating_add(1),
-                    ))
-                    .await;
-                    push_capped(&mut ssi_ctx.out, &rendered);
+                    if guard_state.active_paths.contains(&target_path) {
+                        emit_ssi_error(&mut ssi_ctx.out, ssi_ctx.silent_errors, &ssi_ctx.errmsg);
+                    } else {
+                        guard_state.total_includes = guard_state.total_includes.saturating_add(1);
+                        guard_state.active_paths.insert(target_path.clone());
+                        let rendered = Box::pin(process_ssi_depth_inner(
+                            included,
+                            params,
+                            child_dir,
+                            ssi_ctx.silent_errors,
+                            &ssi_ctx.errmsg,
+                            depth.saturating_add(1),
+                            guard_state,
+                        ))
+                        .await;
+                        guard_state.active_paths.remove(&target_path);
+                        push_capped(&mut ssi_ctx.out, &rendered);
+                    }
                 } else {
                     emit_ssi_error(&mut ssi_ctx.out, ssi_ctx.silent_errors, &ssi_ctx.errmsg);
                 }
@@ -275,13 +356,26 @@ where
     ssi_ctx.out
 }
 
-async fn load_include_target(
+async fn load_include_target<V>(
     args: &str,
     doc_root: &Path,
     current_dir: &Path,
-) -> Option<(PathBuf, PathBuf, String)> {
+    disable_symlinks: bool,
+    allow_virtual_uri: &V,
+) -> Option<(PathBuf, PathBuf, String)>
+where
+    V: Fn(&str) -> bool + Send + Sync,
+{
     let (base_dir, raw_rel) = if let Some(virt) = extract_attr(args, "virtual") {
-        let path_part = virt.split('?').next().unwrap_or(&virt);
+        let path_part = virt.split(['?', '#']).next().unwrap_or(&virt);
+        let uri_check = if path_part.starts_with('/') {
+            path_part.to_owned()
+        } else {
+            format!("/{path_part}")
+        };
+        if !allow_virtual_uri(&uri_check) || crate::htaccess::is_hidden_ht_path(&uri_check) {
+            return None;
+        }
         let rel = path_part.trim_start_matches('/');
         (doc_root.to_path_buf(), rel.to_owned())
     } else {
@@ -295,6 +389,12 @@ async fn load_include_target(
 
     let doc_root_owned = doc_root.to_path_buf();
     tokio::task::spawn_blocking(move || {
+        if disable_symlinks {
+            let root_lstat = std::fs::symlink_metadata(&doc_root_owned).ok()?;
+            if root_lstat.file_type().is_symlink() {
+                return None;
+            }
+        }
         let canon_root = std::fs::canonicalize(&doc_root_owned).ok()?;
         let mut candidate = base_dir;
         for comp in Path::new(&raw_rel).components() {
@@ -305,6 +405,12 @@ async fn load_include_target(
                         return None;
                     }
                     candidate.push(seg);
+                    if disable_symlinks {
+                        let lstat = std::fs::symlink_metadata(&candidate).ok()?;
+                        if lstat.file_type().is_symlink() {
+                            return None;
+                        }
+                    }
                 }
                 Component::CurDir => {}
                 Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
@@ -312,6 +418,12 @@ async fn load_include_target(
         }
         let canon_target = std::fs::canonicalize(&candidate).ok()?;
         if !canon_target.starts_with(&canon_root) || !canon_target.is_file() {
+            return None;
+        }
+        if canon_target
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().to_ascii_lowercase().starts_with(".ht"))
+        {
             return None;
         }
         let meta = std::fs::metadata(&canon_target).ok()?;
@@ -445,7 +557,11 @@ where
             let rhs_trim = rhs_raw.trim();
             if rhs_trim.starts_with('/') && rhs_trim.ends_with('/') && rhs_trim.len() >= 2 {
                 let pat = rhs_trim.get(1..rhs_trim.len() - 1).unwrap_or("");
-                let matched = Regex::new(pat).is_ok_and(|re| re.is_match(&lhs));
+                let matched = RegexBuilder::new(pat)
+                    .size_limit(MAX_SSI_REGEX_SIZE_BYTES)
+                    .dfa_size_limit(MAX_SSI_REGEX_SIZE_BYTES)
+                    .build()
+                    .is_ok_and(|re| re.is_match(&lhs));
                 return if negate { !matched } else { matched };
             }
             let rhs = unquote_token(rhs_trim);
@@ -674,7 +790,8 @@ fn percent_encode_url(s: &str) -> String {
 
 fn emit_ssi_error(out: &mut String, silent_errors: bool, errmsg: &str) {
     if !silent_errors {
-        push_capped(out, errmsg);
+        let escaped = escape_html_entities(errmsg);
+        push_capped(out, &escaped);
     }
 }
 

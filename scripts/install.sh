@@ -4,7 +4,7 @@ set -eu
 # Nginora universal Linux installer & zero-downtime upgrader
 # Usage:
 #   curl -fsSL https://nginora.com/install.sh | sudo sh
-#   curl -fsSL https://nginora.com/install.sh | sudo sh -s -- --version v0.1.2
+#   curl -fsSL https://nginora.com/install.sh | sudo sh -s -- --version v0.1.4
 #   curl -fsSL https://nginora.com/install.sh | sh -s -- --no-systemd
 
 NGINORA_BASE_URL="${NGINORA_BASE_URL:-}"
@@ -49,7 +49,7 @@ Usage:
   curl -fsSL https://nginora.com/install.sh | sudo sh -s -- [OPTIONS]
 
 Options:
-  --version <tag>       Pin release version (e.g. v0.1.2); defaults to latest
+  --version <tag>       Pin release version (e.g. v0.1.4); defaults to latest
   --arch <arch>         Override architecture: amd64 | x86_64 | arm64 | aarch64
   --method <mode>       auto | deb | rpm | tar (default: auto)
   --base-url <url>      Override release mirror base URL
@@ -142,19 +142,33 @@ parse_args() {
         esac
     done
     NGINORA_BASE_URL="${NGINORA_BASE_URL%/}"
+    if [ -n "$NGINORA_BASE_URL" ]; then
+        case "$NGINORA_BASE_URL" in
+            https://*) ;;
+            *) die "NGINORA_BASE_URL / --base-url must start with https:// (refusing cleartext HTTP)" ;;
+        esac
+    fi
 }
 
 need_cmd() {
     command -v "$1" >/dev/null 2>&1 || die "Required command '$1' is not installed"
 }
 
+enforce_https_url() {
+    case "$1" in
+        https://*) ;;
+        *) die "Refusing non-HTTPS download URL: $1" ;;
+    esac
+}
+
 fetch_to_file() {
     url="$1"
     dest="$2"
+    enforce_https_url "$url"
     if command -v curl >/dev/null 2>&1; then
-        curl -fsSL --retry 3 --retry-delay 1 "$url" -o "$dest"
+        curl -fsSL --proto '=https' --tlsv1.2 --retry 3 --retry-delay 1 "$url" -o "$dest"
     elif command -v wget >/dev/null 2>&1; then
-        wget -qO "$dest" "$url"
+        wget --https-only --secure-protocol=TLSv1_2 -qO "$dest" "$url"
     else
         die "Either curl or wget is required"
     fi
@@ -162,10 +176,11 @@ fetch_to_file() {
 
 fetch_text() {
     url="$1"
+    enforce_https_url "$url"
     if command -v curl >/dev/null 2>&1; then
-        curl -fsSL "$url"
+        curl -fsSL --proto '=https' --tlsv1.2 "$url"
     elif command -v wget >/dev/null 2>&1; then
-        wget -qO- "$url"
+        wget --https-only --secure-protocol=TLSv1_2 -qO- "$url"
     else
         die "Either curl or wget is required"
     fi
@@ -255,7 +270,7 @@ resolve_version() {
         esac
     fi
 
-    die "Failed to resolve latest release from https://github.com/${NGINORA_GITHUB_REPO}/releases (verify the repo is public and has a published release, or pass --version v0.1.2)"
+    die "Failed to resolve latest release from https://github.com/${NGINORA_GITHUB_REPO}/releases (verify the repo is public and has a published release, or pass --version v0.1.4)"
 }
 
 sha256_file() {
@@ -288,24 +303,20 @@ verify_checksum_and_sig() {
     log "Checksum verified (${actual_hash})"
 
     if [ "$VERIFY_COSIGN" -eq 1 ]; then
-        if command -v cosign >/dev/null 2>&1; then
-            sig_file="${TMP_DIR}/SHA256SUMS.sig"
-            pem_file="${TMP_DIR}/SHA256SUMS.pem"
-            if fetch_to_file "${base_url}/SHA256SUMS.sig" "$sig_file" 2>/dev/null \
-                && fetch_to_file "${base_url}/SHA256SUMS.pem" "$pem_file" 2>/dev/null; then
-                cosign verify-blob \
-                    --certificate "$pem_file" \
-                    --signature "$sig_file" \
-                    --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-                    --certificate-identity-regexp "^https://github.com/${NGINORA_GITHUB_REPO}/" \
-                    "$sums_file" || die "Cosign signature verification failed"
-                log "Sigstore cosign signature verified"
-            else
-                warn "Cosign signature files not present at ${base_url}; skipping cosign verification"
-            fi
-        else
-            warn "--verify-cosign requested, but cosign binary is not installed"
-        fi
+        command -v cosign >/dev/null 2>&1 || die "--verify-cosign requested, but cosign binary is not installed"
+        sig_file="${TMP_DIR}/SHA256SUMS.sig"
+        pem_file="${TMP_DIR}/SHA256SUMS.pem"
+        fetch_to_file "${base_url}/SHA256SUMS.sig" "$sig_file" \
+            || die "Failed to download ${base_url}/SHA256SUMS.sig for --verify-cosign"
+        fetch_to_file "${base_url}/SHA256SUMS.pem" "$pem_file" \
+            || die "Failed to download ${base_url}/SHA256SUMS.pem for --verify-cosign"
+        cosign verify-blob \
+            --certificate "$pem_file" \
+            --signature "$sig_file" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            --certificate-identity-regexp "^https://github.com/${NGINORA_GITHUB_REPO}/" \
+            "$sums_file" || die "Cosign signature verification failed"
+        log "Sigstore cosign signature verified"
     fi
 }
 
@@ -386,8 +397,12 @@ ensure_system_user_and_dirs() {
 trigger_zero_downtime_upgrade_if_running() {
     bin_path="$1"
     conf_path="/etc/nginora/nginora.conf"
-    if [ -f /run/nginora/nginora.pid ] && [ -f "$conf_path" ]; then
-        pid_val="$(cat /run/nginora/nginora.pid 2>/dev/null || true)"
+    pid_file="/run/nginora/nginora.pid"
+    if [ ! -L "$pid_file" ] && [ -f "$pid_file" ] && [ -f "$conf_path" ]; then
+        pid_val="$(cat "$pid_file" 2>/dev/null || true)"
+        case "$pid_val" in
+            *[!0-9]*|"") pid_val="" ;;
+        esac
         if [ -n "$pid_val" ] && kill -0 "$pid_val" 2>/dev/null; then
             log "Running Nginora instance detected (PID ${pid_val}); triggering Tier-2 zero-downtime upgrade..."
             if "$bin_path" -t -q -c "$conf_path"; then
@@ -468,10 +483,10 @@ install_from_deb() {
     fi
     verify_checksum_and_sig "$ACTIVE_BASE_URL" "$DOWNLOADED_PATH"
 
-    chmod 0755 "$TMP_DIR"
-    chmod 0644 "$DOWNLOADED_PATH"
+    chmod 0700 "$TMP_DIR"
+    chmod 0600 "$DOWNLOADED_PATH"
     if command -v apt-get >/dev/null 2>&1; then
-        DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "$DOWNLOADED_PATH"
+        DEBIAN_FRONTEND=noninteractive apt-get -o APT::Sandbox::User=root install -y --no-install-recommends "$DOWNLOADED_PATH"
     else
         dpkg -i "$DOWNLOADED_PATH"
     fi
@@ -548,6 +563,7 @@ main() {
     resolve_version
 
     TMP_DIR="$(mktemp -d 2>/dev/null || mktemp -d -t nginora-install)"
+    chmod 0700 "$TMP_DIR"
     log "Installing Nginora ${NGINORA_VERSION} (${ARCH}/${DEB_ARCH}, ${LIBC})..."
 
     method="$NGINORA_METHOD"

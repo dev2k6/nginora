@@ -44,6 +44,7 @@ Before using a template in production:
    - TLS certificates (for non-ACME templates): `/etc/nginora/certs/` (private keys `0600`)
    - WAF JS/PoW HMAC secret (for `waf-strict.conf`): generate a 32-byte random key at `/etc/nginora/waf-hmac.key` (`0600`)
 3. **Configure trusted `set_real_ip_from` CIDRs**: Only list load balancers/CDNs you control so clients cannot spoof `X-Forwarded-For`.
-4. **Reload cleanly**:
+4. **Encrypt non-loopback Control Plane & Telemetry links**: Always use `rediss://` (TLS) for remote Redis rate-limit stores and `https://` for remote OTLP collectors.
+5. **Reload cleanly**:
    - Tier-1 soft reload (routes, upstreams, TLS certs, WAF rules — zero dropped connections): `nginora -s reload`
    - Tier-2 graceful binary/listener upgrade (FD handoff over `upgrade_sock`): `kill -USR2 $(cat /run/nginora/nginora.pid)`

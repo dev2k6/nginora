@@ -210,16 +210,16 @@ pub fn fuzz_input(data: &[u8]) {
     let client_ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 42));
     if let Some(engine) = challenge_engine() {
         let _ = engine.has_valid_clearance_cookie_at(cookies, client_ip, user_agent, 1_700_000_000);
-        if let Some(body) = body_bytes {
-            if let Some(parsed_form) = parse_verify_form_body(body) {
-                let _ = engine.verify_submission_at(
-                    &parsed_form,
-                    client_ip,
-                    user_agent.unwrap_or(""),
-                    true,
-                    1_700_000_000,
-                );
-            }
+        if let Some(body) = body_bytes
+            && let Some(parsed_form) = parse_verify_form_body(body)
+        {
+            let _ = engine.verify_submission_at(
+                &parsed_form,
+                client_ip,
+                user_agent.unwrap_or(""),
+                true,
+                1_700_000_000,
+            );
         }
     }
 }
@@ -259,59 +259,17 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
 });
 
 #[cfg(not(feature = "libfuzzer"))]
+#[path = "../common/mutator.rs"]
+mod mutator;
+
+#[cfg(not(feature = "libfuzzer"))]
 fn main() -> std::process::ExitCode {
-    use std::path::PathBuf;
-
-    let mut args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
-    if args.is_empty() {
-        args.push(PathBuf::from("fuzz/corpus/waf_engine"));
-    }
-
-    let mut files_replayed: usize = 0;
-    for path in args {
-        if path.is_dir() {
-            let entries = match std::fs::read_dir(&path) {
-                Ok(e) => e,
-                Err(err) => {
-                    eprintln!("failed to read corpus dir {}: {err}", path.display());
-                    return std::process::ExitCode::FAILURE;
-                }
-            };
-            let mut paths: Vec<PathBuf> = entries
-                .filter_map(Result::ok)
-                .map(|entry| entry.path())
-                .filter(|p| p.is_file())
-                .collect();
-            paths.sort();
-
-            for file_path in paths {
-                match std::fs::read(&file_path) {
-                    Ok(bytes) => {
-                        fuzz_input(&bytes);
-                        files_replayed = files_replayed.saturating_add(1);
-                    }
-                    Err(err) => {
-                        eprintln!("failed to read {}: {err}", file_path.display());
-                        return std::process::ExitCode::FAILURE;
-                    }
-                }
-            }
-        } else {
-            match std::fs::read(&path) {
-                Ok(bytes) => {
-                    fuzz_input(&bytes);
-                    files_replayed = files_replayed.saturating_add(1);
-                }
-                Err(err) => {
-                    eprintln!("failed to read {}: {err}", path.display());
-                    return std::process::ExitCode::FAILURE;
-                }
-            }
-        }
-    }
-
-    println!("waf_engine: replayed {files_replayed} corpus file(s) with 0 panics");
-    std::process::ExitCode::SUCCESS
+    mutator::run_fuzz_bin(
+        "waf_engine",
+        "fuzz/corpus/waf_engine",
+        MAX_INPUT_BYTES,
+        fuzz_input,
+    )
 }
 
 #[cfg(test)]

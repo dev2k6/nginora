@@ -2,13 +2,16 @@
 //! atomic staging `0660` + `group` `chown`) and optional TLS 1.2+ / mTLS / Bearer TCP listener,
 //! plus isolated 2-thread Tokio runtime launcher (`NGN-SEC-001`, `NGN-SEC-033`, `NGN-SEC-039`, `NGN-SEC-075`).
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::fs::OpenOptions;
+use std::future::Future;
 use std::io::Read;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -24,6 +27,7 @@ use openssl::nid::Nid;
 use openssl::pkey::PKey;
 use openssl::ssl::{Ssl, SslAcceptor, SslMethod, SslVerifyMode, SslVersion};
 use openssl::x509::{X509, X509NameRef, X509VerifyResult};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, UnixListener};
 use tokio::sync::{Semaphore, watch};
 use tokio_openssl::SslStream;
@@ -45,6 +49,12 @@ pub const ADMIN_HEADER_AND_TLS_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Maximum concurrent HTTP/2 streams per Control Plane connection (`NGN-SEC-039`).
 pub const ADMIN_HTTP2_MAX_CONCURRENT_STREAMS: u32 = 64;
+
+/// Maximum concurrent active Control Plane connections from a single peer IP (`NGN-AUDIT-052`).
+pub const MAX_ADMIN_CONNS_PER_IP: usize = 32;
+
+/// Connection idle and slow-body I/O timeout (`30s`, `NGN-AUDIT-052`).
+pub const ADMIN_CONN_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Parsed bind target for [`AdminServer`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,9 +89,19 @@ impl AdminBindTarget {
                     Vec::new(),
                 ));
             }
+            let resolved_mode = mode.unwrap_or(0o660);
+            if resolved_mode > 0o777 || (resolved_mode & 0o007) != 0 {
+                return Err(AdminError::validation(
+                    "NGN-E0103",
+                    format!(
+                        "admin_api unix socket mode {resolved_mode:#o} must not exceed 0777 or grant world permissions (mode & 0o007 != 0)"
+                    ),
+                    Vec::new(),
+                ));
+            }
             return Ok(Self::UnixSocket {
                 path: PathBuf::from(trimmed),
-                mode: mode.unwrap_or(0o660),
+                mode: resolved_mode,
             });
         }
 
@@ -196,11 +216,12 @@ impl AdminServer {
     where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     {
+        let auth_cfg = self.coordinator.auth();
         serve_tls_stream(
             stream,
             remote_addr,
             acceptor,
-            self.coordinator.auth(),
+            &auth_cfg,
             self.router.clone(),
         )
         .await;
@@ -355,8 +376,9 @@ impl AdminServer {
 
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let router = self.router;
-        let auth_cfg = self.coordinator.auth().clone();
+        let coord_for_auth = Arc::clone(&self.coordinator);
         let conn_gate = Arc::new(Semaphore::new(MAX_CONCURRENT_ADMIN_CONNECTIONS));
+        let ip_tracker = Arc::new(IpConnTracker::new(MAX_ADMIN_CONNS_PER_IP));
 
         tokio::spawn(async move {
             info!(addr = %local_addr, ssl, "nginora-admin listening on TCP");
@@ -374,11 +396,16 @@ impl AdminServer {
                                     warn!(remote = %remote, "admin TCP connection limit reached; dropping connection");
                                     continue;
                                 };
+                                let Some(ip_permit) = Arc::clone(&ip_tracker).try_acquire(remote.ip()) else {
+                                    warn!(remote = %remote, "admin per-IP connection limit reached; dropping connection");
+                                    continue;
+                                };
                                 let app = router.clone();
                                 let maybe_acceptor = tls_acceptor.clone();
-                                let auth_for_conn = auth_cfg.clone();
+                                let auth_for_conn = coord_for_auth.auth();
                                 tokio::spawn(async move {
                                     let _permit = permit;
+                                    let _ip_permit = ip_permit;
                                     match maybe_acceptor {
                                         Some(acceptor) => {
                                             serve_tls_stream(
@@ -446,7 +473,7 @@ pub fn spawn_isolated_admin_runtime_with_upgrade(
     let target = AdminBindTarget::from_config(&cfg.listen, cfg.mode, cfg.ssl)?;
     // Eagerly validate TLS acceptor configuration before spawning the background thread (`NGN-SEC-001`).
     if matches!(target, AdminBindTarget::Tcp { ssl: true, .. }) {
-        let _acceptor = build_admin_ssl_acceptor(cfg)?;
+        let _acceptor = build_admin_ssl_acceptor(&cfg)?;
     }
 
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
@@ -589,20 +616,20 @@ fn extract_verified_client_identity(
     let cert = ssl.peer_certificate()?;
     let subject_name = cert.subject_name();
     let subject_dn = format_x509_subject_dn(subject_name);
-    let ou = first_nid_string(subject_name, Nid::ORGANIZATIONALUNITNAME);
-    Some(auth_cfg.resolve_mtls_identity(subject_dn, ou.as_deref()))
+    let ous = all_nid_strings(subject_name, Nid::ORGANIZATIONALUNITNAME);
+    Some(auth_cfg.resolve_mtls_identity_with_ous(subject_dn, &ous))
 }
 
 fn format_x509_subject_dn(name: &X509NameRef) -> String {
     let cn = first_nid_string(name, Nid::COMMONNAME);
-    let ou = first_nid_string(name, Nid::ORGANIZATIONALUNITNAME);
+    let ous = all_nid_strings(name, Nid::ORGANIZATIONALUNITNAME);
     let org = first_nid_string(name, Nid::ORGANIZATIONNAME);
 
-    let mut parts = Vec::with_capacity(3);
+    let mut parts = Vec::with_capacity(2 + ous.len());
     if let Some(cn_val) = cn {
         parts.push(format!("CN={cn_val}"));
     }
-    if let Some(ou_val) = ou {
+    for ou_val in ous {
         parts.push(format!("OU={ou_val}"));
     }
     if let Some(o_val) = org {
@@ -620,6 +647,13 @@ fn first_nid_string(name: &X509NameRef, nid: Nid) -> Option<String> {
         .next()
         .and_then(|entry| entry.data().to_string().ok())
         .filter(|s| !s.contains('\0'))
+}
+
+fn all_nid_strings(name: &X509NameRef, nid: Nid) -> Vec<String> {
+    name.entries_by_nid(nid)
+        .filter_map(|entry| entry.data().to_string().ok())
+        .filter(|s| !s.contains('\0'))
+        .collect()
 }
 
 /// Builds a real OpenSSL [`SslAcceptor`] for remote/TLS `admin_api` listeners (`NGN-SEC-001`, `NGN-SEC-054`).
@@ -872,11 +906,142 @@ fn read_regular_non_symlink_file(
     Ok(buf)
 }
 
+struct IpConnTracker {
+    max_per_ip: usize,
+    counts: Mutex<HashMap<IpAddr, usize>>,
+}
+
+impl IpConnTracker {
+    fn new(max_per_ip: usize) -> Self {
+        Self {
+            max_per_ip,
+            counts: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn try_acquire(self: Arc<Self>, ip: IpAddr) -> Option<IpConnPermit> {
+        {
+            let Ok(mut guard) = self.counts.lock() else {
+                return None;
+            };
+            let entry = guard.entry(ip).or_insert(0);
+            if *entry >= self.max_per_ip {
+                return None;
+            }
+            *entry = entry.saturating_add(1);
+        }
+        Some(IpConnPermit { tracker: self, ip })
+    }
+}
+
+struct IpConnPermit {
+    tracker: Arc<IpConnTracker>,
+    ip: IpAddr,
+}
+
+impl Drop for IpConnPermit {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.tracker.counts.lock()
+            && let Some(count) = guard.get_mut(&self.ip)
+        {
+            if *count <= 1 {
+                guard.remove(&self.ip);
+            } else {
+                *count = count.saturating_sub(1);
+            }
+        }
+    }
+}
+
+struct IdleTimeoutStream<S> {
+    inner: S,
+    deadline: Pin<Box<tokio::time::Sleep>>,
+    timeout: Duration,
+}
+
+impl<S> IdleTimeoutStream<S> {
+    fn new(inner: S, timeout: Duration) -> Self {
+        Self {
+            inner,
+            deadline: Box::pin(tokio::time::sleep(timeout)),
+            timeout,
+        }
+    }
+}
+
+impl<S> AsyncRead for IdleTimeoutStream<S>
+where
+    S: AsyncRead + Unpin,
+{
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        match Pin::new(&mut self.inner).poll_read(cx, buf) {
+            Poll::Ready(Ok(())) => {
+                if buf.filled().len() > before {
+                    let next = tokio::time::Instant::now() + self.timeout;
+                    self.deadline.as_mut().reset(next);
+                }
+                Poll::Ready(Ok(()))
+            }
+            Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+            Poll::Pending => match self.deadline.as_mut().poll(cx) {
+                Poll::Ready(()) => Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "admin connection read idle timeout",
+                ))),
+                Poll::Pending => Poll::Pending,
+            },
+        }
+    }
+}
+
+impl<S> AsyncWrite for IdleTimeoutStream<S>
+where
+    S: AsyncWrite + Unpin,
+{
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        match Pin::new(&mut self.inner).poll_write(cx, buf) {
+            Poll::Ready(Ok(n)) => {
+                if n > 0 {
+                    let next = tokio::time::Instant::now() + self.timeout;
+                    self.deadline.as_mut().reset(next);
+                }
+                Poll::Ready(Ok(n))
+            }
+            Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+            Poll::Pending => match self.deadline.as_mut().poll(cx) {
+                Poll::Ready(()) => Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "admin connection write idle timeout",
+                ))),
+                Poll::Pending => Poll::Pending,
+            },
+        }
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
 async fn serve_connection<S>(stream: S, peer: ConnectionPeer, router: Router)
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    let io = TokioIo::new(stream);
+    let timed_stream = IdleTimeoutStream::new(stream, ADMIN_CONN_IDLE_TIMEOUT);
+    let io = TokioIo::new(timed_stream);
     let svc = service_fn(move |mut req: Request<Incoming>| {
         let app = router.clone();
         let peer_clone = peer.clone();
@@ -887,7 +1052,8 @@ where
         }
     });
 
-    // NGN-SEC-039: Enforce 10s HTTP/1.1 header read timeout and 64-stream HTTP/2 concurrency cap.
+    // NGN-SEC-039 & NGN-AUDIT-052: Enforce 10s header read timeout, 30s idle/body timeout,
+    // HTTP/2 keepalive pings, and 64-stream HTTP/2 concurrency cap.
     let mut builder = AutoConnBuilder::new(TokioExecutor::new());
     builder
         .http1()
@@ -896,6 +1062,8 @@ where
     builder
         .http2()
         .timer(TokioTimer::new())
+        .keep_alive_interval(Some(Duration::from_secs(15)))
+        .keep_alive_timeout(Duration::from_secs(10))
         .max_concurrent_streams(ADMIN_HTTP2_MAX_CONCURRENT_STREAMS);
 
     if let Err(err) = builder.serve_connection(io, svc).await {
@@ -911,6 +1079,15 @@ fn bind_unix_socket_atomic(
     mode: u32,
     group_name: Option<&str>,
 ) -> Result<std::os::unix::net::UnixListener, AdminError> {
+    if mode > 0o777 || (mode & 0o007) != 0 {
+        return Err(AdminError::validation(
+            "NGN-E0103",
+            format!(
+                "admin_api unix socket mode {mode:#o} must not exceed 0777 or grant world permissions (mode & 0o007 != 0)"
+            ),
+            Vec::new(),
+        ));
+    }
     let parent = match target_path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),

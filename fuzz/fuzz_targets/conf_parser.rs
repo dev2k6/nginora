@@ -72,59 +72,17 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
 });
 
 #[cfg(not(feature = "libfuzzer"))]
+#[path = "../common/mutator.rs"]
+mod mutator;
+
+#[cfg(not(feature = "libfuzzer"))]
 fn main() -> std::process::ExitCode {
-    use std::path::PathBuf;
-
-    let mut args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
-    if args.is_empty() {
-        args.push(PathBuf::from("fuzz/corpus/conf_parser"));
-    }
-
-    let mut files_replayed: usize = 0;
-    for path in args {
-        if path.is_dir() {
-            let entries = match std::fs::read_dir(&path) {
-                Ok(e) => e,
-                Err(err) => {
-                    eprintln!("failed to read corpus dir {}: {err}", path.display());
-                    return std::process::ExitCode::FAILURE;
-                }
-            };
-            let mut paths: Vec<PathBuf> = entries
-                .filter_map(Result::ok)
-                .map(|entry| entry.path())
-                .filter(|p| p.is_file())
-                .collect();
-            paths.sort();
-
-            for file_path in paths {
-                match std::fs::read(&file_path) {
-                    Ok(bytes) => {
-                        fuzz_input(&bytes);
-                        files_replayed = files_replayed.saturating_add(1);
-                    }
-                    Err(err) => {
-                        eprintln!("failed to read {}: {err}", file_path.display());
-                        return std::process::ExitCode::FAILURE;
-                    }
-                }
-            }
-        } else {
-            match std::fs::read(&path) {
-                Ok(bytes) => {
-                    fuzz_input(&bytes);
-                    files_replayed = files_replayed.saturating_add(1);
-                }
-                Err(err) => {
-                    eprintln!("failed to read {}: {err}", path.display());
-                    return std::process::ExitCode::FAILURE;
-                }
-            }
-        }
-    }
-
-    println!("conf_parser: replayed {files_replayed} corpus file(s) with 0 panics");
-    std::process::ExitCode::SUCCESS
+    mutator::run_fuzz_bin(
+        "conf_parser",
+        "fuzz/corpus/conf_parser",
+        MAX_INPUT_BYTES,
+        fuzz_input,
+    )
 }
 
 #[cfg(test)]

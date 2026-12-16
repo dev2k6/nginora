@@ -6,9 +6,9 @@ set -euo pipefail
 # Usage:
 #   ./scripts/release.sh <version_tag> [--arch all|x86_64|aarch64] [--build-host <ssh-host>] [--publish]
 # Examples:
-#   ./scripts/release.sh v0.1.2
-#   ./scripts/release.sh v0.1.2 --arch all --build-host zylno
-#   ./scripts/release.sh v0.1.2 --arch aarch64 --publish
+#   ./scripts/release.sh v0.1.4
+#   ./scripts/release.sh v0.1.4 --arch all --build-host zylno
+#   ./scripts/release.sh v0.1.4 --arch aarch64 --publish
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -106,7 +106,7 @@ parse_args() {
         esac
     done
 
-    [ -n "$VERSION_TAG" ] || die "Missing <version_tag> (e.g. v0.1.2)"
+    [ -n "$VERSION_TAG" ] || die "Missing <version_tag> (e.g. v0.1.4)"
     case "$VERSION_TAG" in
         v[0-9]*) ;;
         *) die "Version tag must start with 'v' (got: ${VERSION_TAG})" ;;
@@ -350,6 +350,7 @@ EOF
     rpm_src="${rpm_stage}/nginora-${rpm_ver}"
     mkdir -p "${rpm_src}/target/release"
     cp -R "${REPO_ROOT}/packaging" "${REPO_ROOT}/examples" "${REPO_ROOT}/README.md" "${REPO_ROOT}/LICENSE" "${rpm_src}/"
+    find "${rpm_src}" -name '.DS_Store' -delete
     install -m 0755 "$bin_path" "${rpm_src}/target/release/nginora"
     tar -C "${rpm_stage}" -czf "${rpm_stage}/nginora-${rpm_ver}.tar.gz" "nginora-${rpm_ver}"
     python3 - "${REPO_ROOT}/packaging/rpm/nginora.spec" "${rpm_ver}" "${rpm_stage}/nginora.spec" <<'PY'
@@ -420,6 +421,9 @@ build_remote_ssh() {
     COPYFILE_DISABLE=1 tar -C "$REPO_ROOT" -cf - \
         --exclude='.DS_Store' \
         --exclude='*/.DS_Store' \
+        --exclude='*/node_modules' \
+        --exclude='crates/nginora-admin/dashboard-ui/dist' \
+        --exclude='crates/nginora-admin/dashboard-ui/dist-ssr' \
         Cargo.toml Cargo.lock crates src examples packaging scripts README.md LICENSE \
         | ssh -o ConnectTimeout=15 "$host" "tar --warning=no-unknown-keyword -C '${REMOTE_SRC_DIR}' -xf -"
 
@@ -628,6 +632,7 @@ EOF
     RPM_SRC="${RPM_STAGE}/nginora-${RPM_VER}"
     mkdir -p "${RPM_SRC}/target/release"
     cp -R "${SRC_DIR}/packaging" "${SRC_DIR}/examples" "${SRC_DIR}/README.md" "${SRC_DIR}/LICENSE" "${RPM_SRC}/"
+    find "${RPM_SRC}" -name '.DS_Store' -delete
     install -m 0755 "$BIN" "${RPM_SRC}/target/release/nginora"
     tar -C "${RPM_STAGE}" -czf "${RPM_STAGE}/nginora-${RPM_VER}.tar.gz" "nginora-${RPM_VER}"
     python3 - "${SRC_DIR}/packaging/rpm/nginora.spec" "${RPM_VER}" "${RPM_STAGE}/nginora.spec" <<'PY'
@@ -727,12 +732,13 @@ curl -fsSL https://nginora.com/install.sh | sh -s -- --no-systemd
 
 ## Highlights in {version_tag}
 
-- **Drop-In Nginx & Apache HTTP Compatibility (`{version_tag}`)**: Full support for `satisfy any | all;`, async response bandwidth pacing (`limit_rate`, `limit_rate_after`), hotlink/referer filtering (`valid_referers`, `$invalid_referer`), pure-Rust Server Side Includes (`ssi`, `ssi_types`, `ssi_silent_errors`), opt-in `.htaccess` + `allow_override` (with unconditional `403` protection for `.ht*` files), hardened WebDAV core (`dav_methods PUT DELETE MKCOL COPY MOVE`, `create_full_put_path`, `dav_access`), and response trailers (`add_trailer` via HTTP/2 `HEADERS` frames & `Trailer:` declarations).
-- **100% `#![forbid(unsafe_code)]` Rust Workspace**: 11 acyclic crates with zero-panic hot-path lints (`unwrap_used`, `expect_used`, `panic`, `indexing_slicing` denied).
+- **React 19 SSR Admin Control Plane (`/dashboard`)**: Rewritten self-contained SRE control plane UI built with React 19, Vite, and Tailwind CSS v4—pre-rendered and embedded with zero runtime Node.js dependencies, strict `script-src 'self'` CSP isolation, memory-only Bearer token lifecycle, `AuthFailureLimiter` `429` backoff handling, and live telemetry/upstream/WAF/cache/ACME management.
+- **Comprehensive Security Hardening (`NGN-AUDIT-001`..`075`)**: Remediated all 75 security audit findings across proxy request smuggling/body buffering, router/FastCGI path canonicalization, WAF CRS & Redis RESP2 rate limiting, ACME SSRF/DNS pinning, Admin RBAC/mTLS/`SecretString` rehydration, telemetry control-char escaping, and CLI/packaging privilege boundaries.
+- **Nginx & Apache HTTP Compatibility + Wave 2 Capabilities**: Full support for `satisfy any | all;`, async `limit_rate` / `limit_rate_after`, `valid_referers` / `$invalid_referer`, pure-Rust `ssi*`, opt-in `.htaccess` + `allow_override` (unconditional `.ht*` `403`), hardened WebDAV `dav_methods`, `add_trailer`, L4 `stream {}`, HTTP/3 QUIC, L1+L2 disk caching, native edge auth (`auth_basic*`/`auth_jwt*`/`auth_apikey*`/`auth_hmac*`), and `wasm_filter`.
+- **100% `#![forbid(unsafe_code)]` Rust Workspace**: 11 acyclic crates (Rust `1.88+`, Edition `2024`) with zero-panic hot-path lints (`unwrap_used`, `expect_used`, `panic`, `indexing_slicing` denied).
 - **Drop-In Nginx `.conf` Shell**: 5-tier `server_name`, 5-tier hybrid `location` + `matchit` parameterized routes, all 16 `proxy_pass` URI rewrite rules, and `miette` caret diagnostics (`nginora -t --strict`, `nginora audit`).
-- **Dual-Tier Zero-Downtime Reload**: Sub-millisecond lock-free `ArcSwap` Tier-1 soft reloads (`0` dropped requests across rapid reloads, flat RSS) + Pingora `SCM_RIGHTS` FD-handoff Tier-2 binary upgrades (`nginora -s upgrade`, strictly ordered via `BootstrapService` -> `ReadyAwareListeningService` for standard non-`reuseport` listeners, with inode-safe Admin UDS handoff and upgrade bind retry).
-- **Wire-Level PROXY Protocol v1/v2 & Passive JA3/JA4**: Native HAProxy PROXY protocol v1 and v2 parsing on both HTTPS (`listen ... ssl proxy_protocol;`) and HTTP/UDS listeners (coexisting with `$ssl_ja3`, `$ssl_ja4`, `$ssl_ja3_string`, `$ssl_ja4_r`, and `real_ip_header proxy_protocol;`).
-- **Built-In Security & Automation**: Native OWASP CRS WAF, fixed-capacity GCRA rate limiting, HMAC JS/PoW challenge, strict post-`101` WebSocket gating (`CVE-2026-2833`), and built-in `instant-acme` automated TLS (HTTP-01, TLS-ALPN-01, Cloudflare/Route53 DNS-01).
+- **Dual-Tier Zero-Downtime Reload**: Sub-millisecond lock-free `ArcSwap` Tier-1 soft reloads + Pingora `SCM_RIGHTS` FD-handoff Tier-2 binary upgrades (`nginora -s upgrade`) with `BootstrapService` -> `ReadyAwareListeningService` ordering and wire-level PROXY protocol v1/v2 + JA3/JA4 fingerprinting.
+- **Built-In Security & Automation**: Native OWASP CRS WAF, fixed-capacity GCRA rate limiting, HMAC JS/PoW challenge, strict post-`101` WebSocket gating (`CVE-2026-2833`), and built-in `instant-acme` automated TLS (HTTP-01, TLS-ALPN-01, Cloudflare/Route53/Webhook DNS-01).
 - **Multi-Architecture Linux Releases**: Official `x86_64` (`amd64`) and `aarch64` (`arm64`) `.tar.gz`, `.deb`, `.rpm`, and distroless multi-arch OCI container images.
 
 ## Release Artifacts & SHA-256 Checksums

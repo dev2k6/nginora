@@ -107,6 +107,26 @@ pub fn normalize_path(raw_path: &str, merge_slashes: bool) -> Result<String, Uri
     resolve_dot_segments(decoded_str, merge_slashes)
 }
 
+/// Normalizes a post-rewrite `$uri` path without running a second percent-decode pass on
+/// already-decoded captures (`NGN-AUDIT-043`).
+///
+/// Rejects missing leading `/`, raw NUL (`\0`) or literal `%00` sequences, and `..` traversal
+/// above root, while resolving unencoded `/./` and `/../` dot-segments (and optional `//`
+/// collapsing when `merge_slashes` is `true`) without decoding `%2e`, `%2f`, or `%25`.
+pub fn normalize_rewritten_path(
+    raw_path: &str,
+    merge_slashes: bool,
+) -> Result<String, UriNormalizeError> {
+    if !raw_path.starts_with('/') {
+        return Err(UriNormalizeError::InvalidStart);
+    }
+    let bytes = raw_path.as_bytes();
+    if bytes.contains(&0) || bytes.windows(3).any(|w| w == b"%00") {
+        return Err(UriNormalizeError::EmbeddedNul);
+    }
+    resolve_dot_segments(raw_path, merge_slashes)
+}
+
 /// Zero-allocation check whether `raw_path` needs any decoding, slash collapsing, or dot-segment work.
 #[must_use]
 pub fn is_already_clean(raw_path: &str, merge_slashes: bool) -> bool {

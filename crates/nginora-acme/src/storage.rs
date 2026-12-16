@@ -15,6 +15,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use nginora_config::SecretString;
 #[cfg(unix)]
 use nix::fcntl::{Flock, FlockArg, OFlag};
+use openssl::pkey::PKey;
+use openssl::x509::X509;
 use serde::{Deserialize, Serialize};
 
 use crate::challenge::normalize_sni_domain;
@@ -215,14 +217,16 @@ pub fn sanitize_domain_dir_name(domain: &str) -> Result<String, AcmeError> {
     if norm.is_empty()
         || norm == "."
         || norm == ".."
+        || norm.starts_with('.')
         || norm.contains("..")
         || norm.contains('/')
         || norm.contains('\\')
         || norm.contains('\0')
+        || norm.contains('_')
     {
         return Err(AcmeError::InvalidDomain {
             domain: domain.to_owned(),
-            reason: "domain contains forbidden path characters".to_owned(),
+            reason: "domain contains forbidden path or underscore characters".to_owned(),
         });
     }
 
@@ -343,15 +347,17 @@ impl CertPersistence {
             ensure_dir_0700(&root.join("certs"))?;
             ensure_dir_0700(&cert_dir)?;
 
+            verify_leaf_cert_matches_private_key(&cert.fullchain_pem, cert.privkey_pem.expose())?;
+
             let meta_bytes = serde_json::to_vec_pretty(&cert.to_meta())?;
-            // Write private key first with strict 0600 mode, then fullchain, then meta commit marker.
-            atomic_write_0600(
-                &cert_dir.join("privkey.pem"),
-                cert.privkey_pem.expose().as_bytes(),
-            )?;
+            // Write public chain first, then private key with strict 0600 mode, then meta commit marker.
             atomic_write_0600(
                 &cert_dir.join("fullchain.pem"),
                 cert.fullchain_pem.as_bytes(),
+            )?;
+            atomic_write_0600(
+                &cert_dir.join("privkey.pem"),
+                cert.privkey_pem.expose().as_bytes(),
             )?;
             atomic_write_0600(&cert_dir.join("meta.json"), &meta_bytes)?;
             Ok(())
@@ -768,6 +774,7 @@ fn load_cert_from_dir_sync(
 
     let fullchain_pem = read_regular_file_nofollow(&fullchain_path, false)?;
     let privkey_raw = read_regular_file_nofollow(&privkey_path, true)?;
+    verify_leaf_cert_matches_private_key(&fullchain_pem, &privkey_raw)?;
     let privkey_pem = SecretString::new(privkey_raw);
 
     if reject_if_symlink(&meta_path)?.is_some() {
@@ -798,6 +805,30 @@ fn load_cert_from_dir_sync(
         current_unix_timestamp(),
     )?;
     Ok(Some(cert))
+}
+
+fn verify_leaf_cert_matches_private_key(
+    fullchain_pem: &str,
+    privkey_pem: &str,
+) -> Result<(), AcmeError> {
+    let leaf = X509::from_pem(fullchain_pem.as_bytes()).map_err(|err| {
+        AcmeError::CertParse(format!(
+            "failed to parse leaf X.509 certificate from PEM bundle: {err}"
+        ))
+    })?;
+    let cert_pub = leaf.public_key().map_err(|err| {
+        AcmeError::CertParse(format!(
+            "failed to extract public key from leaf X.509 certificate: {err}"
+        ))
+    })?;
+    let priv_key = PKey::private_key_from_pem(privkey_pem.as_bytes())
+        .map_err(|err| AcmeError::CertParse(format!("failed to parse private key PEM: {err}")))?;
+    if !cert_pub.public_eq(&priv_key) {
+        return Err(AcmeError::CertParse(
+            "leaf certificate public key does not match persisted private key".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 fn ensure_dir_0700(dir: &Path) -> Result<(), AcmeError> {

@@ -30,6 +30,10 @@ use crate::transport::{FastCgiEndpoint, FastCgiReadHalf, FastCgiStream, FastCgiW
 /// Cap on captured `FCGI_STDERR` bytes per request (`64 KiB`) to bound memory under noisy backends.
 const MAX_STDERR_BYTES: usize = 64 * 1024;
 
+/// Default cap on buffered `FCGI_STDOUT` response body bytes (`64 MiB`) in buffered execution
+/// methods (`execute_with_params`, `execute_next_upstream`).
+pub const DEFAULT_MAX_BUFFERED_BODY_BYTES: usize = 64 * 1024 * 1024;
+
 /// Per-request execution options for low-level [`FastCgiClient::execute_with_params`] calls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FastCgiRequestOptions {
@@ -43,6 +47,8 @@ pub struct FastCgiRequestOptions {
     pub keep_conn: bool,
     /// Maximum CGI response header size in bytes.
     pub max_header_bytes: usize,
+    /// Maximum buffered `FCGI_STDOUT` response body bytes for buffered `execute_*` helpers.
+    pub max_buffered_body_bytes: usize,
 }
 
 impl Default for FastCgiRequestOptions {
@@ -53,6 +59,7 @@ impl Default for FastCgiRequestOptions {
             read_timeout: DEFAULT_READ_TIMEOUT,
             keep_conn: false,
             max_header_bytes: DEFAULT_MAX_HEADER_BYTES,
+            max_buffered_body_bytes: DEFAULT_MAX_BUFFERED_BODY_BYTES,
         }
     }
 }
@@ -65,6 +72,7 @@ impl From<&CompiledFastCgiConfig> for FastCgiRequestOptions {
             read_timeout: cfg.read_timeout,
             keep_conn: cfg.keep_conn,
             max_header_bytes: DEFAULT_MAX_HEADER_BYTES,
+            max_buffered_body_bytes: DEFAULT_MAX_BUFFERED_BODY_BYTES,
         }
     }
 }
@@ -209,30 +217,11 @@ impl FastCgiClient {
         body: &[u8],
         options: FastCgiRequestOptions,
     ) -> Result<FastCgiResponse, FastCgiError> {
-        let mut stream = self
+        let stream = self
             .execute_streaming_with_params(endpoint, params, body, options)
             .await?;
 
-        let head = stream.head().clone();
-        let mut body_buf = BytesMut::new();
-        while let Some(chunk) = stream.next_body_chunk().await? {
-            body_buf.extend_from_slice(&chunk);
-        }
-
-        Ok(FastCgiResponse {
-            status: head.status,
-            reason: head.reason,
-            x_accel_redirect: head.x_accel_redirect,
-            x_accel_buffering: head.x_accel_buffering,
-            x_accel_expires: head.x_accel_expires,
-            headers: head.headers,
-            body: body_buf.freeze(),
-            stderr: Bytes::copy_from_slice(stream.stderr()),
-            app_status: stream.app_status().unwrap_or(0),
-            protocol_status: stream
-                .protocol_status()
-                .unwrap_or(ProtocolStatus::RequestComplete),
-        })
+        collect_bounded_response(stream, options.max_buffered_body_bytes).await
     }
 
     /// Executes a FastCGI request and returns a [`FastCgiResponseStream`] as soon as the CGI
@@ -474,30 +463,11 @@ impl FastCgiClient {
         options: FastCgiRequestOptions,
         policy: FastCgiNextUpstreamPolicy,
     ) -> Result<FastCgiResponse, FastCgiError> {
-        let mut stream = self
+        let stream = self
             .execute_streaming_next_upstream(endpoints, params, body, options, policy)
             .await?;
 
-        let head = stream.head().clone();
-        let mut body_buf = BytesMut::new();
-        while let Some(chunk) = stream.next_body_chunk().await? {
-            body_buf.extend_from_slice(&chunk);
-        }
-
-        Ok(FastCgiResponse {
-            status: head.status,
-            reason: head.reason,
-            x_accel_redirect: head.x_accel_redirect,
-            x_accel_buffering: head.x_accel_buffering,
-            x_accel_expires: head.x_accel_expires,
-            headers: head.headers,
-            body: body_buf.freeze(),
-            stderr: Bytes::copy_from_slice(stream.stderr()),
-            app_status: stream.app_status().unwrap_or(0),
-            protocol_status: stream
-                .protocol_status()
-                .unwrap_or(ProtocolStatus::RequestComplete),
-        })
+        collect_bounded_response(stream, options.max_buffered_body_bytes).await
     }
 
     /// Low-level streaming execution with explicit parameters and timeouts.
@@ -1372,6 +1342,40 @@ where
             }
         }
     }
+}
+
+async fn collect_bounded_response(
+    mut stream: FastCgiResponseStream,
+    max_body_bytes: usize,
+) -> Result<FastCgiResponse, FastCgiError> {
+    let head = stream.head().clone();
+    let mut body_buf = BytesMut::new();
+    while let Some(chunk) = stream.next_body_chunk().await? {
+        let next_len = body_buf.len().checked_add(chunk.len()).ok_or_else(|| {
+            FastCgiError::Protocol("FastCGI buffered response body size overflow".to_owned())
+        })?;
+        if next_len > max_body_bytes {
+            return Err(FastCgiError::Protocol(format!(
+                "FastCGI buffered response body exceeds maximum of {max_body_bytes} bytes"
+            )));
+        }
+        body_buf.extend_from_slice(&chunk);
+    }
+
+    Ok(FastCgiResponse {
+        status: head.status,
+        reason: head.reason,
+        x_accel_redirect: head.x_accel_redirect,
+        x_accel_buffering: head.x_accel_buffering,
+        x_accel_expires: head.x_accel_expires,
+        headers: head.headers,
+        body: body_buf.freeze(),
+        stderr: Bytes::copy_from_slice(stream.stderr()),
+        app_status: stream.app_status().unwrap_or(0),
+        protocol_status: stream
+            .protocol_status()
+            .unwrap_or(ProtocolStatus::RequestComplete),
+    })
 }
 
 fn append_stderr(dst: &mut BytesMut, chunk: &[u8]) {

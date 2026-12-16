@@ -20,6 +20,22 @@ spec:
       port: 443
       targetPort: https
       protocol: TCP
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: nginora-metrics
+  namespace: nginora
+  labels:
+    app.kubernetes.io/name: nginora
+    app.kubernetes.io/component: metrics
+spec:
+  type: ClusterIP
+  clusterIP: None
+  selector:
+    app.kubernetes.io/name: nginora
+    app.kubernetes.io/component: proxy
+  ports:
     - name: metrics
       port: 9100
       targetPort: metrics

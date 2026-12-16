@@ -120,14 +120,19 @@ async fn tls_alpn01_cert_contains_critical_acme_identifier_and_redacts_key() -> 
     let extracted = extract_tls_alpn01_acme_identifier(&cert.cert_der)?;
     assert_eq!(extracted, digest);
 
-    // Handshake with `acme-tls/1` resolves; normal `h2` / `http/1.1` does NOT trigger challenge cert.
+    // Handshake with exclusive `acme-tls/1` resolves; mixed HTTP ALPNs and normal `h2`/`http/1.1` do NOT trigger challenge cert.
+    assert!(
+        alpn_map
+            .resolve_handshake("api.example.com", [ACME_TLS_ALPN_PROTOCOL])
+            .is_some()
+    );
     assert!(
         alpn_map
             .resolve_handshake(
                 "api.example.com",
                 [b"h2".as_slice(), ACME_TLS_ALPN_PROTOCOL]
             )
-            .is_some()
+            .is_none()
     );
     assert!(
         alpn_map

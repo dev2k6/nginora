@@ -20,10 +20,10 @@ use nginora_config::{
 use regex::{Regex, RegexBuilder};
 use smallvec::SmallVec;
 
-use crate::RouterError;
-use crate::path::{UriNormalizeError, normalize_path, push_percent_encoded};
+use crate::path::{UriNormalizeError, normalize_rewritten_path, push_percent_encoded};
 use crate::template::{HeaderTemplate, TemplateString, compile_header_templates};
 use crate::vars::VarEngine;
+use crate::{MAX_REGEX_DFA_SIZE_LIMIT, MAX_REGEX_SIZE_LIMIT, RouterError};
 
 /// Maximum number of internal redirects (`rewrite ... last;`) permitted per request (matches Nginx).
 pub const MAX_INTERNAL_REDIRECTS: u8 = 10;
@@ -159,10 +159,14 @@ impl CompiledRewriteRule {
         rule: &RewriteRule,
         merge_slashes: bool,
     ) -> Result<Self, RouterError> {
-        let regex = Regex::new(&rule.pattern).map_err(|err| RouterError::InvalidRegex {
-            pattern: rule.pattern.clone(),
-            reason: err.to_string(),
-        })?;
+        let regex = RegexBuilder::new(&rule.pattern)
+            .size_limit(MAX_REGEX_SIZE_LIMIT)
+            .dfa_size_limit(MAX_REGEX_DFA_SIZE_LIMIT)
+            .build()
+            .map_err(|err| RouterError::InvalidRegex {
+                pattern: rule.pattern.clone(),
+                reason: err.to_string(),
+            })?;
         let has_captures = regex.captures_len() > 1;
         let auto_redirect = rule.replacement.starts_with("http://")
             || rule.replacement.starts_with("https://")
@@ -239,9 +243,9 @@ impl CompiledRewriteRule {
                 }))
             }
             RewriteFlag::Last | RewriteFlag::Break | RewriteFlag::None => {
-                // `NGN-SEC-024`: Always re-normalize post-rewrite `$uri` before updating `$uri`
-                // or re-matching `LocationRouter`!
-                let normalized_uri = match normalize_path(&new_uri, self.merge_slashes) {
+                // `NGN-SEC-024` & `NGN-AUDIT-043`: Re-normalize post-rewrite `$uri` without
+                // re-decoding already-decoded `%2e`/`%2f`/`%25` sequences!
+                let normalized_uri = match normalize_rewritten_path(&new_uri, self.merge_slashes) {
                     Ok(u) if u.starts_with('/') => u,
                     Ok(_) => {
                         return Some(RewriteOutcome::InvalidUri(UriNormalizeError::InvalidStart));
@@ -344,6 +348,8 @@ impl CompiledIfCondition {
             } => {
                 let regex = RegexBuilder::new(pattern)
                     .case_insensitive(*case_insensitive)
+                    .size_limit(MAX_REGEX_SIZE_LIMIT)
+                    .dfa_size_limit(MAX_REGEX_DFA_SIZE_LIMIT)
                     .build()
                     .map_err(|err| RouterError::InvalidRegex {
                         pattern: pattern.clone(),

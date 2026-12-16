@@ -276,10 +276,13 @@ impl CompiledFastCgiConfig {
             ));
         }
 
-        if has_parent_dir_segment(&meta.uri) || has_parent_dir_segment(&split.script_name) {
+        if has_parent_dir_segment(&meta.uri)
+            || has_parent_dir_segment(&split.script_name)
+            || has_parent_dir_segment(&split.path_info)
+        {
             return Err(FastCgiError::InvalidParam(format!(
-                "FastCGI script path '{}' contains disallowed '..' traversal segment",
-                split.script_name
+                "FastCGI script/path_info ('{}' / '{}') contains disallowed '..' traversal segment",
+                split.script_name, split.path_info
             )));
         }
 
@@ -312,8 +315,50 @@ impl CompiledFastCgiConfig {
         meta: &FastCgiRequestMeta,
         extra_vars: Option<&HashMap<String, String>>,
     ) -> Vec<(String, String)> {
-        let split = self.resolve_script_and_path_info(&meta.uri);
-        self.build_params_with_split(meta, &split, extra_vars)
+        let needs_sanitize = meta.uri.contains('\0')
+            || meta.document_root.contains('\0')
+            || meta.request_uri.contains('\0')
+            || has_parent_dir_segment(&meta.uri)
+            || meta
+                .headers
+                .iter()
+                .any(|(k, v)| k.contains('\0') || v.contains('\0'));
+
+        if !needs_sanitize {
+            let split = self.resolve_script_and_path_info(&meta.uri);
+            if !split.script_name.contains('\0')
+                && !split.path_info.contains('\0')
+                && !has_parent_dir_segment(&split.script_name)
+                && !has_parent_dir_segment(&split.path_info)
+            {
+                return self.build_params_with_split(meta, &split, extra_vars);
+            }
+        }
+
+        let mut safe_meta = meta.clone();
+        safe_meta.uri = sanitize_fastcgi_path(&meta.uri);
+        safe_meta.document_root = meta.document_root.replace('\0', "");
+        safe_meta.request_uri = sanitize_request_uri(&meta.request_uri);
+        safe_meta.headers = meta
+            .headers
+            .iter()
+            .map(|(k, v)| (k.replace('\0', ""), v.replace('\0', "")))
+            .collect();
+
+        let mut split = self.resolve_script_and_path_info(&safe_meta.uri);
+        split.script_name = sanitize_fastcgi_path(&split.script_name);
+        split.path_info = sanitize_fastcgi_path(&split.path_info);
+
+        let mut params = self.build_params_with_split(&safe_meta, &split, extra_vars);
+        for (k, v) in &mut params {
+            if k.contains('\0') {
+                *k = k.replace('\0', "");
+            }
+            if v.contains('\0') {
+                *v = v.replace('\0', "");
+            }
+        }
+        params
     }
 
     fn build_params_with_split(
@@ -592,8 +637,90 @@ fn strip_host_port(host: &str) -> &str {
     trimmed
 }
 
-/// Returns `true` if `path` contains a `..` parent-directory traversal segment (separated by `/`
-/// or `\`).
+/// Returns `true` if `path` contains a `..` parent-directory traversal segment (raw or
+/// percent-decoded, separated by `/` or `\`).
 fn has_parent_dir_segment(path: &str) -> bool {
-    path.split(['/', '\\']).any(|seg| seg == "..")
+    if path.split(['/', '\\']).any(|seg| seg == "..") {
+        return true;
+    }
+    let decoded = percent_decode_path_lossy(path);
+    decoded.split(['/', '\\']).any(|seg| seg == "..")
+}
+
+fn sanitize_request_uri(raw: &str) -> String {
+    let no_nul = raw.replace('\0', "");
+    match no_nul.split_once('?') {
+        Some((path, query)) => format!("{}?{query}", sanitize_fastcgi_path(path)),
+        None => sanitize_fastcgi_path(&no_nul),
+    }
+}
+
+fn sanitize_fastcgi_path(raw: &str) -> String {
+    let no_nul = raw.replace('\0', "");
+    let decoded = percent_decode_path_lossy(&no_nul);
+    let leading_slash = decoded.starts_with('/') || decoded.starts_with('\\');
+    let mut stack: Vec<&str> = Vec::new();
+    for seg in decoded.split(['/', '\\']) {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            let _ = stack.pop();
+            continue;
+        }
+        stack.push(seg);
+    }
+    if stack.is_empty() {
+        return if leading_slash {
+            "/".to_owned()
+        } else {
+            String::new()
+        };
+    }
+    let mut out = String::with_capacity(decoded.len());
+    if leading_slash {
+        out.push('/');
+    }
+    out.push_str(&stack.join("/"));
+    out
+}
+
+fn percent_decode_path_lossy(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0_usize;
+    while i < bytes.len() {
+        let Some(&b) = bytes.get(i) else {
+            break;
+        };
+        if b == b'%'
+            && let (Some(&h1), Some(&h2)) = (
+                bytes.get(i.saturating_add(1)),
+                bytes.get(i.saturating_add(2)),
+            )
+            && let (Some(n1), Some(n2)) = (hex_nibble(h1), hex_nibble(h2))
+        {
+            let decoded_byte = (n1 << 4) | n2;
+            if decoded_byte != 0 {
+                out.push(decoded_byte);
+            }
+            i = i.saturating_add(3);
+            continue;
+        }
+        if b != 0 {
+            out.push(b);
+        }
+        i = i.saturating_add(1);
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[inline]
+const fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
 }

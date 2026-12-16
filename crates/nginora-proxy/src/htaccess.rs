@@ -208,6 +208,7 @@ pub struct EffectiveHtaccess {
     allows: Vec<AccessTarget>,
     denies: Vec<AccessTarget>,
     requires: Vec<RequireRule>,
+    has_auth_type_basic: bool,
     pub auth_verifier: Option<Arc<HtpasswdVerifier>>,
     pub auth_realm: String,
     pub headers: Vec<HtaccessHeaderOp>,
@@ -414,7 +415,7 @@ impl HtaccessCache {
             indexed_layers.into_iter().map(|(_, p, b)| (p, b)).collect();
 
         let mut eff = EffectiveHtaccess {
-            canonical_root: Some(canon_root),
+            canonical_root: Some(canon_root.clone()),
             ..EffectiveHtaccess::default()
         };
         let mut active_auth_type_basic = false;
@@ -433,17 +434,19 @@ impl HtaccessCache {
                 }
             }
         }
-        if cfg_copy.allow_auth_config
-            && active_auth_type_basic
-            && let Some(auth_path) = active_auth_file
-        {
-            let realm = if eff.auth_realm.is_empty() {
-                "Restricted Area".to_owned()
-            } else {
-                eff.auth_realm.clone()
-            };
-            eff.auth_realm = realm.clone();
-            eff.auth_verifier = self.load_htpasswd_cached(&auth_path, &realm).await;
+        if cfg_copy.allow_auth_config && active_auth_type_basic {
+            eff.has_auth_type_basic = true;
+            if let Some(auth_path) = active_auth_file {
+                let realm = if eff.auth_realm.is_empty() {
+                    "Restricted Area".to_owned()
+                } else {
+                    eff.auth_realm.clone()
+                };
+                eff.auth_realm = realm.clone();
+                eff.auth_verifier = self
+                    .load_htpasswd_cached(&auth_path, &realm, &canon_root)
+                    .await;
+            }
         }
         eff
     }
@@ -452,18 +455,27 @@ impl HtaccessCache {
         &self,
         path: &Path,
         realm: &str,
+        canon_root: &Path,
     ) -> Option<Arc<HtpasswdVerifier>> {
         let p_meta = path.to_path_buf();
-        let meta = tokio::task::spawn_blocking(move || {
-            let m = std::fs::metadata(&p_meta).ok()?;
-            Some((m.modified().ok(), m.len()))
+        let root_owned = canon_root.to_path_buf();
+        let (canon_auth, meta) = tokio::task::spawn_blocking(move || {
+            let canon = std::fs::canonicalize(&p_meta).ok()?;
+            if !canon.starts_with(&root_owned) {
+                return None;
+            }
+            let m = std::fs::metadata(&canon).ok()?;
+            if !m.is_file() {
+                return None;
+            }
+            Some((canon, (m.modified().ok(), m.len())))
         })
         .await
         .ok()
         .flatten()?;
 
         if let Ok(guard) = self.htpasswd.lock()
-            && let Some(entry) = guard.get(path)
+            && let Some(entry) = guard.get(&canon_auth)
             && entry.mtime == meta.0
             && entry.len == meta.1
             && entry.verifier.realm() == realm
@@ -471,7 +483,7 @@ impl HtaccessCache {
             return Some(Arc::clone(&entry.verifier));
         }
 
-        let p_read = path.to_path_buf();
+        let p_read = canon_auth.clone();
         let realm_owned = realm.to_owned();
         let verifier = tokio::task::spawn_blocking(move || {
             HtpasswdVerifier::from_file_blocking(realm_owned, &p_read).ok()
@@ -483,13 +495,13 @@ impl HtaccessCache {
 
         if let Ok(mut guard) = self.htpasswd.lock() {
             if guard.len() >= MAX_HTACCESS_CACHE_ENTRIES
-                && !guard.contains_key(path)
+                && !guard.contains_key(&canon_auth)
                 && let Some(first_k) = guard.keys().next().cloned()
             {
                 guard.remove(&first_k);
             }
             guard.insert(
-                path.to_path_buf(),
+                canon_auth,
                 CachedHtpasswd {
                     mtime: meta.0,
                     len: meta.1,
@@ -506,6 +518,7 @@ impl EffectiveHtaccess {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         !self.has_legacy_acl
+            && !self.has_auth_type_basic
             && self.requires.is_empty()
             && self.auth_verifier.is_none()
             && self.headers.is_empty()
@@ -530,7 +543,13 @@ impl EffectiveHtaccess {
             .requires
             .iter()
             .any(|r| matches!(r, RequireRule::ValidUser));
-        if requires_valid_user && let Some(ref verifier) = self.auth_verifier {
+        if requires_valid_user || self.has_auth_type_basic {
+            let Some(ref verifier) = self.auth_verifier else {
+                return HtaccessOutcome::Reject {
+                    status: 500,
+                    www_authenticate: None,
+                };
+            };
             match verifier
                 .authenticate_authorization_header(req.authorization)
                 .await
@@ -880,21 +899,37 @@ fn expand_apache_test(
 ) -> String {
     match test {
         CondTest::Var(spec) => {
-            let mut out = spec.clone();
-            let pairs = [
-                ("%{REQUEST_URI}", cur_uri),
-                ("%{QUERY_STRING}", cur_query),
-                ("%{HTTP_HOST}", req.host.as_str()),
-                ("%{HTTP_USER_AGENT}", req.user_agent.as_str()),
-                ("%{HTTP_REFERER}", req.referer.as_str()),
-                ("%{REQUEST_FILENAME}", cur_uri),
-                ("%{HTTPS}", if req.is_https { "on" } else { "off" }),
-            ];
-            for (k, v) in pairs {
-                if out.contains(k) {
-                    out = out.replace(k, v);
+            let mut out = String::with_capacity(spec.len());
+            let mut rest = spec.as_str();
+            let https_str = if req.is_https { "on" } else { "off" };
+            while let Some(start) = rest.find("%{") {
+                if let Some(prefix) = rest.get(..start) {
+                    out.push_str(prefix);
+                }
+                let after_open = rest.get(start + 2..).unwrap_or("");
+                if let Some(end) = after_open.find('}') {
+                    let var_name = after_open.get(..end).unwrap_or("");
+                    let replacement = match var_name {
+                        "REQUEST_URI" | "REQUEST_FILENAME" => Some(cur_uri),
+                        "QUERY_STRING" => Some(cur_query),
+                        "HTTP_HOST" => Some(req.host.as_str()),
+                        "HTTP_USER_AGENT" => Some(req.user_agent.as_str()),
+                        "HTTP_REFERER" => Some(req.referer.as_str()),
+                        "HTTPS" => Some(https_str),
+                        _ => None,
+                    };
+                    if let Some(val) = replacement {
+                        out.push_str(val);
+                    } else if let Some(lit) = rest.get(start..start + 2 + end + 1) {
+                        out.push_str(lit);
+                    }
+                    rest = after_open.get(end + 1..).unwrap_or("");
+                } else {
+                    out.push_str("%{");
+                    rest = after_open;
                 }
             }
+            out.push_str(rest);
             out
         }
     }

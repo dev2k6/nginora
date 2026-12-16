@@ -463,12 +463,33 @@ impl SyslogTargetConfig {
             }
         }
         let body = message.get(..end).unwrap_or(&[]);
-        let remaining = MAX_SYSLOG_DATAGRAM_BYTES.saturating_sub(out.len());
-        for &b in body.iter().take(remaining) {
-            if matches!(b, b'\r' | b'\n' | b'\0') {
-                out.push(b' ');
+        let lossy = String::from_utf8_lossy(body);
+        let mut utf8_buf = [0_u8; 4];
+        for ch in lossy.chars() {
+            if ch.is_control() {
+                let escaped = match ch {
+                    '\r' => "\\r".to_owned(),
+                    '\n' => "\\n".to_owned(),
+                    '\t' => "\\t".to_owned(),
+                    _ => {
+                        let code = u32::from(ch);
+                        if code <= 0xff {
+                            format!("\\x{code:02x}")
+                        } else {
+                            format!("\\u{{{code:x}}}")
+                        }
+                    }
+                };
+                if out.len().saturating_add(escaped.len()) > MAX_SYSLOG_DATAGRAM_BYTES {
+                    break;
+                }
+                out.extend_from_slice(escaped.as_bytes());
             } else {
-                out.push(b);
+                let encoded = ch.encode_utf8(&mut utf8_buf);
+                if out.len().saturating_add(encoded.len()) > MAX_SYSLOG_DATAGRAM_BYTES {
+                    break;
+                }
+                out.extend_from_slice(encoded.as_bytes());
             }
         }
     }

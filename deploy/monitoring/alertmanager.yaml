@@ -58,7 +58,7 @@ inhibit_rules:
 receivers:
   - name: platform-default
     webhook_configs:
-      - url: "http://alert-relay.monitoring.svc.cluster.local:8080/hooks/platform-default"
+      - url: "https://alert-relay.monitoring.svc.cluster.local:8443/hooks/platform-default"
         send_resolved: true
 
   - name: sre-pager
@@ -73,10 +73,10 @@ receivers:
 
   - name: security-ops
     webhook_configs:
-      - url: "http://alert-relay.monitoring.svc.cluster.local:8080/hooks/security-ops"
+      - url: "https://alert-relay.monitoring.svc.cluster.local:8443/hooks/security-ops"
         send_resolved: true
 
   - name: platform-tls
     webhook_configs:
-      - url: "http://alert-relay.monitoring.svc.cluster.local:8080/hooks/platform-tls"
+      - url: "https://alert-relay.monitoring.svc.cluster.local:8443/hooks/platform-tls"
         send_resolved: true

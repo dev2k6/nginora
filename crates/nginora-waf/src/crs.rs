@@ -4,6 +4,7 @@
 //! inspection gate, and streaming multi-codec bounded decompressor (`gzip`, `deflate`, `br`, `zstd`).
 
 use std::borrow::Cow;
+use std::fs::File;
 use std::io::{self, Read};
 use std::path::Path;
 
@@ -12,10 +13,11 @@ use aho_corasick::{AhoCorasick, MatchKind};
 use flate2::read::{DeflateDecoder, MultiGzDecoder, ZlibDecoder};
 use nginora_config::{OnBodyLimit, WafConfig, WafMode, WafRuleset};
 use regex::Regex;
+use regex_syntax::hir::{Class, Hir, HirKind};
 use serde::{Deserialize, Serialize};
 
 use crate::WafError;
-use crate::mime::{BodyMimeKind, extract_body_tokens};
+use crate::mime::{BodyMimeKind, extract_body_tokens, looks_binary_bytes};
 
 /// Maximum inspectable body limit allowed by spec (`1 MiB`).
 pub const MAX_INSPECT_BODY_LIMIT_BYTES: usize = 1024 * 1024;
@@ -23,10 +25,12 @@ pub const MAX_INSPECT_BODY_LIMIT_BYTES: usize = 1024 * 1024;
 /// Maximum permitted decompression expansion ratio (`10:1`) to prevent zip-bomb DoS.
 pub const MAX_DECOMPRESSION_RATIO: usize = 10;
 
-/// Maximum inline SQL comment span (`/* ... */`) eligible for comment collapsing (`NGN-SEC-010`,
-/// `NGN-SEC-026`). Longer spans or spans crossing parameter/tag/quote delimiters are preserved
-/// verbatim so comments can never erase payloads across fields.
-const MAX_SQL_COMMENT_SCAN: usize = 64;
+/// Maximum external custom WAF ruleset file/payload size (`4 MiB`).
+const MAX_CUSTOM_RULESET_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum Zstd decompression window log2 size (`2^23 = 8 MiB`), covering all standard Zstd
+/// compression levels (`1..=19`) while rejecting `--long`/multi-hundred-MiB window-bomb frames.
+const MAX_ZSTD_WINDOW_LOG: u32 = 23;
 
 // ============================================================================
 // Severity, Categories, Targets & Rule Definitions
@@ -273,6 +277,7 @@ struct ProtocolFlags {
     rule_920170_idx: Option<usize>, // GET/HEAD with body (PL2, Error=4)
     rule_920270_idx: Option<usize>, // Invalid ASCII control chars (PL3, Warning=3)
     rule_920350_idx: Option<usize>, // Numeric IP Host header (PL3, Notice=2)
+    rule_920450_idx: Option<usize>, // JSON/XML nesting depth limit exceeded (PL3, Warning=3)
 }
 
 /// Immutable precompiled OWASP CRS engine combining a single SIMD `AhoCorasick` automaton with
@@ -386,6 +391,7 @@ impl CrsRuleSet {
             rule_920170_idx: reg_proto(920_170, 2, CrsSeverity::Error),
             rule_920270_idx: reg_proto(920_270, 3, CrsSeverity::Warning),
             rule_920350_idx: reg_proto(920_350, 3, CrsSeverity::Notice),
+            rule_920450_idx: reg_proto(920_450, 3, CrsSeverity::Warning),
         };
 
         let mut all_specs = builtin_crs_specs();
@@ -552,6 +558,20 @@ impl CrsRuleSet {
             && !body_bytes.is_empty()
         {
             let parsed = extract_body_tokens(body_bytes, content_type);
+            if parsed.depth_exceeded
+                && let Some(dense_idx) = self.protocol.rule_920450_idx
+            {
+                let score = CrsSeverity::Warning.score();
+                state.total_score = state.total_score.saturating_add(score);
+                state.matches.push(RuleMatch {
+                    rule_id: 920_450,
+                    dense_index: dense_idx,
+                    category: RuleCategory::Protocol,
+                    severity: CrsSeverity::Warning,
+                    score,
+                    matched_surface: "body",
+                });
+            }
             match parsed.mime_kind {
                 BodyMimeKind::Json
                 | BodyMimeKind::FormUrlEncoded
@@ -602,20 +622,23 @@ impl CrsRuleSet {
                     }
                 }
                 BodyMimeKind::PlainText => {
-                    let body_cow = String::from_utf8_lossy(body_bytes);
-                    self.scan_surface(&body_cow, RuleTargets::BODY, "body", true, &mut state);
-                    if body_cow.contains("\\u")
-                        || body_cow.contains("\\U")
-                        || body_cow.contains("\\/")
-                    {
-                        let json_decoded = decode_json_escapes(&body_cow);
-                        self.scan_surface(
-                            json_decoded.as_ref(),
-                            RuleTargets::BODY,
-                            "body",
-                            false,
-                            &mut state,
-                        );
+                    let missing_or_empty_ct = content_type.is_none_or(|s| s.trim().is_empty());
+                    if !(missing_or_empty_ct && looks_binary_bytes(body_bytes)) {
+                        let body_cow = String::from_utf8_lossy(body_bytes);
+                        self.scan_surface(&body_cow, RuleTargets::BODY, "body", true, &mut state);
+                        if body_cow.contains("\\u")
+                            || body_cow.contains("\\U")
+                            || body_cow.contains("\\/")
+                        {
+                            let json_decoded = decode_json_escapes(&body_cow);
+                            self.scan_surface(
+                                json_decoded.as_ref(),
+                                RuleTargets::BODY,
+                                "body",
+                                false,
+                                &mut state,
+                            );
+                        }
                     }
                 }
             }
@@ -1032,9 +1055,7 @@ fn normalize_payload_internal(
                 if let Some(close_pos) = cached_close_pos {
                     let comment_len = close_pos.saturating_sub(c_start);
                     let comment_body = bytes.get(c_start..close_pos).unwrap_or(&[]);
-                    if comment_len <= MAX_SQL_COMMENT_SCAN
-                        && !comment_body.iter().copied().any(is_comment_span_breaker)
-                    {
+                    if !comment_body.iter().copied().any(is_comment_span_breaker) {
                         let after_close = close_pos.saturating_add(2);
                         let prev_alpha = out.as_bytes().last().is_some_and(u8::is_ascii_alphabetic);
                         let next_alpha =
@@ -1100,10 +1121,7 @@ fn normalize_payload_internal(
 
 #[inline]
 const fn is_comment_span_breaker(b: u8) -> bool {
-    matches!(
-        b,
-        b'&' | b'=' | b'\'' | b'"' | b'\n' | b'\r' | b'<' | b'>' | b';' | b'{' | b'}'
-    )
+    b == b'&'
 }
 
 #[inline]
@@ -1802,7 +1820,10 @@ pub fn decompress_bounded_stream(
             input_was_truncated,
         )
     } else if enc.eq_ignore_ascii_case("zstd") {
-        let decoder = zstd::stream::read::Decoder::new(compressed).map_err(|_| 400_u16)?;
+        let mut decoder = zstd::stream::read::Decoder::new(compressed).map_err(|_| 400_u16)?;
+        decoder
+            .window_log_max(MAX_ZSTD_WINDOW_LOG)
+            .map_err(|_| 400_u16)?;
         read_bounded_decoder(
             decoder,
             limit,
@@ -1939,12 +1960,12 @@ fn is_strictly_bodyless_method(method: &str) -> bool {
 fn is_inspectable_mime(content_type: Option<&str>, ruleset: &WafRuleset) -> bool {
     let is_strict = matches!(ruleset, WafRuleset::CrsStrict);
     let Some(raw_ct) = content_type else {
-        return is_strict;
+        return true;
     };
 
     let base_mime = raw_ct.split(';').next().unwrap_or(raw_ct).trim();
     if base_mime.is_empty() {
-        return is_strict;
+        return true;
     }
 
     // Explicit pure-binary media / RPC payloads skipped for zero-copy streaming
@@ -2518,12 +2539,39 @@ enum YamlTargets {
 
 /// Loads and parses an external YAML, JSON, or ModSecurity `SecRule` custom ruleset file.
 pub fn load_custom_ruleset_file(path: &Path) -> Result<LoadedCustomRuleset, WafError> {
-    let content = std::fs::read_to_string(path).map_err(|e| {
+    let file = File::open(path).map_err(|e| {
         WafError::Compilation(format!(
             "failed to read custom WAF ruleset '{}': {e}",
             path.display()
         ))
     })?;
+    if let Ok(meta) = file.metadata()
+        && meta.len() > MAX_CUSTOM_RULESET_BYTES as u64
+    {
+        return Err(WafError::Compilation(format!(
+            "custom WAF ruleset '{}' exceeds maximum size of {} bytes",
+            path.display(),
+            MAX_CUSTOM_RULESET_BYTES
+        )));
+    }
+
+    let mut content = String::new();
+    let read_cap = (MAX_CUSTOM_RULESET_BYTES as u64).saturating_add(1);
+    file.take(read_cap)
+        .read_to_string(&mut content)
+        .map_err(|e| {
+            WafError::Compilation(format!(
+                "failed to read custom WAF ruleset '{}': {e}",
+                path.display()
+            ))
+        })?;
+    if content.len() > MAX_CUSTOM_RULESET_BYTES {
+        return Err(WafError::Compilation(format!(
+            "custom WAF ruleset '{}' exceeds maximum size of {} bytes",
+            path.display(),
+            MAX_CUSTOM_RULESET_BYTES
+        )));
+    }
 
     let ext = path
         .extension()
@@ -2544,6 +2592,13 @@ pub fn parse_custom_ruleset(
     content: &str,
     format: CustomRulesetFormat,
 ) -> Result<LoadedCustomRuleset, WafError> {
+    if content.len() > MAX_CUSTOM_RULESET_BYTES {
+        return Err(WafError::Compilation(format!(
+            "custom WAF ruleset payload exceeds maximum size of {} bytes",
+            MAX_CUSTOM_RULESET_BYTES
+        )));
+    }
+
     let resolved = match format {
         CustomRulesetFormat::Auto => detect_ruleset_format(content),
         other => other,
@@ -2556,6 +2611,7 @@ pub fn parse_custom_ruleset(
             convert_ruleset_doc(doc)
         }
         CustomRulesetFormat::Yaml | CustomRulesetFormat::Auto => {
+            validate_yaml_no_aliases(content)?;
             let doc: RulesetDoc = serde_yaml::from_str(content)
                 .map_err(|e| WafError::Compilation(format!("invalid YAML WAF ruleset: {e}")))?;
             convert_ruleset_doc(doc)
@@ -2568,6 +2624,135 @@ pub fn parse_custom_ruleset(
             })
         }
     }
+}
+
+fn validate_yaml_no_aliases(content: &str) -> Result<(), WafError> {
+    let mut block_scalar_min_indent: Option<usize> = None;
+
+    for line in content.lines() {
+        let indent = line.bytes().take_while(|&b| b == b' ').count();
+        let trimmed = line.trim();
+        if let Some(min_ind) = block_scalar_min_indent {
+            if trimmed.is_empty() || indent >= min_ind {
+                continue;
+            }
+            block_scalar_min_indent = None;
+        }
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+
+        let bytes = line.as_bytes();
+        let mut in_single = false;
+        let mut in_double = false;
+        let mut escaped = false;
+        let mut expect_node_start = true;
+        let mut saw_delim_for_block = false;
+        let mut idx = 0_usize;
+
+        while let Some(&b) = bytes.get(idx) {
+            if in_single {
+                if b == b'\'' {
+                    if bytes.get(idx.saturating_add(1)) == Some(&b'\'') {
+                        idx = idx.saturating_add(2);
+                        continue;
+                    }
+                    in_single = false;
+                }
+                idx = idx.saturating_add(1);
+                continue;
+            }
+            if in_double {
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == b'"' {
+                    in_double = false;
+                }
+                idx = idx.saturating_add(1);
+                continue;
+            }
+
+            if b == b'\'' {
+                in_single = true;
+                expect_node_start = false;
+                idx = idx.saturating_add(1);
+                continue;
+            }
+            if b == b'"' {
+                in_double = true;
+                expect_node_start = false;
+                idx = idx.saturating_add(1);
+                continue;
+            }
+            if b == b'#'
+                && (idx == 0
+                    || bytes
+                        .get(idx.saturating_sub(1))
+                        .is_some_and(|&prev| matches!(prev, b' ' | b'\t')))
+            {
+                break;
+            }
+
+            if matches!(b, b' ' | b'\t') {
+                idx = idx.saturating_add(1);
+                continue;
+            }
+
+            if expect_node_start {
+                if matches!(b, b'&' | b'*') {
+                    let next = bytes.get(idx.saturating_add(1)).copied();
+                    if !matches!(next, None | Some(b' ' | b'\t' | b',' | b']' | b'}' | b':')) {
+                        return Err(WafError::Compilation(
+                            "YAML anchors and aliases are prohibited in custom WAF rulesets"
+                                .to_owned(),
+                        ));
+                    }
+                }
+                if bytes.get(idx..idx.saturating_add(2)) == Some(b"<<".as_slice()) {
+                    let mut after = idx.saturating_add(2);
+                    while matches!(bytes.get(after), Some(b' ' | b'\t')) {
+                        after = after.saturating_add(1);
+                    }
+                    if bytes.get(after) == Some(&b':') {
+                        return Err(WafError::Compilation(
+                            "YAML merge keys are prohibited in custom WAF rulesets".to_owned(),
+                        ));
+                    }
+                }
+                if saw_delim_for_block && matches!(b, b'|' | b'>') {
+                    let rest = line.get(idx.saturating_add(1)..).unwrap_or("").trim();
+                    let rest_no_comment = rest.split('#').next().unwrap_or("").trim();
+                    if rest_no_comment
+                        .bytes()
+                        .all(|c| matches!(c, b'+' | b'-' | b'0'..=b'9'))
+                    {
+                        block_scalar_min_indent = Some(indent.saturating_add(1));
+                        break;
+                    }
+                }
+            }
+
+            let next_ws_or_eol = matches!(
+                bytes.get(idx.saturating_add(1)).copied(),
+                None | Some(b' ' | b'\t' | b'\r' | b'\n')
+            );
+            if matches!(b, b'[' | b'{' | b',') {
+                expect_node_start = true;
+                saw_delim_for_block = false;
+            } else if matches!(b, b':' | b'-') && next_ws_or_eol {
+                expect_node_start = true;
+                saw_delim_for_block = true;
+            } else {
+                expect_node_start = false;
+                saw_delim_for_block = false;
+            }
+            idx = idx.saturating_add(1);
+        }
+    }
+
+    Ok(())
 }
 
 fn detect_ruleset_format(content: &str) -> CustomRulesetFormat {
@@ -3052,318 +3237,221 @@ fn compile_modsec_operator(op: &str, _rule_id: u32) -> Result<(Vec<String>, Stri
     Ok((anchors, pat))
 }
 
-/// Extracts literal Aho-Corasick pre-filter anchor(s) from a linear-time regex pattern.
+/// Extracts literal Aho-Corasick pre-filter anchor(s) from a linear-time regex pattern using
+/// `regex_syntax`'s HIR so quantified/optional groups and inline flags are handled soundly.
 #[must_use]
 pub fn extract_regex_anchors(pattern: &str) -> Vec<String> {
-    let stripped = strip_leading_inline_flags(pattern);
-    if let Some(branches) = split_top_level_alternation(stripped)
-        && branches.len() > 1
-    {
-        let mut branch_anchors = Vec::new();
-        for branch in branches {
-            if let Some(best) = longest_literal_run(branch) {
-                branch_anchors.push(best);
+    let Ok(hir) = regex_syntax::ParserBuilder::new().build().parse(pattern) else {
+        return Vec::new();
+    };
+    let (_, Some(anchors)) = extract_hir_anchors(&hir, 0) else {
+        return Vec::new();
+    };
+    anchors
+}
+
+const MAX_REGEX_HIR_DEPTH: usize = 64;
+const MAX_REGEX_ALT_ANCHORS: usize = 32;
+
+/// Returns `(exact_literal_if_fixed, mandatory_anchor_set)` for `hir`.
+///
+/// - `exact_literal_if_fixed == Some(s)` means EVERY match of `hir` is identically `s`
+///   (case-insensitive ASCII), so adjacent exact runs in a `Concat` can be concatenated safely.
+/// - `mandatory_anchor_set == Some(set)` means EVERY match of `hir` contains at least one
+///   non-empty substring from `set`.
+fn extract_hir_anchors(hir: &Hir, depth: usize) -> (Option<String>, Option<Vec<String>>) {
+    if depth > MAX_REGEX_HIR_DEPTH {
+        return (None, None);
+    }
+
+    match hir.kind() {
+        HirKind::Empty | HirKind::Look(_) => (Some(String::new()), None),
+        HirKind::Literal(lit) => {
+            let Ok(text) = std::str::from_utf8(&lit.0) else {
+                return (None, None);
+            };
+            if text.is_empty() {
+                return (Some(String::new()), None);
+            }
+            let lowered = text.to_ascii_lowercase();
+            (Some(lowered.clone()), Some(vec![lowered]))
+        }
+        HirKind::Class(cls) => {
+            if let Some(ch) = single_ascii_class_char(cls) {
+                let s = ch.to_string();
+                (Some(s.clone()), Some(vec![s]))
             } else {
-                // One alternation branch has no guaranteed literal -> cannot pre-filter all
-                // branches via Aho-Corasick safely; fall back to anchorless evaluation.
-                return Vec::new();
+                (None, None)
             }
         }
-        return branch_anchors;
-    }
-
-    match longest_literal_run(stripped) {
-        Some(best) => vec![best],
-        None => Vec::new(),
-    }
-}
-
-fn strip_leading_inline_flags(mut pat: &str) -> &str {
-    while let Some(rest) = pat.strip_prefix("(?") {
-        let Some(end) = rest.find(')') else {
-            break;
-        };
-        let flags = rest.get(..end).unwrap_or("");
-        if flags
-            .bytes()
-            .all(|b| matches!(b, b'i' | b'm' | b's' | b'x' | b'U' | b'-'))
-        {
-            pat = rest.get(end.saturating_add(1)..).unwrap_or("");
-        } else {
-            break;
-        }
-    }
-    pat
-}
-
-fn split_top_level_alternation(pat: &str) -> Option<Vec<&str>> {
-    let bytes = pat.as_bytes();
-    let mut branches = Vec::new();
-    let mut start = 0_usize;
-    let mut paren_depth = 0_usize;
-    let mut in_class = false;
-    let mut escaped = false;
-
-    for (idx, &b) in bytes.iter().enumerate() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if b == b'\\' {
-            escaped = true;
-            continue;
-        }
-        if in_class {
-            if b == b']' {
-                in_class = false;
+        HirKind::Capture(cap) => extract_hir_anchors(&cap.sub, depth.saturating_add(1)),
+        HirKind::Repetition(rep) => {
+            if rep.min == 0 {
+                return (None, None);
             }
-            continue;
-        }
-        match b {
-            b'[' => in_class = true,
-            b'(' => paren_depth = paren_depth.saturating_add(1),
-            b')' => paren_depth = paren_depth.saturating_sub(1),
-            b'|' if paren_depth == 0 => {
-                branches.push(pat.get(start..idx).unwrap_or(""));
-                start = idx.saturating_add(1);
+            let (sub_exact, sub_anchors) = extract_hir_anchors(&rep.sub, depth.saturating_add(1));
+            if rep.min == 1 && rep.max == Some(1) {
+                return (sub_exact, sub_anchors);
             }
-            _ => {}
+            if let Some(ref ex) = sub_exact
+                && !ex.is_empty()
+            {
+                let repeat_count = usize::try_from(rep.min).unwrap_or(1).min(8);
+                let repeated = ex.repeat(repeat_count);
+                let exact = (rep.max == Some(rep.min) && rep.min <= 8).then(|| repeated.clone());
+                return (exact, Some(vec![repeated]));
+            }
+            (None, sub_anchors)
         }
-    }
-    if start > 0 {
-        branches.push(pat.get(start..).unwrap_or(""));
-        Some(branches)
-    } else {
-        None
-    }
-}
+        HirKind::Concat(parts) => {
+            let mut all_exact = Some(String::new());
+            let mut run = String::new();
+            let mut candidates: Vec<Vec<String>> = Vec::new();
 
-fn longest_literal_run(pat: &str) -> Option<String> {
-    let bytes = pat.as_bytes();
-    let mut i = 0_usize;
-    let mut paren_depth = 0_usize;
-    let mut alt_at_depth = false;
-    let mut best = String::new();
-    let mut current = String::new();
-
-    while let Some(&b) = bytes.get(i) {
-        if b == b'[' {
-            commit_run(&mut best, &mut current);
-            i = skip_char_class(bytes, i);
-            continue;
-        }
-        if b == b'(' {
-            commit_run(&mut best, &mut current);
-            paren_depth = paren_depth.saturating_add(1);
-            // Skip `(?:`, `(?i)`, etc. prefix bytes without treating them as literals.
-            if bytes.get(i.saturating_add(1)) == Some(&b'?') {
-                if bytes.get(i.saturating_add(2)) == Some(&b':') {
-                    i = i.saturating_add(3);
-                    continue;
+            for part in parts {
+                let (p_exact, p_anchors) = extract_hir_anchors(part, depth.saturating_add(1));
+                if let Some(ex) = p_exact {
+                    run.push_str(&ex);
+                    if let Some(ref mut ae) = all_exact {
+                        ae.push_str(&ex);
+                    }
+                } else {
+                    if !run.is_empty() {
+                        candidates.push(vec![std::mem::take(&mut run)]);
+                    } else {
+                        run.clear();
+                    }
+                    all_exact = None;
                 }
-                if let Some(rel_close) = bytes
-                    .get(i..)
-                    .and_then(|s| s.iter().position(|&c| c == b')'))
+                if let Some(pa) = p_anchors
+                    && !pa.is_empty()
                 {
-                    let inner = pat.get(i + 2..i + rel_close).unwrap_or("");
-                    if inner
-                        .bytes()
-                        .all(|c| matches!(c, b'i' | b'm' | b's' | b'x' | b'U' | b'-'))
-                    {
-                        paren_depth = paren_depth.saturating_sub(1);
-                        i = i.saturating_add(rel_close).saturating_add(1);
-                        continue;
+                    candidates.push(pa);
+                }
+            }
+            if !run.is_empty() {
+                candidates.push(vec![run]);
+            }
+
+            let best = select_best_anchor_set(candidates);
+            (all_exact, best)
+        }
+        HirKind::Alternation(branches) => {
+            if branches.is_empty() {
+                return (None, None);
+            }
+            if branches.len() == 1
+                && let Some(only) = branches.first()
+            {
+                return extract_hir_anchors(only, depth.saturating_add(1));
+            }
+            let mut merged: Vec<String> = Vec::new();
+            for branch in branches {
+                let (_, Some(branch_anchors)) =
+                    extract_hir_anchors(branch, depth.saturating_add(1))
+                else {
+                    return (None, None);
+                };
+                for anchor in branch_anchors {
+                    if !anchor.is_empty() && !merged.contains(&anchor) {
+                        merged.push(anchor);
+                        if merged.len() > MAX_REGEX_ALT_ANCHORS {
+                            return (None, None);
+                        }
                     }
                 }
             }
-            i = i.saturating_add(1);
-            continue;
-        }
-        if b == b')' {
-            commit_run(&mut best, &mut current);
-            paren_depth = paren_depth.saturating_sub(1);
-            if paren_depth == 0 {
-                alt_at_depth = false;
-            }
-            i = i.saturating_add(1);
-            continue;
-        }
-        if b == b'|' {
-            commit_run(&mut best, &mut current);
-            alt_at_depth = true;
-            i = i.saturating_add(1);
-            continue;
-        }
-        if matches!(b, b'^' | b'$' | b'.') {
-            commit_run(&mut best, &mut current);
-            i = i.saturating_add(1);
-            continue;
-        }
-        if matches!(b, b'*' | b'?') {
-            // Previous literal char was optional: drop it!
-            let _ = current.pop();
-            commit_run(&mut best, &mut current);
-            i = i.saturating_add(1);
-            continue;
-        }
-        if b == b'+' {
-            // Previous literal char occurs >= 1 times, but subsequent chars break the run.
-            commit_run(&mut best, &mut current);
-            i = i.saturating_add(1);
-            continue;
-        }
-        if b == b'{' {
-            let allows_zero = bytes.get(i.saturating_add(1)).is_some_and(|&c| c == b'0');
-            if allows_zero {
-                let _ = current.pop();
-            }
-            commit_run(&mut best, &mut current);
-            if let Some(rel_close) = bytes
-                .get(i..)
-                .and_then(|s| s.iter().position(|&c| c == b'}'))
-            {
-                i = i.saturating_add(rel_close).saturating_add(1);
+            if merged.is_empty() {
+                (None, None)
             } else {
-                i = i.saturating_add(1);
+                (None, Some(merged))
             }
-            continue;
         }
+    }
+}
 
-        if alt_at_depth && paren_depth > 0 {
-            i = i.saturating_add(1);
-            continue;
-        }
-
-        if b == b'\\' {
-            if let Some(&esc) = bytes.get(i.saturating_add(1))
-                && matches!(
-                    esc,
-                    b'.' | b'/'
-                        | b'-'
-                        | b'+'
-                        | b'?'
-                        | b'('
-                        | b')'
-                        | b'['
-                        | b']'
-                        | b'{'
-                        | b'}'
-                        | b'|'
-                        | b'\\'
-                        | b'*'
-                        | b'^'
-                        | b'$'
-                        | b':'
-                        | b'='
-                        | b'\''
-                        | b'"'
-                )
+fn single_ascii_class_char(cls: &Class) -> Option<char> {
+    match cls {
+        Class::Unicode(unicode) => {
+            let ranges = unicode.ranges();
+            if ranges.len() == 1
+                && let Some(r) = ranges.first()
+                && r.start() == r.end()
+                && r.start().is_ascii()
             {
-                current.push(char::from(esc));
-                i = i.saturating_add(2);
-                continue;
+                return Some(r.start().to_ascii_lowercase());
             }
-            commit_run(&mut best, &mut current);
-            i = i.saturating_add(2);
-            continue;
-        }
-
-        if paren_depth > 0 && is_group_with_alternation(bytes, i, paren_depth) {
-            commit_run(&mut best, &mut current);
-            i = i.saturating_add(1);
-            continue;
-        }
-
-        if let Some(rest) = pat.get(i..)
-            && let Some(ch) = rest.chars().next()
-        {
-            current.push(ch);
-            i = i.saturating_add(ch.len_utf8());
-        } else {
-            break;
-        }
-    }
-
-    commit_run(&mut best, &mut current);
-    if best.len() >= 2 || (best.len() == 1 && !best.starts_with('/')) {
-        Some(best)
-    } else {
-        None
-    }
-}
-
-fn commit_run(best: &mut String, current: &mut String) {
-    if current.len() > best.len() {
-        *best = std::mem::take(current);
-    } else {
-        current.clear();
-    }
-}
-
-fn skip_char_class(bytes: &[u8], mut i: usize) -> usize {
-    i = i.saturating_add(1);
-    if bytes.get(i) == Some(&b'^') {
-        i = i.saturating_add(1);
-    }
-    if bytes.get(i) == Some(&b']') {
-        i = i.saturating_add(1);
-    }
-    let mut escaped = false;
-    while let Some(&b) = bytes.get(i) {
-        if escaped {
-            escaped = false;
-            i = i.saturating_add(1);
-            continue;
-        }
-        if b == b'\\' {
-            escaped = true;
-            i = i.saturating_add(1);
-            continue;
-        }
-        i = i.saturating_add(1);
-        if b == b']' {
-            break;
-        }
-    }
-    i
-}
-
-fn is_group_with_alternation(bytes: &[u8], pos: usize, target_depth: usize) -> bool {
-    let mut depth = target_depth;
-    let mut idx = pos;
-    let mut escaped = false;
-    let mut in_class = false;
-    while let Some(&b) = bytes.get(idx) {
-        if escaped {
-            escaped = false;
-            idx = idx.saturating_add(1);
-            continue;
-        }
-        if b == b'\\' {
-            escaped = true;
-            idx = idx.saturating_add(1);
-            continue;
-        }
-        if in_class {
-            if b == b']' {
-                in_class = false;
+            if ranges.len() == 2
+                && let (Some(r1), Some(r2)) = (ranges.first(), ranges.get(1))
+                && r1.start() == r1.end()
+                && r2.start() == r2.end()
+                && r1.start().is_ascii_alphabetic()
+                && r2.start().is_ascii_alphabetic()
+                && r1.start().eq_ignore_ascii_case(&r2.start())
+            {
+                return Some(r1.start().to_ascii_lowercase());
             }
-            idx = idx.saturating_add(1);
+            None
+        }
+        Class::Bytes(bytes) => {
+            let ranges = bytes.ranges();
+            if ranges.len() == 1
+                && let Some(r) = ranges.first()
+                && r.start() == r.end()
+                && r.start().is_ascii()
+            {
+                return Some(char::from(r.start()).to_ascii_lowercase());
+            }
+            if ranges.len() == 2
+                && let (Some(r1), Some(r2)) = (ranges.first(), ranges.get(1))
+                && r1.start() == r1.end()
+                && r2.start() == r2.end()
+                && r1.start().is_ascii_alphabetic()
+                && r2.start().is_ascii_alphabetic()
+                && r1.start().eq_ignore_ascii_case(&r2.start())
+            {
+                return Some(char::from(r1.start()).to_ascii_lowercase());
+            }
+            None
+        }
+    }
+}
+
+fn select_best_anchor_set(candidates: Vec<Vec<String>>) -> Option<Vec<String>> {
+    let mut best: Option<(usize, usize, Vec<String>)> = None;
+
+    for mut cand in candidates {
+        cand.retain(|s| !s.is_empty());
+        if cand.is_empty() {
             continue;
         }
-        match b {
-            b'[' => in_class = true,
-            b'(' => depth = depth.saturating_add(1),
-            b')' => {
-                if depth == target_depth {
-                    return false;
+        let min_len = cand.iter().map(String::len).min().unwrap_or(0);
+        let single_char_slash = cand.len() == 1 && cand.first().is_some_and(|s| s == "/");
+        if min_len == 0 || single_char_slash {
+            continue;
+        }
+        let is_better = match best {
+            None => true,
+            Some((best_min_len, best_count, _)) => {
+                // Prefer fewer branches (single anchor > multi-branch) and longer min literal length,
+                // prioritizing multi-char anchors (len >= 2) over single-char anchors.
+                let cand_multi = min_len >= 2;
+                let best_multi = best_min_len >= 2;
+                if cand_multi != best_multi {
+                    cand_multi
+                } else if cand.len() != best_count && (cand.len() == 1 || best_count == 1) {
+                    cand.len() < best_count
+                } else if min_len != best_min_len {
+                    min_len > best_min_len
+                } else {
+                    cand.len() < best_count
                 }
-                depth = depth.saturating_sub(1);
             }
-            b'|' if depth == target_depth => return true,
-            _ => {}
+        };
+        if is_better {
+            best = Some((min_len, cand.len(), cand));
         }
-        idx = idx.saturating_add(1);
     }
-    false
+
+    best.map(|(_, _, anchors)| anchors)
 }

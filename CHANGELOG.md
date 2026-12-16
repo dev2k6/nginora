@@ -10,18 +10,44 @@ as defined in [docs/BUILD_AND_RELEASE.md](docs/BUILD_AND_RELEASE.md#9-versioning
 
 ## [Unreleased]
 
+### Planned
+- 24-hour continuous soak (B6) and 4-hour nightly LibFuzzer release qualification toward `v1.0.0` GA.
+
+---
+
+## [0.1.4] - 2026-12-16
+
+### Added
+- **React 19 SSR Admin Control Plane Dashboard (`/dashboard`)**: Rewrote the embedded `/dashboard` SRE UI using React 19, Vite, and Tailwind CSS v4 with pre-rendered SSR HTML + single-file IIFE `/dashboard/app.js` embedded via `include_str!` (zero runtime Node.js required for `cargo build`), strict `script-src 'self'` CSP, memory-only Bearer token lifecycle, and live telemetry, upstream weight/state controls, WAF ban management, cache purge, and ACME cert status.
+- **CI Frontend & Drift Gate**: Added Node 22 + `pnpm --frozen-lockfile --ignore-scripts`, `tsc --noEmit`, Vite bundle build, `node --check`, and `git diff --exit-code` embedded asset drift verification to `.github/workflows/ci.yml` and `.github/workflows/release.yml`.
+
+### Security
+- **75/75 Security Audit Remediations (`NGN-AUDIT-001`..`075`)**: Hardened proxy chunked/early-body WAF buffering and `Upgrade` handling, router/FastCGI `X-Accel-Redirect` and path traversal checks, WAF CRS anchors & bounded Zstd decompression & TLS-pinned Redis RESP2 (`rediss://`), ACME SSRF/DNS pinning and exclusive `acme-tls/1` ALPN, Admin API mTLS OU enforcement, `AuthFailureLimiter` `429` protection, `ClusterReplayCache` nonce verification, `SecretString` rehydration/redaction, telemetry log control-character escaping, and CLI root fail-closed policy + `0700` `upgrade_sock` directory handling.
+- **Dashboard & Packaging Hardening**: Paused background dashboard polling on `401`/`429` or open Auth modal to prevent `AuthFailureLimiter` self-lockout, added `10s` `AbortController` fetch timeouts and single-flight/stale-response guards, permitted top-level `GET /dashboard` navigation under `Sec-Fetch-Site: cross-site` (`navigate`/`document` only), pinned exact `dashboard-ui` dependencies, added `.dockerignore`, and stripped `node_modules`/`dist`/`.DS_Store` from release tarballs.
+
+---
+
+## [0.1.2] - 2026-12-16
+
+### Added
+- **Nginx & Apache HTTP Compatibility**: Added `satisfy any | all;`, async `limit_rate` / `limit_rate_after`, `valid_referers` + `$invalid_referer`, pure-Rust `ssi` / `ssi_types` / `ssi_silent_errors`, opt-in `.htaccess` / `allow_override` (bounded mtime cache + `.ht*` `403`), hardened WebDAV core (`dav_methods PUT DELETE MKCOL COPY MOVE`, `create_full_put_path`, `dav_access`), and `add_trailer` (HTTP/2 trailing `HEADERS` frames + `Trailer:` header declaration), validated by E2E and `nginx 1.31.8` differential tests.
+- **Wave 1 & 2 Enterprise Capabilities**: Added L4 TCP/UDP `stream {}` proxying (`ssl_preread`), HTTP/3 QUIC (`quinn` + `rustls`), L1+L2 disk caching, native edge auth (`auth_basic*`, `auth_jwt*`, `auth_apikey*`, `auth_hmac*`), `wasm_filter`, GeoIP `.mmdb`, Redis RESP2 GCRA, AWS Route53 SigV4 DNS-01 ACME, `syslog:` / reopenable `error_log` / OTLP gRPC `:4317`, `cluster {}` sync, and `nginora top`.
+
+### Changed
+- Bumped workspace MSRV to Rust `1.88` (Edition `2024`).
+
+---
+
+## [0.1.1] - 2026-12-14
+
 ### Added
 - Passive TLS client fingerprinting: JA3 and JA4 computed from the raw `ClientHello` by a pre-TLS hook on every TLS listener (OpenSSL and rustls backends), exposed as `$ssl_ja3`, `$ssl_ja3_string`, `$ssl_ja4`, `$ssl_ja4_r` and as `ja3`/`ja4` in the JSON access log. Usable in `map`, `if`, `proxy_set_header`, `log_format` and `limit_req_zone` keys.
 - `tls_client_hello` fuzz target and a Wireshark-verified regression corpus of real `ClientHello`s (`crates/nginora-waf/tests/fixtures/client_hello/`).
+- Wire-level HAProxy PROXY protocol v1/v2 parsing on HTTP, HTTPS, and UDS listeners.
 
 ### Fixed
-- Workspace manifests no longer fail to load on recent Cargo (`default-features = false` on `nginora-proxy`/`nginora-admin` members could not override the workspace dependency's implicit defaults).
-
-### Planned
-- Phase 4 L4 TCP/TLS `stream {}` proxying with SNI passthrough and `PROXY protocol` v1/v2.
-- Native `auth_basic` / `auth_basic_user_file` htpasswd verification (currently rejected fail-closed `NGN-E0199` in `0.1.0`).
-- Optional external MaxMind `.mmdb` GeoIP/ASN reader and distributed Redis wire client (`NGN-SEC-065`).
-- 24-hour continuous soak (B6) and 4-hour nightly LibFuzzer release qualification toward `v1.0.0` GA.
+- Fixed Tier-2 `SCM_RIGHTS` upgrade `BootstrapService` -> `ReadyAwareListeningService` dependency ordering on non-`reuseport` listeners and hardened admin UDS/metrics handoff.
+- Workspace manifests no longer fail to load on recent Cargo (`default-features = false` on `nginora-proxy`/`nginora-admin` members).
 
 ---
 

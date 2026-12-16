@@ -666,3 +666,149 @@ pub fn parse_proxy_pass_target(target: &str) -> Result<ParsedProxyPass<'_>, Stri
         })
     }
 }
+
+fn forbidden_outbound_v4_reason(v4: Ipv4Addr) -> Option<&'static str> {
+    let [oct0, oct1, _, _] = v4.octets();
+    if oct0 == 0 {
+        return Some("unspecified IPv4 address (0.0.0.0/8) is forbidden");
+    }
+    if v4.is_link_local() {
+        return Some("link-local/metadata IPv4 address (169.254.0.0/16) is forbidden");
+    }
+    if v4.is_private() {
+        return Some("non-loopback private IPv4 address is forbidden");
+    }
+    if oct0 == 100 && (oct1 & 0xC0) == 64 {
+        return Some("CGNAT private IPv4 address (100.64.0.0/10) is forbidden");
+    }
+    if v4.is_multicast() || v4.is_broadcast() {
+        return Some("multicast/broadcast IPv4 address is forbidden");
+    }
+    None
+}
+
+fn forbidden_outbound_v6_reason(v6: Ipv6Addr) -> Option<&'static str> {
+    if v6.is_unspecified() {
+        return Some("unspecified IPv6 address (::) is forbidden");
+    }
+    if v6.to_ipv4_mapped().is_some() {
+        return Some("IPv4-mapped IPv6 address is forbidden");
+    }
+    let [s0, ..] = v6.segments();
+    if (s0 & 0xFFC0) == 0xFE80 {
+        return Some("link-local/metadata IPv6 address (fe80::/10) is forbidden");
+    }
+    if (s0 & 0xFE00) == 0xFC00 {
+        return Some("non-loopback unique-local IPv6 address (fc00::/7) is forbidden");
+    }
+    if v6.is_multicast() {
+        return Some("multicast IPv6 address is forbidden");
+    }
+    None
+}
+
+/// Validates an outbound control-plane HTTPS URL (`acme.directory`, `auth_jwt_jwks_uri`).
+///
+/// Enforces `https://` for non-loopback targets, permits `http://` ONLY for literal loopback
+/// (`127.0.0.1`, `[::1]`, or `localhost`) when `allow_loopback_http` is `true`, and blocks
+/// metadata (`169.254.0.0/16`, `fe80::/10`), unspecified (`0.0.0.0/8`, `::`), and non-loopback
+/// private IP literals.
+pub(crate) fn validate_outbound_https_url(
+    raw: &str,
+    field: &str,
+    allow_loopback_http: bool,
+) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() != raw.len()
+        || trimmed
+            .bytes()
+            .any(|b| b <= 0x20 || b >= 0x7F || matches!(b, b'\\' | b';' | b'"' | b'\''))
+    {
+        return Err(format!(
+            "invalid {field} '{raw}': contains forbidden whitespace or control characters"
+        ));
+    }
+
+    let (is_http, after_scheme) = if let Some(rest) = trimmed.strip_prefix("https://") {
+        (false, rest)
+    } else if let Some(rest) = trimmed.strip_prefix("http://") {
+        (true, rest)
+    } else {
+        return Err(format!("invalid {field} '{raw}': expected 'https://' URL"));
+    };
+
+    let authority = after_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default();
+    if authority.is_empty() || authority.contains('@') {
+        return Err(format!(
+            "invalid {field} '{raw}': missing or malformed authority"
+        ));
+    }
+
+    let (host, is_bracketed_v6) = if let Some(after_open) = authority.strip_prefix('[') {
+        let Some((v6_str, port_part)) = after_open.split_once(']') else {
+            return Err(format!(
+                "invalid {field} '{raw}': unclosed IPv6 bracket in authority"
+            ));
+        };
+        if !port_part.is_empty() {
+            let Some(port_str) = port_part.strip_prefix(':') else {
+                return Err(format!(
+                    "invalid {field} '{raw}': malformed port after IPv6 address"
+                ));
+            };
+            parse_valid_port(port_str).map_err(|msg| format!("invalid {field} '{raw}': {msg}"))?;
+        }
+        (v6_str, true)
+    } else if let Some((h, port_str)) = authority.split_once(':') {
+        if h.contains(':') {
+            return Err(format!(
+                "invalid {field} '{raw}': IPv6 literal must be bracketed"
+            ));
+        }
+        parse_valid_port(port_str).map_err(|msg| format!("invalid {field} '{raw}': {msg}"))?;
+        (h, false)
+    } else {
+        (authority, false)
+    };
+
+    if host.is_empty() {
+        return Err(format!("invalid {field} '{raw}': missing host"));
+    }
+
+    let is_literal_loopback = if is_bracketed_v6 {
+        let Ok(v6) = host.parse::<Ipv6Addr>() else {
+            return Err(format!(
+                "invalid {field} '{raw}': invalid IPv6 host literal"
+            ));
+        };
+        if let Some(reason) = forbidden_outbound_v6_reason(v6) {
+            return Err(format!("invalid {field} '{raw}': {reason}"));
+        }
+        host == "::1"
+    } else if let Ok(v4) = host.parse::<Ipv4Addr>() {
+        if let Some(reason) = forbidden_outbound_v4_reason(v4) {
+            return Err(format!("invalid {field} '{raw}': {reason}"));
+        }
+        host == "127.0.0.1"
+    } else {
+        if !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+        {
+            return Err(format!("invalid {field} '{raw}': invalid hostname"));
+        }
+        host.eq_ignore_ascii_case("localhost")
+    };
+
+    if is_http && (!allow_loopback_http || !is_literal_loopback) {
+        return Err(format!(
+            "invalid {field} '{raw}': plaintext 'http://' is forbidden for non-loopback or API-pushed targets (use 'https://')"
+        ));
+    }
+
+    Ok(())
+}

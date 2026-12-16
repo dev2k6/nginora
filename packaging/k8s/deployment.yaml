@@ -6,7 +6,7 @@ metadata:
   labels:
     app.kubernetes.io/name: nginora
     app.kubernetes.io/component: proxy
-    app.kubernetes.io/version: "0.1.2"
+    app.kubernetes.io/version: "0.1.4"
 spec:
   replicas: 3
   revisionHistoryLimit: 5
@@ -24,7 +24,7 @@ spec:
       labels:
         app.kubernetes.io/name: nginora
         app.kubernetes.io/component: proxy
-        app.kubernetes.io/version: "0.1.2"
+        app.kubernetes.io/version: "0.1.4"
       annotations:
         prometheus.io/scrape: "true"
         prometheus.io/port: "9100"
@@ -59,7 +59,7 @@ spec:
                 topologyKey: kubernetes.io/hostname
       containers:
         - name: nginora
-          image: ghcr.io/dev2k6/nginora:v0.1.2
+          image: ghcr.io/dev2k6/nginora:v0.1.4
           imagePullPolicy: IfNotPresent
           args:
             - "-c"
@@ -136,8 +136,6 @@ spec:
               mountPath: /var/lib/nginora
             - name: logs
               mountPath: /var/log/nginora
-            - name: tmp
-              mountPath: /tmp
       volumes:
         - name: config
           configMap:
@@ -153,6 +151,3 @@ spec:
         - name: logs
           emptyDir:
             sizeLimit: 256Mi
-        - name: tmp
-          emptyDir:
-            sizeLimit: 64Mi

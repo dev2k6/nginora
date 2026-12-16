@@ -14,7 +14,9 @@ use nginora_config::{
 };
 
 use crate::challenge::{Alpn01ChallengeMap, Http01ChallengeMap, normalize_sni_domain};
-use crate::client::{AcmeOrderClient, ExternalAccountBindingConfig, InstantAcmeClient};
+use crate::client::{
+    AcmeOrderClient, ExternalAccountBindingConfig, InstantAcmeClient, validate_acme_directory_url,
+};
 use crate::dns::{Dns01Provider, Dns01ProviderConfig, DnsHttpTransport, build_dns01_provider};
 use crate::error::AcmeError;
 use crate::storage::{CertPersistence, CertificateSummary, IssuedCertificate};
@@ -177,6 +179,18 @@ pub fn validate_acme_config(config: &NginoraConfig) -> Vec<Diagnostic> {
         ));
         return diagnostics;
     };
+
+    if let Err(err) = validate_acme_directory_url(&acme.directory) {
+        diagnostics.push(Diagnostic::error(
+            DiagnosticCode::E0103,
+            format!("invalid ACME `directory` URL: {err}"),
+            None,
+            Some(
+                "Use an `https://` ACME directory URL such as `https://acme-v02.api.letsencrypt.org/directory`."
+                    .to_owned(),
+            ),
+        ));
+    }
 
     if matches!(acme.challenge, AcmeChallenge::Http01) && !has_plaintext_port_80_listener(config) {
         diagnostics.push(Diagnostic::error(

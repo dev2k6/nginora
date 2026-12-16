@@ -927,6 +927,15 @@ async fn open_append_file(path: &Path) -> Result<tokio::fs::File, std::io::Error
             "opened access_log descriptor is not a regular file",
         ));
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = opened_meta.permissions().mode() & 0o7777;
+        if (mode & 0o137) != 0 {
+            file.set_permissions(std::fs::Permissions::from_mode(0o640))
+                .await?;
+        }
+    }
     Ok(file)
 }
 

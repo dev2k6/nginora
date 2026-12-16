@@ -247,9 +247,20 @@ impl AuditLog {
     }
 
     /// Verifies cryptographic hash-chain integrity and contiguous sequence numbers of an ordered
-    /// slice of [`AuditEntry`] records.
+    /// slice of [`AuditEntry`] records (supports rotated in-memory tails where `first.seq > 1`).
     #[must_use]
     pub fn verify_entries(entries: &[AuditEntry]) -> AuditVerification {
+        Self::verify_entries_internal(entries, false)
+    }
+
+    /// Verifies complete audit log integrity anchored strictly at genesis (`seq == 1`,
+    /// `prev_hash == GENESIS_HASH`), rejecting prefix deletion or sequence gaps (`NGN-AUDIT-057`).
+    #[must_use]
+    pub fn verify_full_chain(entries: &[AuditEntry]) -> AuditVerification {
+        Self::verify_entries_internal(entries, true)
+    }
+
+    fn verify_entries_internal(entries: &[AuditEntry], require_genesis: bool) -> AuditVerification {
         let mut expected_prev: Option<&str> = None;
         let mut expected_seq: Option<u64> = None;
         let mut tip_hash = GENESIS_HASH.to_owned();
@@ -275,7 +286,10 @@ impl AuditLog {
                     tip_hash,
                 };
             }
-            if expected_prev.is_none() && entry.seq == 1 && entry.prev_hash != GENESIS_HASH {
+            if expected_prev.is_none()
+                && ((require_genesis && (entry.seq != 1 || entry.prev_hash != GENESIS_HASH))
+                    || (entry.seq == 1 && entry.prev_hash != GENESIS_HASH))
+            {
                 return AuditVerification {
                     valid: false,
                     checked_entries: entries.len(),
@@ -305,10 +319,10 @@ impl AuditLog {
         }
     }
 
-    /// Parses and verifies a JSONL audit log file contents string.
+    /// Parses and verifies a JSONL audit log file contents string from genesis (`seq == 1`).
     pub fn verify_jsonl_str(contents: &str) -> Result<AuditVerification, AdminError> {
         let entries = parse_audit_jsonl(contents)?;
-        Ok(Self::verify_entries(&entries))
+        Ok(Self::verify_full_chain(&entries))
     }
 }
 
@@ -414,7 +428,7 @@ fn resume_audit_file_blocking(
     if entries.is_empty() {
         return Ok(None);
     }
-    let verification = AuditLog::verify_entries(&entries);
+    let verification = AuditLog::verify_full_chain(&entries);
     if !verification.valid {
         return Err(AdminError::internal(format!(
             "existing audit log '{}' failed hash-chain verification at seq {:?}",

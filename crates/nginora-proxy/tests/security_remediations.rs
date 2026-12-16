@@ -188,7 +188,27 @@ fn generate_ca_and_leaf_pem(
     ))
 }
 
-async fn create_loopback_session(raw_request: &[u8]) -> TestResult<(Session, DuplexStream)> {
+#[cfg(unix)]
+fn loopback_socket_digest() -> Arc<pingora_core::protocols::SocketDigest> {
+    let sd = pingora_core::protocols::SocketDigest::from_raw_fd(-1);
+    if let Ok(addr) = "127.0.0.1:50000".parse::<std::net::SocketAddr>() {
+        let _ = sd
+            .peer_addr
+            .set(Some(pingora_core::protocols::l4::socket::SocketAddr::Inet(
+                addr,
+            )));
+    }
+    if let Ok(laddr) = "127.0.0.1:80".parse::<std::net::SocketAddr>() {
+        let _ = sd
+            .local_addr
+            .set(Some(pingora_core::protocols::l4::socket::SocketAddr::Inet(
+                laddr,
+            )));
+    }
+    Arc::new(sd)
+}
+
+async fn create_loopback_session_raw(raw_request: &[u8]) -> TestResult<(Session, DuplexStream)> {
     let (mut client_sock, server_sock) = tokio::io::duplex(256 * 1024);
     client_sock.write_all(raw_request).await?;
     client_sock.flush().await?;
@@ -204,12 +224,25 @@ async fn create_loopback_session(raw_request: &[u8]) -> TestResult<(Session, Dup
     Ok((session, client_sock))
 }
 
+async fn create_loopback_session(raw_request: &[u8]) -> TestResult<(Session, DuplexStream)> {
+    let (mut session, client_sock) = create_loopback_session_raw(raw_request).await?;
+    #[cfg(unix)]
+    if let Some(d) = session.as_downstream_mut().digest_mut() {
+        d.socket_digest = Some(loopback_socket_digest());
+    }
+    Ok((session, client_sock))
+}
+
 #[cfg(feature = "tls-openssl")]
 async fn create_loopback_session_with_digest(
     raw_request: &[u8],
-    digest: Digest,
+    mut digest: Digest,
 ) -> TestResult<(Session, DuplexStream)> {
-    let (mut sess, client) = create_loopback_session(raw_request).await?;
+    let (mut sess, client) = create_loopback_session_raw(raw_request).await?;
+    #[cfg(unix)]
+    if digest.socket_digest.is_none() {
+        digest.socket_digest = Some(loopback_socket_digest());
+    }
     // Attach synthetic TLS / PROXY protocol digest for unit testing HTTP hooks over duplex streams.
     if let Some(d) = sess.as_downstream_mut().digest_mut() {
         *d = digest;
@@ -1641,13 +1674,14 @@ async fn sec_009_022_044_047_chunked_compressed_waf_fastcgi_cookies_and_undersco
         proxy.early_request_filter(&mut sess, &mut ctx).await?;
         assert!(!proxy.request_filter(&mut sess, &mut ctx).await?);
 
-        // First partial chunk (`end_of_stream = false`, `< 1024` bytes) MUST be held back (`chunk1 == None`)!
+        // First partial chunk (`end_of_stream = false`, `< 1024` bytes) MUST be held back (`Some(Bytes::new())`)!
         let mut chunk1 = Some(Bytes::from_static(b"{\"user\":\"1' "));
         proxy
             .request_body_filter(&mut sess, &mut chunk1, false, &mut ctx)
             .await?;
-        assert!(
-            chunk1.is_none(),
+        assert_eq!(
+            chunk1.as_deref(),
+            Some(b"".as_slice()),
             "streaming request_body_filter MUST NOT leak partial chunks before CRS completes"
         );
 
@@ -2834,5 +2868,1024 @@ async fn round3_lazy_traceparent_and_static_add_header_parity() -> TestResult {
         proxy.logging(&mut sess, None, &mut ctx).await;
     }
 
+    Ok(())
+}
+
+// ============================================================================
+// Stage 2 Security Audit Regression Tests (`NGN-AUDIT-*`)
+// ============================================================================
+
+#[tokio::test]
+async fn audit_001_spoofed_h3_loopback_headers_stripped_even_from_loopback() -> TestResult {
+    let conf = r#"
+        events {}
+        http {
+            server {
+                listen 127.0.0.1:18201 default_server;
+                server_name h3spoof.example.com;
+                location / {
+                    return 200 "ok";
+                }
+            }
+        }
+    "#;
+    let compiled = compile_from_str(conf).map_err(|e| format!("compile failed: {e:?}"))?;
+    let engine = ProxyRuntimeEngine::bootstrap(
+        1,
+        &compiled.config,
+        &RuntimeOverlay::default(),
+        Arc::new(TelemetryHandle::minimal()?),
+        Http01ChallengeMap::new(),
+    )?;
+    let proxy = engine.proxy_for_listener("127.0.0.1:18201", false, false);
+
+    let (mut sess, _client) = create_loopback_session(
+        b"GET / HTTP/1.1\r\nHost: h3spoof.example.com\r\nx-nginora-h3-client-ip: 10.9.9.9\r\nx-nginora-h3-client-verify: SUCCESS\r\nx-nginora-h3-sig: 0000\r\nConnection: close\r\n\r\n",
+    )
+    .await?;
+    let mut ctx = proxy.new_ctx();
+    proxy.early_request_filter(&mut sess, &mut ctx).await?;
+
+    assert!(
+        sess.req_header()
+            .headers
+            .get("x-nginora-h3-client-ip")
+            .is_none()
+    );
+    assert!(
+        sess.req_header()
+            .headers
+            .get("x-nginora-h3-client-verify")
+            .is_none()
+    );
+    assert!(sess.req_header().headers.get("x-nginora-h3-sig").is_none());
+    assert!(
+        ctx.tls_meta.is_none(),
+        "spoofed H3 loopback headers must not populate tls_meta"
+    );
+    assert_eq!(
+        ctx.client_ip,
+        Some(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))
+    );
+    proxy.logging(&mut sess, None, &mut ctx).await;
+
+    // Missing `socket_digest` / `client_addr` (e.g. UDS) MUST default safely to `0.0.0.0`, never `127.0.0.1` (`NGN-AUDIT-044`).
+    let (mut sess_no_addr, _client2) = create_loopback_session_raw(
+        b"GET / HTTP/1.1\r\nHost: h3spoof.example.com\r\nConnection: close\r\n\r\n",
+    )
+    .await?;
+    let mut ctx2 = proxy.new_ctx();
+    proxy
+        .early_request_filter(&mut sess_no_addr, &mut ctx2)
+        .await?;
+    assert_eq!(
+        ctx2.client_ip,
+        Some(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED))
+    );
+    proxy.logging(&mut sess_no_addr, None, &mut ctx2).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn audit_005_045_hidden_htaccess_rejected_and_autoindex_colon_escaped() -> TestResult {
+    let root = temp_test_dir("audit-005-045");
+    let sub_colon = root.join("sub:dir");
+    std::fs::create_dir_all(&sub_colon)?;
+    std::fs::write(root.join(".htaccess"), b"Deny from all\n")?;
+    std::fs::write(root.join(".htpasswd"), b"admin:hash\n")?;
+    std::fs::write(sub_colon.join("file:1.txt"), b"hello\n")?;
+
+    let conf = format!(
+        r#"
+        events {{}}
+        http {{
+            server {{
+                listen 127.0.0.1:18202 default_server;
+                server_name files-audit.example.com;
+                root "{root}";
+                autoindex on;
+                location / {{
+                    try_files $uri $uri/ =404;
+                }}
+            }}
+        }}
+    "#,
+        root = root.display(),
+    );
+    let compiled = compile_from_str(&conf).map_err(|e| format!("compile failed: {e:?}"))?;
+    let engine = ProxyRuntimeEngine::bootstrap(
+        1,
+        &compiled.config,
+        &RuntimeOverlay::default(),
+        Arc::new(TelemetryHandle::minimal()?),
+        Http01ChallengeMap::new(),
+    )?;
+    let proxy = engine.proxy_for_listener("127.0.0.1:18202", false, false);
+
+    for hidden in ["/.htaccess", "/.htpasswd"] {
+        let raw = format!(
+            "GET {hidden} HTTP/1.1\r\nHost: files-audit.example.com\r\nConnection: close\r\n\r\n"
+        );
+        let (mut sess, mut client) = create_loopback_session(raw.as_bytes()).await?;
+        let mut ctx = proxy.new_ctx();
+        proxy.early_request_filter(&mut sess, &mut ctx).await?;
+        assert!(proxy.request_filter(&mut sess, &mut ctx).await?);
+        proxy.logging(&mut sess, None, &mut ctx).await;
+        drop(sess);
+        let wire = read_raw_response(&mut client).await?;
+        assert!(
+            wire.starts_with("HTTP/1.1 403"),
+            "expected 403 for {hidden}: {wire}"
+        );
+    }
+
+    let (mut sess, mut client) = create_loopback_session(
+        b"GET / HTTP/1.1\r\nHost: files-audit.example.com\r\nConnection: close\r\n\r\n",
+    )
+    .await?;
+    let mut ctx = proxy.new_ctx();
+    proxy.early_request_filter(&mut sess, &mut ctx).await?;
+    assert!(proxy.request_filter(&mut sess, &mut ctx).await?);
+    proxy.logging(&mut sess, None, &mut ctx).await;
+    drop(sess);
+    let wire = read_raw_response(&mut client).await?;
+    assert!(wire.starts_with("HTTP/1.1 200"), "wire={wire}");
+    assert!(
+        wire.contains("href=\"./sub%3Adir/\""),
+        "expected ./ prefix and percent-encoded colon in autoindex: {wire}"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+    Ok(())
+}
+
+#[tokio::test]
+async fn audit_008_039_server_fallback_enforces_body_limit_waf_and_htaccess_location_reentry()
+-> TestResult {
+    let root = temp_test_dir("audit-008-039");
+    std::fs::create_dir_all(&root)?;
+    std::fs::write(
+        root.join(".htaccess"),
+        b"RewriteEngine On\nRewriteRule ^alias$ /private/secret [L]\n",
+    )?;
+
+    let conf = format!(
+        r#"
+        events {{}}
+        http {{
+            server {{
+                listen 127.0.0.1:18203 default_server;
+                server_name fallback-audit.example.com;
+                root "{root}";
+                htaccess on;
+                client_max_body_size 16;
+                waf {{
+                    mode block;
+                }}
+
+                location /private {{
+                    return 403 "private";
+                }}
+            }}
+        }}
+    "#,
+        root = root.display(),
+    );
+    let compiled = compile_from_str(&conf).map_err(|e| format!("compile failed: {e:?}"))?;
+    let engine = ProxyRuntimeEngine::bootstrap(
+        1,
+        &compiled.config,
+        &RuntimeOverlay::default(),
+        Arc::new(TelemetryHandle::minimal()?),
+        Http01ChallengeMap::new(),
+    )?;
+    let proxy = engine.proxy_for_listener("127.0.0.1:18203", false, false);
+
+    // 1. Server fallback enforces `client_max_body_size 16` -> 413 (explicit CL & chunked).
+    {
+        let (mut sess, mut client) = create_loopback_session(
+            b"POST /unmatched HTTP/1.1\r\nHost: fallback-audit.example.com\r\nContent-Length: 64\r\nConnection: close\r\n\r\n",
+        )
+        .await?;
+        let mut ctx = proxy.new_ctx();
+        proxy.early_request_filter(&mut sess, &mut ctx).await?;
+        assert!(proxy.request_filter(&mut sess, &mut ctx).await?);
+        proxy.logging(&mut sess, None, &mut ctx).await;
+        drop(sess);
+        let wire = read_raw_response(&mut client).await?;
+        assert!(wire.starts_with("HTTP/1.1 413"), "expected 413: {wire}");
+    }
+    {
+        let (mut sess, _client) = create_loopback_session(
+            b"POST /unmatched HTTP/1.1\r\nHost: fallback-audit.example.com\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+        )
+        .await?;
+        let mut ctx = proxy.new_ctx();
+        proxy.early_request_filter(&mut sess, &mut ctx).await?;
+        let _ = proxy.request_filter(&mut sess, &mut ctx).await?;
+        assert!(ctx.matched_location.is_none());
+        let mut chunk = Some(Bytes::from_static(b"0123456789abcdef012345"));
+        let err = proxy
+            .request_body_filter(&mut sess, &mut chunk, true, &mut ctx)
+            .await
+            .err()
+            .ok_or("expected chunked 413 on server fallback")?;
+        assert_eq!(err.etype(), &pingora_error::ErrorType::HTTPStatus(413));
+        proxy.logging(&mut sess, None, &mut ctx).await;
+    }
+
+    // 2. Server fallback enforces Stage-2 WAF on unmatched URIs.
+    {
+        let (mut sess, mut client) = create_loopback_session(
+            b"GET /unmatched?q=%3Cscript%3Ealert(1)%3C/script%3E HTTP/1.1\r\nHost: fallback-audit.example.com\r\nConnection: close\r\n\r\n",
+        )
+        .await?;
+        let mut ctx = proxy.new_ctx();
+        proxy.early_request_filter(&mut sess, &mut ctx).await?;
+        assert!(proxy.request_filter(&mut sess, &mut ctx).await?);
+        proxy.logging(&mut sess, None, &mut ctx).await;
+        drop(sess);
+        let wire = read_raw_response(&mut client).await?;
+        assert!(wire.starts_with("HTTP/1.1 403"), "expected WAF 403: {wire}");
+    }
+
+    // 3. `.htaccess` RewriteRule re-enters `LocationRouter` so `/alias` hits `location /private`.
+    {
+        let (mut sess, mut client) = create_loopback_session(
+            b"GET /alias HTTP/1.1\r\nHost: fallback-audit.example.com\r\nConnection: close\r\n\r\n",
+        )
+        .await?;
+        let mut ctx = proxy.new_ctx();
+        proxy.early_request_filter(&mut sess, &mut ctx).await?;
+        assert!(proxy.request_filter(&mut sess, &mut ctx).await?);
+        proxy.logging(&mut sess, None, &mut ctx).await;
+        drop(sess);
+        let wire = read_raw_response(&mut client).await?;
+        assert!(
+            wire.starts_with("HTTP/1.1 403"),
+            "expected /private 403: {wire}"
+        );
+        assert!(wire.contains("private"), "wire={wire}");
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
+    Ok(())
+}
+
+#[tokio::test]
+async fn audit_012_013_redirect_resets_waf_mode_and_chunked_proxy_body_uses_body_filter()
+-> TestResult {
+    let conf = r#"
+        events {}
+        http {
+            server {
+                listen 127.0.0.1:18204 default_server;
+                server_name waf-hop.example.com;
+
+                location /open {
+                    if ($arg_redir = "1") {
+                        set $waf_mode off;
+                        rewrite ^ /protected/item last;
+                    }
+                    return 200 "open";
+                }
+
+                location /protected {
+                    waf {
+                        mode block;
+                        anomaly_threshold 5;
+                    }
+                    proxy_pass http://127.0.0.1:19999;
+                }
+            }
+        }
+    "#;
+    let compiled = compile_from_str(conf).map_err(|e| format!("compile failed: {e:?}"))?;
+    let engine = ProxyRuntimeEngine::bootstrap(
+        1,
+        &compiled.config,
+        &RuntimeOverlay::default(),
+        Arc::new(TelemetryHandle::minimal()?),
+        Http01ChallengeMap::new(),
+    )?;
+    let proxy = engine.proxy_for_listener("127.0.0.1:18204", false, false);
+
+    // 1. Internal redirect from `/open` (`set $waf_mode off`) into `/protected` resets `waf_mode_override`.
+    {
+        let (mut sess, mut client) = create_loopback_session(
+            b"GET /open?redir=1&q=%3Cscript%3Ealert(1)%3C/script%3E HTTP/1.1\r\nHost: waf-hop.example.com\r\nConnection: close\r\n\r\n",
+        )
+        .await?;
+        let mut ctx = proxy.new_ctx();
+        proxy.early_request_filter(&mut sess, &mut ctx).await?;
+        assert!(proxy.request_filter(&mut sess, &mut ctx).await?);
+        proxy.logging(&mut sess, None, &mut ctx).await;
+        drop(sess);
+        let wire = read_raw_response(&mut client).await?;
+        assert!(
+            wire.starts_with("HTTP/1.1 403"),
+            "protected location must still block after redirect: {wire}"
+        );
+    }
+
+    // 2. Large `Content-Length > 64 KiB` `proxy_pass` body is NOT drained in `request_filter`;
+    // `request_body_filter` holds & inspects chunks cleanly (`Some(Bytes::new())`) without dropping.
+    {
+        let (mut sess, _client) = create_loopback_session(
+            b"POST /protected/api HTTP/1.1\r\nHost: waf-hop.example.com\r\nContent-Length: 70000\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n",
+        )
+        .await?;
+        let mut ctx = proxy.new_ctx();
+        proxy.early_request_filter(&mut sess, &mut ctx).await?;
+        assert!(!proxy.request_filter(&mut sess, &mut ctx).await?);
+        assert!(
+            !ctx.body_waf_inspected,
+            "large >64KiB proxy_pass body should defer to request_body_filter"
+        );
+
+        let mut chunk1 = Some(Bytes::from_static(b"{\"k\": \"safe-"));
+        proxy
+            .request_body_filter(&mut sess, &mut chunk1, false, &mut ctx)
+            .await?;
+        assert_eq!(
+            chunk1.as_deref(),
+            Some(b"".as_slice()),
+            "early chunk must be held pending CRS inspection without sending EOF (`None`)"
+        );
+
+        let mut chunk2 = Some(Bytes::from_static(b"value\"}"));
+        proxy
+            .request_body_filter(&mut sess, &mut chunk2, true, &mut ctx)
+            .await?;
+        assert!(ctx.body_waf_inspected);
+        assert_eq!(
+            chunk2.as_deref(),
+            Some(b"{\"k\": \"safe-value\"}".as_slice()),
+            "clean buffered prefix must flush intact"
+        );
+        proxy.logging(&mut sess, None, &mut ctx).await;
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn audit_014_outbound_waf_strips_accept_encoding_holds_prefix_and_aborts_on_leak()
+-> TestResult {
+    let conf = r#"
+        events {}
+        http {
+            server {
+                listen 127.0.0.1:18205 default_server;
+                server_name outwaf.example.com;
+
+                location /api {
+                    waf {
+                        mode block;
+                        anomaly_threshold 5;
+                    }
+                    proxy_pass http://127.0.0.1:19999;
+                }
+            }
+        }
+    "#;
+    let compiled = compile_from_str(conf).map_err(|e| format!("compile failed: {e:?}"))?;
+    let engine = ProxyRuntimeEngine::bootstrap(
+        1,
+        &compiled.config,
+        &RuntimeOverlay::default(),
+        Arc::new(TelemetryHandle::minimal()?),
+        Http01ChallengeMap::new(),
+    )?;
+    let proxy = engine.proxy_for_listener("127.0.0.1:18205", false, false);
+
+    let (mut sess, _client) = create_loopback_session(
+        b"GET /api/data HTTP/1.1\r\nHost: outwaf.example.com\r\nAccept-Encoding: gzip, br\r\nConnection: close\r\n\r\n",
+    )
+    .await?;
+    let mut ctx = proxy.new_ctx();
+    proxy.early_request_filter(&mut sess, &mut ctx).await?;
+    assert!(!proxy.request_filter(&mut sess, &mut ctx).await?);
+
+    let mut up_req = RequestHeader::build("GET", b"/api/data", None)?;
+    let _ = up_req.insert_header(http::header::ACCEPT_ENCODING, "gzip, br");
+    proxy
+        .upstream_request_filter(&mut sess, &mut up_req, &mut ctx)
+        .await?;
+    assert!(
+        up_req.headers.get(http::header::ACCEPT_ENCODING).is_none(),
+        "outbound WAF must strip upstream Accept-Encoding"
+    );
+
+    let mut up_resp = pingora_http::ResponseHeader::build(200, None)?;
+    let _ = up_resp.insert_header(http::header::CONTENT_TYPE, "text/plain");
+    proxy
+        .response_filter(&mut sess, &mut up_resp, &mut ctx)
+        .await?;
+
+    // First small chunk (< 8 KiB) with !end_of_stream must be held back (`*body = None`).
+    let mut part1 = Some(Bytes::from_static(b"prefix "));
+    proxy.response_body_filter(&mut sess, &mut part1, false, &mut ctx)?;
+    assert!(
+        part1.is_none(),
+        "response chunk must be held during initial 8KiB WAF window"
+    );
+
+    // Second chunk leaks PEM private key material -> must return stream abort error, NOT body bytes!
+    let mut part2 = Some(Bytes::from_static(
+        b"-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAK",
+    ));
+    let err = proxy
+        .response_body_filter(&mut sess, &mut part2, true, &mut ctx)
+        .err()
+        .ok_or("expected stream abort error on outbound WAF block")?;
+    assert_eq!(err.etype(), &pingora_error::ErrorType::HTTPStatus(502));
+    assert!(
+        part2.is_none(),
+        "blocked outbound chunk must not be emitted downstream"
+    );
+    proxy.logging(&mut sess, None, &mut ctx).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn audit_016_hmac_requires_timestamp_and_verifies_body_sha256() -> TestResult {
+    use hmac::Mac as _;
+    use nginora_proxy::auth::HmacAuthenticator;
+
+    let secret = "hmac_audit_016_super_secret_key_32b";
+    let conf = format!(
+        r#"
+        events {{}}
+        http {{
+            server {{
+                listen 127.0.0.1:18206 default_server;
+                server_name hmac-audit.example.com;
+
+                location /hook {{
+                    auth_hmac on;
+                    auth_hmac_header X-Signature;
+                    auth_hmac_secret "{secret}";
+                    auth_hmac_alg sha256;
+                    proxy_pass http://127.0.0.1:19999;
+                }}
+            }}
+        }}
+    "#,
+    );
+    let compiled = compile_from_str(&conf).map_err(|e| format!("compile failed: {e:?}"))?;
+    let engine = ProxyRuntimeEngine::bootstrap(
+        1,
+        &compiled.config,
+        &RuntimeOverlay::default(),
+        Arc::new(TelemetryHandle::minimal()?),
+        Http01ChallengeMap::new(),
+    )?;
+    let proxy = engine.proxy_for_listener("127.0.0.1:18206", false, false);
+
+    let real_body = b"{\"event\":\"transfer\"}";
+    let wrong_body = b"{\"event\":\"tampered\"}";
+    let real_sha = HmacAuthenticator::body_sha256_hex(real_body);
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|e| format!("clock err: {e}"))?
+        .as_secs()
+        .to_string();
+
+    let sign = |ts: &str, sha: &str| -> TestResult<String> {
+        let canonical = HmacAuthenticator::canonical_payload("POST", "/hook", ts, sha);
+        let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(secret.as_bytes())
+            .map_err(|e| format!("hmac init failed: {e}"))?;
+        mac.update(&canonical);
+        Ok(format!(
+            "sha256={}",
+            hex::encode(mac.finalize().into_bytes())
+        ))
+    };
+
+    // 1. Missing `X-Timestamp` must be rejected `401` even if signature was computed with empty ts.
+    {
+        let sig_no_ts = sign("", &real_sha)?;
+        let raw = format!(
+            "POST /hook HTTP/1.1\r\nHost: hmac-audit.example.com\r\nX-Content-SHA256: {real_sha}\r\nX-Signature: {sig_no_ts}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            real_body.len(),
+            String::from_utf8_lossy(real_body),
+        );
+        let (mut sess, mut client) = create_loopback_session(raw.as_bytes()).await?;
+        let mut ctx = proxy.new_ctx();
+        proxy.early_request_filter(&mut sess, &mut ctx).await?;
+        assert!(proxy.request_filter(&mut sess, &mut ctx).await?);
+        proxy.logging(&mut sess, None, &mut ctx).await;
+        drop(sess);
+        let wire = read_raw_response(&mut client).await?;
+        assert!(
+            wire.starts_with("HTTP/1.1 401"),
+            "missing X-Timestamp must reject 401: {wire}"
+        );
+    }
+
+    // 2. Forged `X-Content-SHA256` signed for `real_body` while sending `wrong_body` must fail `401`.
+    {
+        let sig_for_claimed = sign(&now_secs, &real_sha)?;
+        let raw = format!(
+            "POST /hook HTTP/1.1\r\nHost: hmac-audit.example.com\r\nX-Timestamp: {now_secs}\r\nX-Content-SHA256: {real_sha}\r\nX-Signature: {sig_for_claimed}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            wrong_body.len(),
+            String::from_utf8_lossy(wrong_body),
+        );
+        let (mut sess, mut client) = create_loopback_session(raw.as_bytes()).await?;
+        let mut ctx = proxy.new_ctx();
+        proxy.early_request_filter(&mut sess, &mut ctx).await?;
+        assert!(proxy.request_filter(&mut sess, &mut ctx).await?);
+        proxy.logging(&mut sess, None, &mut ctx).await;
+        drop(sess);
+        let wire = read_raw_response(&mut client).await?;
+        assert!(
+            wire.starts_with("HTTP/1.1 401"),
+            "mismatched X-Content-SHA256 must reject 401: {wire}"
+        );
+    }
+
+    // 3. Matching timestamp, actual body digest, and signature -> allowed (`Ok(false)`).
+    {
+        let sig_valid = sign(&now_secs, &real_sha)?;
+        let raw = format!(
+            "POST /hook HTTP/1.1\r\nHost: hmac-audit.example.com\r\nX-Timestamp: {now_secs}\r\nX-Content-SHA256: {real_sha}\r\nX-Signature: {sig_valid}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            real_body.len(),
+            String::from_utf8_lossy(real_body),
+        );
+        let (mut sess, _client) = create_loopback_session(raw.as_bytes()).await?;
+        let mut ctx = proxy.new_ctx();
+        proxy.early_request_filter(&mut sess, &mut ctx).await?;
+        assert!(!proxy.request_filter(&mut sess, &mut ctx).await?);
+        proxy.logging(&mut sess, None, &mut ctx).await;
+    }
+
+    Ok(())
+}
+
+#[cfg(feature = "cache")]
+#[tokio::test]
+async fn audit_020_sensitive_auth_headers_bypass_proxy_cache() -> TestResult {
+    let cache_dir = temp_test_dir("audit-020-cache");
+    std::fs::create_dir_all(&cache_dir)?;
+    let conf = format!(
+        r#"
+        events {{}}
+        http {{
+            proxy_cache_path "{dir}" levels=1:2 keys_zone=audit_cache:10m max_size=64m;
+            server {{
+                listen 127.0.0.1:18207 default_server;
+                server_name cache-auth.example.com;
+
+                location /data {{
+                    auth_apikey on;
+                    auth_apikey_header X-API-Key;
+                    auth_apikey_clients secret_client_token;
+                    proxy_cache audit_cache;
+                    proxy_cache_valid 200 10m;
+                    proxy_pass http://127.0.0.1:19999;
+                }}
+            }}
+        }}
+    "#,
+        dir = cache_dir.display(),
+    );
+    let compiled = compile_from_str(&conf).map_err(|e| format!("compile failed: {e:?}"))?;
+    let engine = ProxyRuntimeEngine::bootstrap(
+        1,
+        &compiled.config,
+        &RuntimeOverlay::default(),
+        Arc::new(TelemetryHandle::minimal()?),
+        Http01ChallengeMap::new(),
+    )?;
+    let proxy = engine.proxy_for_listener("127.0.0.1:18207", false, false);
+
+    let (mut sess, _client) = create_loopback_session(
+        b"GET /data HTTP/1.1\r\nHost: cache-auth.example.com\r\nX-API-Key: secret_client_token\r\nConnection: close\r\n\r\n",
+    )
+    .await?;
+    let mut ctx = proxy.new_ctx();
+    proxy.early_request_filter(&mut sess, &mut ctx).await?;
+    assert!(!proxy.request_filter(&mut sess, &mut ctx).await?);
+    proxy.request_cache_filter(&mut sess, &mut ctx)?;
+    assert_eq!(ctx.cache_status, nginora_proxy::CacheStatus::Bypass);
+    proxy.logging(&mut sess, None, &mut ctx).await;
+
+    let _ = std::fs::remove_dir_all(&cache_dir);
+    Ok(())
+}
+
+#[tokio::test]
+async fn audit_038_satisfy_ordering_before_return_and_any_plugin_succeeds() -> TestResult {
+    let dir = temp_test_dir("audit-038-satisfy");
+    std::fs::create_dir_all(&dir)?;
+    let htpasswd_path = dir.join("users.htpasswd");
+    std::fs::write(
+        &htpasswd_path,
+        b"sha_user:{SHA}W6ph5Mm5Pz8GgiULbPgzG37mj9g=\n",
+    )?;
+
+    let conf = format!(
+        r#"
+        events {{}}
+        http {{
+            server {{
+                listen 127.0.0.1:18208 default_server;
+                server_name satisfy-audit.example.com;
+
+                location /all-return {{
+                    satisfy all;
+                    auth_basic "Restricted";
+                    auth_basic_user_file "{htpasswd}";
+                    return 200 "secret-all";
+                }}
+
+                location /any-multi {{
+                    satisfy any;
+                    auth_basic "Restricted";
+                    auth_basic_user_file "{htpasswd}";
+                    auth_apikey on;
+                    auth_apikey_header X-API-Key;
+                    auth_apikey_clients valid_key_123;
+                    return 200 "secret-any";
+                }}
+            }}
+        }}
+    "#,
+        htpasswd = htpasswd_path.display(),
+    );
+    let compiled = compile_from_str(&conf).map_err(|e| format!("compile failed: {e:?}"))?;
+    let engine = ProxyRuntimeEngine::bootstrap(
+        1,
+        &compiled.config,
+        &RuntimeOverlay::default(),
+        Arc::new(TelemetryHandle::minimal()?),
+        Http01ChallengeMap::new(),
+    )?;
+    let proxy = engine.proxy_for_listener("127.0.0.1:18208", false, false);
+
+    // 1. `satisfy all` with `return 200` must STILL require auth first.
+    {
+        let (mut sess, mut client) = create_loopback_session(
+            b"GET /all-return HTTP/1.1\r\nHost: satisfy-audit.example.com\r\nConnection: close\r\n\r\n",
+        )
+        .await?;
+        let mut ctx = proxy.new_ctx();
+        proxy.early_request_filter(&mut sess, &mut ctx).await?;
+        assert!(proxy.request_filter(&mut sess, &mut ctx).await?);
+        proxy.logging(&mut sess, None, &mut ctx).await;
+        drop(sess);
+        let wire = read_raw_response(&mut client).await?;
+        assert!(
+            wire.starts_with("HTTP/1.1 401"),
+            "return must not bypass auth_basic: {wire}"
+        );
+    }
+
+    // 2. `satisfy any` with `auth_basic` + `auth_apikey` succeeds when ONLY `X-API-Key` is provided.
+    {
+        let (mut sess, mut client) = create_loopback_session(
+            b"GET /any-multi HTTP/1.1\r\nHost: satisfy-audit.example.com\r\nX-API-Key: valid_key_123\r\nConnection: close\r\n\r\n",
+        )
+        .await?;
+        let mut ctx = proxy.new_ctx();
+        proxy.early_request_filter(&mut sess, &mut ctx).await?;
+        assert!(proxy.request_filter(&mut sess, &mut ctx).await?);
+        proxy.logging(&mut sess, None, &mut ctx).await;
+        drop(sess);
+        let wire = read_raw_response(&mut client).await?;
+        assert!(
+            wire.starts_with("HTTP/1.1 200"),
+            "satisfy any must accept second auth plugin: {wire}"
+        );
+        assert!(wire.contains("secret-any"), "wire={wire}");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[tokio::test]
+async fn audit_044_066_pre_tls_hook_timeout_and_missing_addr_defaults_unspecified() -> TestResult {
+    use pingora_core::listeners::PreTlsProcess as _;
+
+    // 1. Slowloris PreTlsConnectionHook times out instead of hanging forever.
+    let hook = nginora_proxy::PreTlsConnectionHook {
+        expect_proxy_protocol: true,
+        read_timeout: Some(Duration::from_millis(50)),
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let _client_end = tokio::net::TcpStream::connect(addr).await?;
+    let (server_end, _) = listener.accept().await?;
+    let mut stream = pingora_core::protocols::l4::stream::Stream::from(server_end);
+    let res = hook.process(&mut stream).await;
+    let err = res
+        .err()
+        .ok_or("expected PreTlsConnectionHook read timeout")?;
+    assert_eq!(err.etype(), &pingora_error::ErrorType::ReadTimedout);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn audit_046_connection_header_cannot_strip_injected_headers_and_invalid_host_fails_closed()
+-> TestResult {
+    let conf = r#"
+        events {}
+        http {
+            server {
+                listen 127.0.0.1:18209 default_server;
+                server_name conn-audit.example.com;
+
+                location /hop {
+                    proxy_set_header X-Auth-Role "user";
+                    proxy_pass http://127.0.0.1:19999;
+                }
+
+                location /dynhost {
+                    proxy_set_header Host $http_x_bad_host;
+                    proxy_pass http://127.0.0.1:19999;
+                }
+            }
+        }
+    "#;
+    let compiled = compile_from_str(conf).map_err(|e| format!("compile failed: {e:?}"))?;
+    let engine = ProxyRuntimeEngine::bootstrap(
+        1,
+        &compiled.config,
+        &RuntimeOverlay::default(),
+        Arc::new(TelemetryHandle::minimal()?),
+        Http01ChallengeMap::new(),
+    )?;
+    let proxy = engine.proxy_for_listener("127.0.0.1:18209", false, false);
+
+    // 1. Client sends `Connection: X-Auth-Role` + `X-Auth-Role: admin` -> client value stripped
+    // BEFORE `upstream_request_filter`, `Connection` cleaned, and `proxy_set_header` value survives!
+    {
+        let (mut sess, _client) = create_loopback_session(
+            b"GET /hop HTTP/1.1\r\nHost: conn-audit.example.com\r\nConnection: X-Auth-Role\r\nX-Auth-Role: admin\r\n\r\n",
+        )
+        .await?;
+        let mut ctx = proxy.new_ctx();
+        proxy.early_request_filter(&mut sess, &mut ctx).await?;
+        assert!(!proxy.request_filter(&mut sess, &mut ctx).await?);
+        assert!(sess.req_header().headers.get("x-auth-role").is_none());
+
+        let mut up_req = sess.req_header().clone();
+        proxy
+            .upstream_request_filter(&mut sess, &mut up_req, &mut ctx)
+            .await?;
+        assert_eq!(
+            up_req
+                .headers
+                .get("x-auth-role")
+                .and_then(|v| v.to_str().ok()),
+            Some("user")
+        );
+        proxy.logging(&mut sess, None, &mut ctx).await;
+    }
+
+    // 2. Evaluated `proxy_set_header Host` containing `/` smuggling chars fails closed with `400`.
+    {
+        let (mut sess, _client) = create_loopback_session(
+            b"GET /dynhost HTTP/1.1\r\nHost: conn-audit.example.com\r\nX-Bad-Host: evil.com/admin\r\n\r\n",
+        )
+        .await?;
+        let mut ctx = proxy.new_ctx();
+        proxy.early_request_filter(&mut sess, &mut ctx).await?;
+        assert!(!proxy.request_filter(&mut sess, &mut ctx).await?);
+
+        let mut up_req = RequestHeader::build("GET", b"/dynhost", None)?;
+        let err = proxy
+            .upstream_request_filter(&mut sess, &mut up_req, &mut ctx)
+            .await
+            .err()
+            .ok_or("expected 400 on invalid upstream Host header")?;
+        assert_eq!(err.etype(), &pingora_error::ErrorType::HTTPStatus(400));
+        proxy.logging(&mut sess, None, &mut ctx).await;
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn audit_065_066_h1_no_trailer_header_forbidden_trailers_stripped_and_sub_filter_skips_compressed()
+-> TestResult {
+    let root = temp_test_dir("audit-065-066");
+    std::fs::create_dir_all(&root)?;
+    std::fs::write(root.join("range.txt"), b"0123456789")?;
+
+    let conf = format!(
+        r#"
+        events {{}}
+        http {{
+            server {{
+                listen 127.0.0.1:18210 default_server;
+                server_name framing-audit.example.com;
+
+                location /static {{
+                    alias "{root}";
+                }}
+
+                location /up {{
+                    add_trailer X-Custom-Tr "ok" always;
+                    proxy_hide_header X-Internal-Secret;
+                    sub_filter "hello" "world";
+                    sub_filter_types text/plain;
+                    proxy_pass http://127.0.0.1:19999;
+                }}
+            }}
+        }}
+    "#,
+        root = root.display(),
+    );
+    let compiled = compile_from_str(&conf).map_err(|e| format!("compile failed: {e:?}"))?;
+    let engine = ProxyRuntimeEngine::bootstrap(
+        1,
+        &compiled.config,
+        &RuntimeOverlay::default(),
+        Arc::new(TelemetryHandle::minimal()?),
+        Http01ChallengeMap::new(),
+    )?;
+    let proxy = engine.proxy_for_listener("127.0.0.1:18210", false, false);
+
+    // 1. Proxied HTTP/1.1 response must NOT emit `Trailer:` header, and `sub_filter` must skip
+    // responses carrying `Content-Encoding: gzip`.
+    {
+        let (mut sess, _client) = create_loopback_session(
+            b"GET /up HTTP/1.1\r\nHost: framing-audit.example.com\r\nConnection: close\r\n\r\n",
+        )
+        .await?;
+        let mut ctx = proxy.new_ctx();
+        proxy.early_request_filter(&mut sess, &mut ctx).await?;
+        assert!(!proxy.request_filter(&mut sess, &mut ctx).await?);
+
+        let mut up_resp = pingora_http::ResponseHeader::build(200, None)?;
+        let _ = up_resp.insert_header(http::header::CONTENT_TYPE, "text/plain");
+        let _ = up_resp.insert_header(http::header::CONTENT_ENCODING, "gzip");
+        proxy
+            .response_filter(&mut sess, &mut up_resp, &mut ctx)
+            .await?;
+        assert!(up_resp.headers.get(http::header::TRAILER).is_none());
+        assert!(
+            ctx.response_sub_filter.is_none(),
+            "sub_filter must skip Content-Encoding responses"
+        );
+
+        let mut trailers = http::HeaderMap::new();
+        trailers.insert(
+            http::header::HeaderName::from_static("set-cookie"),
+            http::HeaderValue::from_static("evil=1"),
+        );
+        trailers.insert(
+            http::header::HeaderName::from_static("x-internal-secret"),
+            http::HeaderValue::from_static("leak"),
+        );
+        proxy
+            .response_trailer_filter(&mut sess, &mut trailers, &mut ctx)
+            .await?;
+        assert!(
+            trailers.get("set-cookie").is_none(),
+            "forbidden trailer must be stripped"
+        );
+        assert!(
+            trailers.get("x-internal-secret").is_none(),
+            "hidden trailer must be stripped"
+        );
+        proxy.logging(&mut sess, None, &mut ctx).await;
+    }
+
+    // 2. Overlapping `Range` amplification falls back cleanly to `200 OK` full response.
+    {
+        let (mut sess, mut client) = create_loopback_session(
+            b"GET /static/range.txt HTTP/1.1\r\nHost: framing-audit.example.com\r\nRange: bytes=0-9, 0-9, 0-9\r\nConnection: close\r\n\r\n",
+        )
+        .await?;
+        let mut ctx = proxy.new_ctx();
+        proxy.early_request_filter(&mut sess, &mut ctx).await?;
+        assert!(proxy.request_filter(&mut sess, &mut ctx).await?);
+        proxy.logging(&mut sess, None, &mut ctx).await;
+        drop(sess);
+        let wire = read_raw_response(&mut client).await?;
+        assert!(
+            wire.starts_with("HTTP/1.1 200"),
+            "overlapping Range amplification should serve 200 instead of amplified 206: {wire}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
+    Ok(())
+}
+
+#[tokio::test]
+async fn audit_011_fastcgi_dynamic_unix_rejected() -> TestResult {
+    let conf = r#"
+        events {}
+        http {
+            server {
+                listen 127.0.0.1:18211 default_server;
+                server_name fcgi-audit.example.com;
+
+                location /php {
+                    fastcgi_pass $http_x_backend;
+                }
+            }
+        }
+    "#;
+    let compiled = compile_from_str(conf).map_err(|e| format!("compile failed: {e:?}"))?;
+    let engine = ProxyRuntimeEngine::bootstrap(
+        1,
+        &compiled.config,
+        &RuntimeOverlay::default(),
+        Arc::new(TelemetryHandle::minimal()?),
+        Http01ChallengeMap::new(),
+    )?;
+    let proxy = engine.proxy_for_listener("127.0.0.1:18211", false, false);
+
+    let (mut sess, mut client) = create_loopback_session(
+        b"GET /php/index.php HTTP/1.1\r\nHost: fcgi-audit.example.com\r\nX-Backend: unix:/tmp/evil.sock\r\nConnection: close\r\n\r\n",
+    )
+    .await?;
+    let mut ctx = proxy.new_ctx();
+    proxy.early_request_filter(&mut sess, &mut ctx).await?;
+    assert!(proxy.request_filter(&mut sess, &mut ctx).await?);
+    proxy.logging(&mut sess, None, &mut ctx).await;
+    drop(sess);
+    let wire = read_raw_response(&mut client).await?;
+    assert!(
+        wire.starts_with("HTTP/1.1 502"),
+        "dynamic unix: fastcgi_pass must fail closed 502: {wire}"
+    );
+    Ok(())
+}
+
+#[cfg(feature = "tls-openssl")]
+#[tokio::test]
+async fn audit_040_066_paranoia_inheritance_and_client_ca_prefix_resolution() -> TestResult {
+    let prefix_dir = temp_test_dir("audit-040-prefix");
+    let certs_dir = prefix_dir.join("certs");
+    std::fs::create_dir_all(&certs_dir)?;
+    let (ca_pem, srv_pem, srv_key) = generate_ca_and_leaf_pem(
+        "Prefix Client CA",
+        "prefix.example.com",
+        &["prefix.example.com"],
+        false,
+    )?;
+    std::fs::write(certs_dir.join("srv.crt"), &srv_pem)?;
+    std::fs::write(certs_dir.join("srv.key"), &srv_key)?;
+    #[cfg(unix)]
+    std::fs::set_permissions(
+        certs_dir.join("srv.key"),
+        std::fs::Permissions::from_mode(0o600),
+    )?;
+    std::fs::write(certs_dir.join("client_ca.pem"), &ca_pem)?;
+
+    let conf = r#"
+        events {}
+        http {
+            server {
+                listen 127.0.0.1:18212 ssl;
+                server_name prefix.example.com;
+                ssl_certificate "certs/srv.crt";
+                ssl_certificate_key "certs/srv.key";
+                ssl_client_certificate "certs/client_ca.pem";
+                ssl_verify_client on;
+
+                waf {
+                    mode block;
+                    paranoia_level 3;
+                }
+
+                location /inherited {
+                    waf {
+                        mode block;
+                    }
+                    proxy_pass http://127.0.0.1:19999;
+                }
+            }
+        }
+    "#;
+    let compiled = compile_from_str(conf).map_err(|e| format!("compile failed: {e:?}"))?;
+    let compiler = nginora_proxy::SnapshotCompiler::new();
+    let loaded =
+        compiler.reload_certificates_with_prefix_sync(&compiled.config, Some(&prefix_dir))?;
+    assert_eq!(loaded, 1);
+    let snap = compiler.compile_sync(1, &compiled.config, &RuntimeOverlay::default(), None)?;
+
+    let srv_id = nginora_proxy::ServerId(0);
+    let srv_ext = snap.server_ext(srv_id).ok_or("missing server_ext")?;
+    assert!(
+        srv_ext.client_ca_fingerprint.is_some(),
+        "relative ssl_client_certificate must resolve against prefix_dir"
+    );
+    let loc_id = nginora_proxy::LocationId(0);
+    let route_ext = srv_ext.route(loc_id).ok_or("missing route_ext")?;
+    assert!(
+        route_ext.waf_paranoia_crs.is_some(),
+        "server waf_paranoia_level must inherit into child location"
+    );
+
+    let _ = std::fs::remove_dir_all(&prefix_dir);
     Ok(())
 }

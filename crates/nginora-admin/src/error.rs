@@ -132,6 +132,16 @@ pub enum AdminError {
         /// Detailed diagnostics list.
         diagnostics: Vec<DiagnosticItem>,
     },
+    /// Too many failed authentication attempts (`429 Too Many Requests`).
+    #[error("rate limited: {message}")]
+    RateLimited {
+        /// Diagnostic error code.
+        code: String,
+        /// Sanitized explanation.
+        message: String,
+        /// Suggested retry wait in seconds (`Retry-After`).
+        retry_after_secs: u64,
+    },
     /// Server startup or internal Control Plane failure (`500 Internal Server Error`).
     #[error("internal control plane error: {message}")]
     Internal {
@@ -153,6 +163,7 @@ impl AdminError {
             Self::BadRequest { .. } => StatusCode::BAD_REQUEST,
             Self::EpochConflict { .. } => StatusCode::CONFLICT,
             Self::Validation { .. } => StatusCode::UNPROCESSABLE_ENTITY,
+            Self::RateLimited { .. } => StatusCode::TOO_MANY_REQUESTS,
             Self::Internal { .. } => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -165,6 +176,7 @@ impl AdminError {
             | Self::Forbidden { code, message }
             | Self::NotFound { code, message }
             | Self::BadRequest { code, message }
+            | Self::RateLimited { code, message, .. }
             | Self::Internal { code, message } => ErrorBody {
                 code: code.clone(),
                 message: message.clone(),
@@ -243,6 +255,16 @@ impl AdminError {
         }
     }
 
+    /// Convenience constructor for `429 Too Many Requests`.
+    #[must_use]
+    pub fn rate_limited(message: impl Into<String>, retry_after_secs: u64) -> Self {
+        Self::RateLimited {
+            code: "NGN-E0429".to_owned(),
+            message: message.into(),
+            retry_after_secs: retry_after_secs.max(1),
+        }
+    }
+
     /// Convenience constructor for `500 Internal Server Error`.
     #[must_use]
     pub fn internal(message: impl Into<String>) -> Self {
@@ -255,8 +277,21 @@ impl AdminError {
 
 impl IntoResponse for AdminError {
     fn into_response(self) -> Response {
+        let retry_after = match &self {
+            Self::RateLimited {
+                retry_after_secs, ..
+            } => Some(*retry_after_secs),
+            _ => None,
+        };
         let status = self.status_code();
         let envelope = self.to_envelope();
-        (status, Json(envelope)).into_response()
+        let mut resp = (status, Json(envelope)).into_response();
+        if let Some(secs) = retry_after
+            && let Ok(val) = axum::http::HeaderValue::from_str(&secs.to_string())
+        {
+            resp.headers_mut()
+                .insert(axum::http::header::RETRY_AFTER, val);
+        }
+        resp
     }
 }

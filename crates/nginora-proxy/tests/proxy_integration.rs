@@ -81,6 +81,26 @@ fn generate_self_signed_pem(
     Ok((cert.to_pem()?, pkey.private_key_to_pem_pkcs8()?))
 }
 
+#[cfg(unix)]
+fn loopback_socket_digest() -> Arc<pingora_core::protocols::SocketDigest> {
+    let sd = pingora_core::protocols::SocketDigest::from_raw_fd(-1);
+    if let Ok(addr) = "127.0.0.1:50000".parse::<std::net::SocketAddr>() {
+        let _ = sd
+            .peer_addr
+            .set(Some(pingora_core::protocols::l4::socket::SocketAddr::Inet(
+                addr,
+            )));
+    }
+    if let Ok(laddr) = "127.0.0.1:80".parse::<std::net::SocketAddr>() {
+        let _ = sd
+            .local_addr
+            .set(Some(pingora_core::protocols::l4::socket::SocketAddr::Inet(
+                laddr,
+            )));
+    }
+    Arc::new(sd)
+}
+
 /// Creates a real Pingora `Session` backed by an in-memory `tokio::io::DuplexStream` pair,
 /// reads the raw HTTP/1.1 `raw_request` into `Session`, and returns `(Session, client_peer_stream)`.
 async fn create_loopback_session(
@@ -98,6 +118,10 @@ async fn create_loopback_session(
         .await
         .map_err(|e| format!("read_request failed: {e}"))?;
     assert!(got_req, "expected valid HTTP/1.1 request");
+    #[cfg(unix)]
+    if let Some(d) = session.as_downstream_mut().digest_mut() {
+        d.socket_digest = Some(loopback_socket_digest());
+    }
     Ok((session, client_sock))
 }
 

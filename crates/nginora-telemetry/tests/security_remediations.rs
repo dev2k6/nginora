@@ -7,13 +7,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use nginora_config::{AccessLogConfig, DurationSpec, NginoraConfig, SizeBytes, TracingConfig};
+use nginora_config::{
+    AccessLogConfig, DurationSpec, ErrorLogConfig, NginoraConfig, SizeBytes, TracingConfig,
+};
 use nginora_telemetry::{
     AccessLogFormatter, AccessLogPipeline, AccessLogRecord, BoxExportFuture,
-    DEFAULT_MAX_CONCURRENT_SCRAPES, MAX_SPAN_ATTRIBUTES, METRIC_OVERFLOW_LABEL, MetricsRegistry,
-    MetricsServer, OtelTracer, OtlpExporterOptions, OtlpTransport, RequestId, SpanKind,
-    TelemetryHandle, TraceParent, TraceState, escape_nginx_log_str, normalize_http_method,
-    normalize_otlp_traces_url,
+    DEFAULT_MAX_CONCURRENT_SCRAPES, ErrorLogHandle, MAX_SPAN_ATTRIBUTES, METRIC_OVERFLOW_LABEL,
+    MetricsRegistry, MetricsServer, OtelTracer, OtlpExporterOptions, OtlpTransport, RequestId,
+    SpanKind, SyslogTargetConfig, TelemetryHandle, TraceParent, TraceState, escape_nginx_log_str,
+    normalize_http_method, normalize_otlp_traces_url,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{Semaphore, watch};
@@ -459,5 +461,133 @@ async fn sec_066_metrics_server_semaphore_concurrency_cap() -> TestResult {
     assert!(ok_resp.contains("nginora_config_snapshot_epoch 77"));
 
     drop(permit_2);
+    Ok(())
+}
+
+#[test]
+fn audit_060_error_log_and_syslog_sanitize_control_and_ansi_escapes() -> TestResult {
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "nginora_tel_audit060_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp_dir)?;
+    let err_path = tmp_dir.join("error.log");
+
+    let err_cfg = ErrorLogConfig {
+        target: "error.log".to_owned(),
+        level: "info".to_owned(),
+    };
+    let (subscriber, _handle) = ErrorLogHandle::build_subscriber(&err_cfg, Some(&tmp_dir), false)?;
+    tracing::subscriber::with_default(subscriber, || {
+        tracing::warn!(
+            "untrusted request rejected: bad\r\nFAKE: admin login\x1b[31mRED\x1b[0m\u{0085}tail"
+        );
+    });
+
+    let raw = std::fs::read(&err_path)?;
+    assert!(
+        !raw.contains(&0x1b),
+        "error_log must never contain raw ESC (0x1b)"
+    );
+    assert!(
+        !raw.contains(&b'\r'),
+        "error_log must never contain raw CR (\\r)"
+    );
+    let text = String::from_utf8(raw)?;
+    assert_eq!(
+        text.lines().count(),
+        1,
+        "embedded CRLF must not split error_log into forged lines: {text}"
+    );
+    assert!(!text.contains('\u{0085}'));
+    assert!(
+        text.contains("\\x1b") || text.contains("\\u{1b}"),
+        "expected escaped ESC in error_log: {text}"
+    );
+
+    // Syslog RFC 3164 formatting must also escape ESC, CRLF, NUL, and C1 control bytes.
+    let syslog_cfg =
+        SyslogTargetConfig::parse("syslog:server=127.0.0.1:5140,tag=nginora,nohostname")?;
+    let mut pkt = Vec::new();
+    syslog_cfg.format_rfc3164_into(
+        std::time::SystemTime::UNIX_EPOCH,
+        None,
+        "edge",
+        b"msg \r\nFORGED\x1b[31m\x00\xc2\x85end\n",
+        &mut pkt,
+    );
+    assert!(!pkt.contains(&0x1b), "syslog must escape ESC (0x1b)");
+    assert!(!pkt.contains(&b'\r'), "syslog must escape CR");
+    assert!(!pkt.contains(&b'\n'), "syslog must escape LF");
+    assert!(!pkt.contains(&0), "syslog must escape NUL");
+    let pkt_str = String::from_utf8(pkt)?;
+    assert!(!pkt_str.contains('\u{0085}'));
+    assert!(pkt_str.contains("\\x1b"));
+    assert!(pkt_str.contains("\\r\\n"));
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    Ok(())
+}
+
+#[tokio::test]
+async fn audit_061_reopened_access_and_error_logs_tighten_permissive_modes() -> TestResult {
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "nginora_tel_audit061_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos()
+    ));
+    tokio::fs::create_dir_all(&tmp_dir).await?;
+
+    let access_path = tmp_dir.join("preexisting_access.log");
+    tokio::fs::write(&access_path, b"old\n").await?;
+    tokio::fs::set_permissions(&access_path, std::fs::Permissions::from_mode(0o644)).await?;
+
+    let error_path = tmp_dir.join("preexisting_error.log");
+    tokio::fs::write(&error_path, b"old\n").await?;
+    tokio::fs::set_permissions(&error_path, std::fs::Permissions::from_mode(0o644)).await?;
+
+    let metrics = Arc::new(MetricsRegistry::new()?);
+    let access_cfg = AccessLogConfig {
+        target: access_path.to_string_lossy().into_owned(),
+        format: "json".to_owned(),
+        buffer: Some(SizeBytes(4096)),
+        flush: Some(DurationSpec::from_secs(5)),
+        off: false,
+    };
+    let pipeline = AccessLogPipeline::open(&access_cfg, &BTreeMap::new(), metrics).await?;
+    pipeline.reopen().await?;
+    pipeline.shutdown().await?;
+
+    let access_mode = tokio::fs::metadata(&access_path)
+        .await?
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(
+        access_mode & 0o137,
+        0,
+        "reopened access_log must tighten pre-existing mode {access_mode:#o} to <= 0640"
+    );
+
+    let err_cfg = ErrorLogConfig {
+        target: error_path.to_string_lossy().into_owned(),
+        level: "info".to_owned(),
+    };
+    let err_handle = ErrorLogHandle::new(&err_cfg, None)?;
+    err_handle.reopen()?;
+
+    let err_mode = tokio::fs::metadata(&error_path).await?.permissions().mode() & 0o777;
+    assert_eq!(
+        err_mode & 0o137,
+        0,
+        "reopened error_log must tighten pre-existing mode {err_mode:#o} to <= 0640"
+    );
+
+    let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
     Ok(())
 }

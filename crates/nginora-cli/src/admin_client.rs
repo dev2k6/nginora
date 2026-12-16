@@ -491,7 +491,15 @@ where
 
     let mut raw = Vec::with_capacity(4096);
     let max_u64 = u64::try_from(MAX_ADMIN_RESPONSE_BYTES).unwrap_or(16 * 1024 * 1024);
-    stream.take(max_u64).read_to_end(&mut raw).await?;
+    stream
+        .take(max_u64.saturating_add(1))
+        .read_to_end(&mut raw)
+        .await?;
+    if raw.len() > MAX_ADMIN_RESPONSE_BYTES {
+        return Err(AdminClientError::Protocol(format!(
+            "HTTP response exceeded maximum size limit of {MAX_ADMIN_RESPONSE_BYTES} bytes"
+        )));
+    }
     parse_http1_response(&raw)
 }
 

@@ -8,19 +8,24 @@
 //! - `NGN-SEC-072`: RustCrypto `sha2::Sha256` NIST FIPS 180-4 test vectors
 
 use std::fs;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use nginora_acme::{
-    AcmeChallenge, AcmeConfig, AcmeError, AcmeKeyType, AcmeManager, Alpn01ChallengeMap, BoxFuture,
-    CertPersistence, CloudflareDnsProvider, Dns01Provider, DnsHttpRequest, DnsHttpResponse,
-    DnsHttpTransport, Http01ChallengeMap, InstantAcmeClient, MockAcmeCaClient, Route53DnsProvider,
-    WebhookDnsProvider, dns01_record_fqdn, escape_xml_text, sha256_pure,
-    sign_mock_certificate_chain, verify_secret_file_mode_0600,
+    ACME_TLS_ALPN_PROTOCOL, AcmeChallenge, AcmeConfig, AcmeError, AcmeKeyType, AcmeManager,
+    Alpn01ChallengeMap, BoxFuture, CertPersistence, CloudflareDnsProvider, Dns01Provider,
+    DnsHttpRequest, DnsHttpResponse, DnsHttpTransport, Http01ChallengeMap, InstantAcmeClient,
+    IssuedCertificate, MockAcmeCaClient, PinnedReqwestDnsHttpTransport, Route53DnsProvider,
+    WebhookDnsProvider, dns01_record_fqdn, escape_xml_text, extract_tls_alpn01_acme_identifier,
+    parse_leaf_cert_metadata_from_der, resolve_and_validate_acme_directory_url,
+    resolve_and_validate_dns_url, sanitize_domain_dir_name, sha256_pure,
+    sign_mock_certificate_chain, validate_acme_config, validate_acme_directory_url,
+    validate_resolved_ssrf_addrs, verify_secret_file_mode_0600,
 };
-use nginora_config::SecretString;
+use nginora_config::{DiagnosticCode, NginoraConfig, SecretString, ServerConfig};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -450,4 +455,252 @@ fn sec_072_sha256_matches_nist_fips_180_4_vectors() {
             0x19, 0xdb, 0x06, 0xc1,
         ]
     );
+}
+
+#[tokio::test]
+async fn audit_070_tls_alpn01_rejects_mixed_or_empty_alpn_lists() -> TestResult {
+    let alpn_map = Alpn01ChallengeMap::new();
+    let digest = sha256_pure(b"token_alpn.thumbprint");
+    alpn_map.provision_async("alpn.example.com", digest).await?;
+
+    // Exclusive `acme-tls/1` succeeds.
+    assert!(
+        alpn_map
+            .resolve_handshake("alpn.example.com", [ACME_TLS_ALPN_PROTOCOL])
+            .is_some()
+    );
+    // Mixed HTTP/ALPN lists (RFC 8737 downgrade/cross-protocol) MUST return None.
+    assert!(
+        alpn_map
+            .resolve_handshake(
+                "alpn.example.com",
+                [ACME_TLS_ALPN_PROTOCOL, b"h2".as_slice()]
+            )
+            .is_none()
+    );
+    assert!(
+        alpn_map
+            .resolve_handshake(
+                "alpn.example.com",
+                [b"http/1.1".as_slice(), ACME_TLS_ALPN_PROTOCOL]
+            )
+            .is_none()
+    );
+    assert!(
+        alpn_map
+            .resolve_handshake("alpn.example.com", std::iter::empty::<&[u8]>())
+            .is_none()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn audit_029_acme_directory_enforces_https_and_ssrf_policy() -> TestResult {
+    // Public HTTPS & explicit loopback (for local Pebble tests) succeed.
+    assert!(validate_acme_directory_url("https://acme-v02.api.letsencrypt.org/directory").is_ok());
+    assert!(validate_acme_directory_url("http://127.0.0.1:14000/dir").is_ok());
+    assert!(validate_acme_directory_url("http://[::1]:14000/dir").is_ok());
+    assert!(validate_acme_directory_url("http://localhost:14000/dir").is_ok());
+
+    // Non-loopback plaintext HTTP and SSRF targets MUST be rejected.
+    for bad in [
+        "",
+        "http://acme-v02.api.letsencrypt.org/directory",
+        "http://10.0.0.1/dir",
+        "https://169.254.169.254/latest/meta-data",
+        "https://10.1.2.3/dir",
+        "https://192.168.1.10/dir",
+        "https://[::ffff:169.254.169.254]/dir",
+        "https://[fc00::1]/dir",
+        "https://[fe80::1]/dir",
+        "https://metadata.google.internal/dir",
+        "https://user:pass@acme-v02.api.letsencrypt.org/directory",
+        "https://acme-v02.api.letsencrypt.org/directory#frag",
+    ] {
+        assert!(
+            validate_acme_directory_url(bad).is_err(),
+            "expected ACME directory `{bad}` to be rejected"
+        );
+    }
+
+    // `validate_acme_config` emits E0103 when enabled server uses forbidden directory URL.
+    let mut bad_cfg = NginoraConfig {
+        acme: Some(AcmeConfig {
+            email: "ops@example.com".to_owned(),
+            directory: "http://acme-v02.api.letsencrypt.org/directory".to_owned(),
+            ..AcmeConfig::default()
+        }),
+        ..NginoraConfig::default()
+    };
+    bad_cfg.http.servers.push(ServerConfig {
+        server_names: vec!["app.example.com".to_owned()],
+        acme_enabled: true,
+        ..ServerConfig::default()
+    });
+    let diags = validate_acme_config(&bad_cfg);
+    assert!(
+        diags.iter().any(|d| d.code == DiagnosticCode::E0103),
+        "expected E0103 diagnostic for plaintext non-loopback ACME directory, got {diags:?}"
+    );
+
+    // Runtime `InstantAcmeClient::get_or_create_account` fails closed on SSRF directory before disk/CA.
+    let tmp = TempDirGuard::new("audit029")?;
+    let client = InstantAcmeClient::new(
+        CertPersistence::new(tmp.path()),
+        Http01ChallengeMap::new(),
+        Alpn01ChallengeMap::new(),
+        None,
+    );
+    let ssrf_cfg = AcmeConfig {
+        directory: "https://169.254.169.254/dir".to_owned(),
+        ..AcmeConfig::default()
+    };
+    assert!(client.get_or_create_account(&ssrf_cfg).await.is_err());
+
+    assert!(
+        resolve_and_validate_acme_directory_url("https://10.20.30.40/dir")
+            .await
+            .is_err()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn audit_054_dns_ssrf_blocks_resolved_private_and_metadata_ips() -> TestResult {
+    let private_addrs = [SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5)), 443)];
+    let metadata_addrs = [SocketAddr::new(
+        IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)),
+        443,
+    )];
+    let v6_ula_addrs = [SocketAddr::new(
+        IpAddr::V6(Ipv6Addr::new(0xfd12, 0x3456, 0, 0, 0, 0, 0, 1)),
+        443,
+    )];
+    let v4_mapped_loopback = [SocketAddr::new(
+        IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped()),
+        443,
+    )];
+
+    for bad_addrs in [
+        private_addrs.as_slice(),
+        metadata_addrs.as_slice(),
+        v6_ula_addrs.as_slice(),
+        v4_mapped_loopback.as_slice(),
+    ] {
+        assert!(validate_resolved_ssrf_addrs(bad_addrs, "test").is_err());
+    }
+    assert!(validate_resolved_ssrf_addrs(&[], "test").is_err());
+
+    let public_addrs = [SocketAddr::new(
+        IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)),
+        443,
+    )];
+    assert_eq!(
+        validate_resolved_ssrf_addrs(&public_addrs, "test")?.as_slice(),
+        public_addrs.as_slice()
+    );
+
+    // `PinnedReqwestDnsHttpTransport` fails closed against localhost/SSRF targets and disables redirects.
+    let transport = PinnedReqwestDnsHttpTransport::default();
+    assert!(transport.redirects_disabled());
+    assert!(
+        resolve_and_validate_dns_url("https://localhost/webhook")
+            .await
+            .is_err()
+    );
+    assert!(
+        transport
+            .execute(DnsHttpRequest {
+                method: "POST".to_owned(),
+                url: "https://127.0.0.1/hook".to_owned(),
+                bearer_token: None,
+                headers: Vec::new(),
+                body: None,
+                follow_redirects: false,
+            })
+            .await
+            .is_err()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn audit_072_storage_rejects_underscore_collision_and_mismatched_keypair() -> TestResult {
+    for bad_domain in [
+        "_wildcard_.example.com",
+        "foo_bar.example.com",
+        ".hidden.example.com",
+    ] {
+        assert!(
+            sanitize_domain_dir_name(bad_domain).is_err(),
+            "expected domain `{bad_domain}` to be rejected"
+        );
+    }
+
+    let tmp = TempDirGuard::new("audit072")?;
+    let persistence = CertPersistence::new(tmp.path());
+
+    let cert_a = sign_mock_certificate_chain(
+        &["alpha.example.com".to_owned()],
+        AcmeKeyType::EcdsaP256,
+        Duration::from_secs(30 * 86_400),
+        "Pair CA",
+    )?;
+    let cert_b = sign_mock_certificate_chain(
+        &["beta.example.com".to_owned()],
+        AcmeKeyType::EcdsaP256,
+        Duration::from_secs(30 * 86_400),
+        "Pair CA",
+    )?;
+
+    let mismatched = IssuedCertificate {
+        privkey_pem: cert_b.privkey_pem.clone(),
+        ..cert_a.clone()
+    };
+    assert!(
+        persistence.save_certificate(mismatched).await.is_err(),
+        "saving certificate with mismatched private key MUST fail"
+    );
+
+    persistence.save_certificate(cert_a).await?;
+    // Corrupt persisted privkey on disk with another key -> load MUST reject mismatch.
+    let cert_dir = persistence.cert_dir_for("alpha.example.com")?;
+    let privkey_path = cert_dir.join("privkey.pem");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&privkey_path, fs::Permissions::from_mode(0o600))?;
+    }
+    fs::write(&privkey_path, cert_b.privkey_pem.expose())?;
+    assert!(
+        persistence
+            .load_certificate("alpha.example.com")
+            .await
+            .is_err(),
+        "loading certificate with mismatched private key on disk MUST fail"
+    );
+    Ok(())
+}
+
+#[test]
+fn audit_075_der_parser_rejects_non_canonical_lengths_and_trailing_bytes() -> TestResult {
+    // Valid SEQUENCE (0x30) + canonical length 0x00, or constructed invalid length 0x81 0x05 (< 128).
+    let non_minimal_long_form = [0x30, 0x81, 0x05, 0x30, 0x03, 0x01, 0x01, 0xFF];
+    assert!(parse_leaf_cert_metadata_from_der(&non_minimal_long_form).is_err());
+
+    let leading_zero_len = [0x30, 0x82, 0x00, 0x02, 0x01, 0x00];
+    assert!(extract_tls_alpn01_acme_identifier(&leading_zero_len).is_err());
+
+    // Valid leaf cert DER with appended trailing garbage MUST be rejected.
+    let cert = sign_mock_certificate_chain(
+        &["der.example.com".to_owned()],
+        AcmeKeyType::EcdsaP256,
+        Duration::from_secs(30 * 86_400),
+        "DER Test CA",
+    )?;
+    let mut der = nginora_acme::extract_first_cert_der_from_pem(&cert.fullchain_pem)?;
+    assert!(parse_leaf_cert_metadata_from_der(&der).is_ok());
+    der.extend_from_slice(&[0x00, 0x01, 0x02]);
+    assert!(parse_leaf_cert_metadata_from_der(&der).is_err());
+    Ok(())
 }

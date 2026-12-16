@@ -265,7 +265,11 @@ fn redis_endpoint_url_parsing_and_sha1_vectors() -> TestResult {
     assert_eq!(ep3.port, 6379);
     assert_eq!(ep3.db, 0);
 
-    assert!(RedisEndpoint::parse("rediss://127.0.0.1:6379").is_err());
+    let ep_tls = RedisEndpoint::parse("rediss://127.0.0.1:6379")?;
+    assert!(ep_tls.tls);
+    assert_eq!(ep_tls.host, "127.0.0.1");
+    assert_eq!(ep_tls.port, 6379);
+    assert!(!ep3.tls);
     assert!(RedisEndpoint::parse("http://127.0.0.1:6379").is_err());
     Ok(())
 }

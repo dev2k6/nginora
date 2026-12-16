@@ -20,6 +20,7 @@
 //!   auth failing closed (`401`) on `None` peer, RustCrypto `sha2` length-prefixed `v2` audit hash
 //!   chain with restart tail resumption, and `422` validation failure audit logging.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -27,20 +28,24 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use axum::body::{Body, to_bytes};
 use axum::http::header::{
-    AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, HOST, ORIGIN, X_CONTENT_TYPE_OPTIONS,
+    AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, HOST, ORIGIN, RETRY_AFTER, X_CONTENT_TYPE_OPTIONS,
 };
 use axum::http::{Method, Request, StatusCode};
 use nginora_admin::{
     ActorIdentity, AdminApiConfig, AdminBindTarget, AdminServer, AuditListResponse, AuditLog,
-    AuditRecordInput, AuthConfig, BearerTokenSpec, CertListResponse, ConnectionPeer,
-    ControlPlaneCoordinator, DefaultRuntimeHooks, ErrorEnvelope, Role, RuntimeOverlay,
-    RuntimeSnapshot, ValidationResponse, build_admin_ssl_acceptor, format_conf_token,
+    AuditRecordInput, AuthConfig, BearerTokenSpec, CLUSTER_NONCE_HEADER, CLUSTER_SIGNATURE_HEADER,
+    CLUSTER_TIMESTAMP_HEADER, CertListResponse, ClientCertIdentity, ClusterAcmeHttp01Token,
+    ClusterReplayCache, ClusterSyncClient, ConnectionPeer, ControlPlaneCoordinator,
+    DASHBOARD_APP_JS, DEFAULT_AUTH_MAX_FAILURES, DefaultRuntimeHooks, ErrorEnvelope, Role,
+    RuntimeOverlay, RuntimeSnapshot, ValidationResponse, build_admin_ssl_acceptor,
+    compute_cluster_signature, compute_cluster_signature_with_nonce, format_conf_token,
     render_config_as_conf,
 };
 use nginora_config::{
-    AcmeChallenge, AcmeConfig, CompileOptions, ListenConfig, LocationConfig, LocationModifier,
-    MetricsConfig, NginoraConfig, ReloadTier, SecretString, ServerConfig, UpstreamConfig,
-    UpstreamServerConfig, WafConfig, WafMode, WafRuleset,
+    AcmeChallenge, AcmeConfig, AuthJwtConfig, ClusterConfig, CompileOptions, DurationSpec,
+    IpBanEntry, ListenConfig, LocationConfig, LocationModifier, MetricsConfig, NginoraConfig,
+    ReloadTier, SecretString, ServerConfig, ServerOverrideState, UpstreamConfig,
+    UpstreamServerConfig, UpstreamServerOverride, WafConfig, WafMode, WafRuleset,
 };
 use openssl::asn1::Asn1Time;
 use openssl::bn::BigNum;
@@ -1401,5 +1406,601 @@ async fn sec_052_063_072_constant_time_auth_fail_closed_none_peer_and_audit_chai
 
     let _ = std::fs::remove_file(&audit_path);
     let _ = std::fs::remove_file(&audit_422_path);
+    Ok(())
+}
+
+#[tokio::test]
+async fn audit_009_admin_bearer_tokens_hot_reload_via_arc_swap() -> TestResult {
+    let conf_v1 = r#"
+admin_api {
+    listen 127.0.0.1:9443;
+    bearer_token "admin:tok-admin-sec";
+    allow_api_config_push on;
+}
+http {
+    upstream api_backend {
+        server 198.51.100.10:8080;
+    }
+    server {
+        listen 80;
+        server_name api.example.com;
+        location / {
+            proxy_pass http://api_backend;
+        }
+    }
+}
+"#;
+    let base_v1 = nginora_config::compile_from_str(conf_v1)
+        .map_err(|e| format!("compile failed: {e:?}"))?
+        .config;
+    let admin_v1 = base_v1
+        .admin_api
+        .clone()
+        .ok_or("missing admin_api in base_v1")?;
+
+    let snap = RuntimeSnapshot::bootstrap(1, base_v1).into_shared();
+    let coord = Arc::new(ControlPlaneCoordinator::new(snap, admin_v1, None));
+    let router = AdminServer::new(Arc::clone(&coord)).router();
+
+    let conf_v2 = r#"
+admin_api {
+    listen 127.0.0.1:9443;
+    bearer_token "admin:tok-rotated-new";
+    allow_api_config_push on;
+}
+http {
+    upstream api_backend {
+        server 198.51.100.10:8080;
+    }
+    server {
+        listen 80;
+        server_name api.example.com;
+        location / {
+            proxy_pass http://api_backend;
+        }
+    }
+}
+"#;
+
+    let reload_req = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/config/reload")
+        .header(AUTHORIZATION, "Bearer tok-admin-sec")
+        .header(CONTENT_TYPE, "text/plain")
+        .body(Body::from(conf_v2))?;
+    assert_eq!(
+        router.clone().oneshot(reload_req).await?.status(),
+        StatusCode::OK
+    );
+
+    // Old token MUST be rejected immediately without process restart.
+    let old_tok_req = Request::builder()
+        .method(Method::GET)
+        .uri("/v1/health")
+        .header(AUTHORIZATION, "Bearer tok-admin-sec")
+        .body(Body::empty())?;
+    assert_eq!(
+        router.clone().oneshot(old_tok_req).await?.status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    // Rotated token MUST authenticate immediately.
+    let new_tok_req = Request::builder()
+        .method(Method::GET)
+        .uri("/v1/health")
+        .header(AUTHORIZATION, "Bearer tok-rotated-new")
+        .body(Body::empty())?;
+    assert_eq!(router.oneshot(new_tok_req).await?.status(), StatusCode::OK);
+    Ok(())
+}
+
+#[test]
+fn audit_028_mtls_least_privileged_ou_and_no_dn_comma_spoofing() {
+    let default_auth = AuthConfig::from_admin_config(&AdminApiConfig::default());
+    assert_eq!(default_auth.mtls_default_role, Role::Viewer);
+
+    // Embedded `OU=admin` inside CN string MUST NOT escalate without ASN.1 OU entry.
+    let spoofed = ClientCertIdentity::from_verified_subject(
+        "CN=attacker,OU=admin".to_owned(),
+        None,
+        Role::Viewer,
+    );
+    assert_eq!(spoofed.role, Role::Viewer);
+
+    // Multi-OU certs MUST resolve to the least-privileged matching role.
+    let multi_ou = default_auth.resolve_mtls_identity_with_ous(
+        "CN=multi-ou".to_owned(),
+        &["admins".to_owned(), "viewers".to_owned()],
+    );
+    assert_eq!(multi_ou.role, Role::Viewer);
+}
+
+#[tokio::test]
+async fn audit_030_cluster_hmac_replay_cache_and_nonce_binding() -> TestResult {
+    let secret = SecretString::new("cluster-replay-test-secret");
+    let mut cfg = valid_base_config();
+    cfg.cluster = Some(ClusterConfig {
+        nodes: Vec::new(),
+        secret: Some(secret.clone()),
+        sync_interval: DurationSpec::from_secs(5),
+    });
+    let snap = RuntimeSnapshot::bootstrap(1, cfg).into_shared();
+    let coord = Arc::new(ControlPlaneCoordinator::new(
+        snap,
+        admin_cfg_with_tokens(),
+        None,
+    ));
+    let router = AdminServer::new(Arc::clone(&coord)).router();
+
+    let payload = coord.build_cluster_sync_payload("node-replay").await;
+    let body = serde_json::to_vec(&payload)?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs();
+    let nonce = "abcdef0123456789abcdef0123456789";
+    let sig = compute_cluster_signature_with_nonce(
+        &secret,
+        now,
+        nonce,
+        "POST",
+        "/v1/cluster/sync",
+        &body,
+    );
+
+    let first_req = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/cluster/sync")
+        .header(CONTENT_TYPE, "application/json")
+        .header(CLUSTER_TIMESTAMP_HEADER, now.to_string())
+        .header(CLUSTER_NONCE_HEADER, nonce)
+        .header(CLUSTER_SIGNATURE_HEADER, sig.clone())
+        .body(Body::from(body.clone()))?;
+    assert_eq!(
+        router.clone().oneshot(first_req).await?.status(),
+        StatusCode::OK
+    );
+
+    // Replaying the identical signed request + nonce within the replay window MUST return 401.
+    let replay_req = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/cluster/sync")
+        .header(CONTENT_TYPE, "application/json")
+        .header(CLUSTER_TIMESTAMP_HEADER, now.to_string())
+        .header(CLUSTER_NONCE_HEADER, nonce)
+        .header(CLUSTER_SIGNATURE_HEADER, sig)
+        .body(Body::from(body.clone()))?;
+    assert_eq!(
+        router.clone().oneshot(replay_req).await?.status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    // Legacy unsigned-nonce requests also trigger duplicate-MAC replay protection.
+    let legacy_sig = compute_cluster_signature(&secret, now, "POST", "/v1/cluster/sync", &body);
+    let legacy_first = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/cluster/sync")
+        .header(CONTENT_TYPE, "application/json")
+        .header(CLUSTER_TIMESTAMP_HEADER, now.to_string())
+        .header(CLUSTER_SIGNATURE_HEADER, legacy_sig.clone())
+        .body(Body::from(body.clone()))?;
+    assert_eq!(
+        router.clone().oneshot(legacy_first).await?.status(),
+        StatusCode::OK
+    );
+    let legacy_replay = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/cluster/sync")
+        .header(CONTENT_TYPE, "application/json")
+        .header(CLUSTER_TIMESTAMP_HEADER, now.to_string())
+        .header(CLUSTER_SIGNATURE_HEADER, legacy_sig)
+        .body(Body::from(body))?;
+    assert_eq!(
+        router.oneshot(legacy_replay).await?.status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    // Direct cache duplicate detection check.
+    let cache = ClusterReplayCache::new();
+    cache.check_and_record("nonce:n1".to_owned(), now, now, 60)?;
+    assert!(
+        cache
+            .check_and_record("nonce:n1".to_owned(), now, now, 60)
+            .is_err()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn audit_031_cluster_sync_tombstones_revision_and_acme_ttl() -> TestResult {
+    let snap = RuntimeSnapshot::bootstrap(1, valid_base_config()).into_shared();
+    let coord = Arc::new(ControlPlaneCoordinator::new(
+        snap,
+        admin_cfg_with_tokens(),
+        None,
+    ));
+    let actor = ActorIdentity::local_signal("test");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs();
+
+    // Register local ACME token, then revoke it; register & delete ban to establish rev=2 + tombstones.
+    coord
+        .register_acme_http01_token(
+            "tok_revoked_01".to_owned(),
+            "tok_revoked_01.key".to_owned(),
+            None,
+        )
+        .await?;
+    coord.remove_acme_http01_token("tok_revoked_01").await;
+
+    let mut rev2_sync = coord.build_cluster_sync_payload("peer-rev2").await;
+    rev2_sync.overlay_revision = 5;
+    let cidr_net: ipnet::IpNet = "203.0.113.88/32".parse()?;
+    rev2_sync
+        .revoked_bans
+        .insert("203.0.113.88/32".to_owned(), now + 10);
+    rev2_sync
+        .overlay
+        .waf_mode_overrides
+        .insert("http".to_owned(), WafMode::Block);
+    coord.apply_cluster_sync(rev2_sync).await?;
+
+    // Stale lower-revision payload MUST NOT resurrect revoked ban, decrement revision, inject weight=0, or mutate modes.
+    let mut stale = coord.build_cluster_sync_payload("stale-peer").await;
+    stale.overlay_revision = 1;
+    stale.sent_at_unix = now;
+    stale.revoked_bans.clear();
+    stale.overlay.ip_bans.insert(
+        "203.0.113.88/32".to_owned(),
+        IpBanEntry {
+            cidr: cidr_net,
+            expires_at_unix: Some(now + 600),
+            reason: "stale-resurrection".to_owned(),
+            created_by: "stale-peer".to_owned(),
+        },
+    );
+    stale.overlay.server_overrides.insert(
+        "api_backend".to_owned(),
+        BTreeMap::from([(
+            "198.51.100.10:8080".to_owned(),
+            UpstreamServerOverride {
+                state: ServerOverrideState::Down,
+                weight: Some(0),
+            },
+        )]),
+    );
+    stale.acme_http01_tokens.push(ClusterAcmeHttp01Token {
+        token: "tok_revoked_01".to_owned(),
+        key_authorization: "tok_revoked_01.stale".to_owned(),
+        expires_at_unix: Some(now + 300),
+    });
+    stale.acme_http01_tokens.push(ClusterAcmeHttp01Token {
+        token: "tok_fresh_bounded".to_owned(),
+        key_authorization: "tok_fresh_bounded.key".to_owned(),
+        expires_at_unix: None,
+    });
+
+    let resp = coord.apply_cluster_sync(stale).await?;
+    assert_eq!(resp.overlay_revision, 5);
+    assert_eq!(resp.active_bans, 0);
+    assert!(coord.acme_http01().get_token("tok_revoked_01").is_none());
+    assert!(coord.acme_http01().get_token("tok_fresh_bounded").is_some());
+
+    let exported = coord.export_cluster_state().await;
+    let fresh_exported = exported
+        .acme_http01_tokens
+        .iter()
+        .find(|t| t.token == "tok_fresh_bounded")
+        .ok_or("missing bounded ACME token")?;
+    assert!(
+        fresh_exported.expires_at_unix.is_some(),
+        "ACME token replicated without expiry must be assigned a bounded TTL"
+    );
+    let _ = actor;
+    Ok(())
+}
+
+#[tokio::test]
+async fn audit_052_auth_failure_rate_limiting_and_429_retry_after() -> TestResult {
+    let snap = RuntimeSnapshot::bootstrap(1, valid_base_config()).into_shared();
+    let coord = Arc::new(ControlPlaneCoordinator::new(
+        snap,
+        admin_cfg_with_tokens(),
+        None,
+    ));
+    let router = AdminServer::new(coord).router();
+
+    for attempt in 0..DEFAULT_AUTH_MAX_FAILURES {
+        let mut req = Request::builder()
+            .method(Method::GET)
+            .uri("/v1/health")
+            .header(HOST, "127.0.0.1:9443")
+            .header(AUTHORIZATION, "Bearer wrong-token")
+            .body(Body::empty())?;
+        req.extensions_mut().insert(ConnectionPeer::Tcp {
+            remote_addr: format!("203.0.113.99:{}", 50_000 + attempt),
+            mtls_client: None,
+        });
+        assert_eq!(
+            router.clone().oneshot(req).await?.status(),
+            StatusCode::UNAUTHORIZED
+        );
+    }
+
+    // Subsequent attempt from the same peer IP (even on a new ephemeral port) MUST hit 429 + Retry-After.
+    let mut blocked_req = Request::builder()
+        .method(Method::GET)
+        .uri("/v1/health")
+        .header(HOST, "127.0.0.1:9443")
+        .header(AUTHORIZATION, "Bearer tok-admin-sec")
+        .body(Body::empty())?;
+    blocked_req.extensions_mut().insert(ConnectionPeer::Tcp {
+        remote_addr: "203.0.113.99:59999".to_owned(),
+        mtls_client: None,
+    });
+    let blocked_resp = router.clone().oneshot(blocked_req).await?;
+    assert_eq!(blocked_resp.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(blocked_resp.headers().contains_key(RETRY_AFTER));
+
+    // Distinct legitimate peer IP remains unaffected.
+    let mut other_ip_req = Request::builder()
+        .method(Method::GET)
+        .uri("/v1/health")
+        .header(HOST, "127.0.0.1:9443")
+        .header(AUTHORIZATION, "Bearer tok-viewer-sec")
+        .body(Body::empty())?;
+    other_ip_req.extensions_mut().insert(ConnectionPeer::Tcp {
+        remote_addr: "203.0.113.100:51000".to_owned(),
+        mtls_client: None,
+    });
+    assert_eq!(router.oneshot(other_ip_req).await?.status(), StatusCode::OK);
+    Ok(())
+}
+
+#[tokio::test]
+async fn audit_053_dynamic_upstream_rejects_obfuscated_ip_and_wildcard_collision() -> TestResult {
+    let snap = RuntimeSnapshot::bootstrap(1, valid_base_config()).into_shared();
+    let coord = Arc::new(ControlPlaneCoordinator::new(
+        snap,
+        admin_cfg_with_tokens(),
+        None,
+    ));
+    let router = AdminServer::new(coord).router();
+
+    for forbidden in [
+        "0x7f000001:8080",
+        "2130706433:8080",
+        "0177.0.0.1:8080",
+        "127.1:8080",
+        "0.0.0.0:9443",
+        "[::]:9443",
+        "0.0.0.0:9100",
+    ] {
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/v1/upstreams/api_backend/servers")
+            .header(AUTHORIZATION, "Bearer tok-operator-sec")
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(format!(r#"{{"addr":"{forbidden}"}}"#)))?;
+        assert_eq!(
+            router.clone().oneshot(req).await?.status(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "expected obfuscated/wildcard upstream target `{forbidden}` to be rejected with 422"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn audit_055_056_057_058_075_csrf_ssrf_audit_parity_and_uds_mode() -> TestResult {
+    // 1. NGN-AUDIT-055: Multiple Host headers or cross-site Sec-Fetch-Site among multiple values -> 403.
+    let snap = RuntimeSnapshot::bootstrap(1, valid_base_config()).into_shared();
+    let strict_hooks = Arc::new(
+        DefaultRuntimeHooks::new().with_compile_options(CompileOptions {
+            strict: true,
+            ..CompileOptions::default()
+        }),
+    );
+    let coord = Arc::new(ControlPlaneCoordinator::with_hooks(
+        snap,
+        admin_cfg_with_tokens(),
+        None,
+        strict_hooks,
+    ));
+    let router = AdminServer::new(coord).router();
+
+    let multi_host = Request::builder()
+        .method(Method::GET)
+        .uri("/v1/health")
+        .header(AUTHORIZATION, "Bearer tok-viewer-sec")
+        .header(HOST, "127.0.0.1:9443")
+        .header(HOST, "evil.example:9443")
+        .body(Body::empty())?;
+    assert_eq!(
+        router.clone().oneshot(multi_host).await?.status(),
+        StatusCode::FORBIDDEN
+    );
+
+    let multi_sfs = Request::builder()
+        .method(Method::GET)
+        .uri("/v1/health")
+        .header(AUTHORIZATION, "Bearer tok-viewer-sec")
+        .header(HOST, "127.0.0.1:9443")
+        .header("Sec-Fetch-Site", "same-origin")
+        .header("Sec-Fetch-Site", "cross-site")
+        .body(Body::empty())?;
+    assert_eq!(
+        router.clone().oneshot(multi_sfs).await?.status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // 2. NGN-AUDIT-056 & NGN-AUDIT-058: Validate API rejects insecure cluster/ACME URLs and enforces strict parity.
+    let mut bad_cluster_cfg = valid_base_config();
+    bad_cluster_cfg.cluster = Some(ClusterConfig {
+        nodes: vec!["http://10.0.0.2:9443".to_owned()],
+        secret: Some(SecretString::new("cluster-sec")),
+        sync_interval: DurationSpec::from_secs(5),
+    });
+    let val_cluster_req = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/config/validate")
+        .header(AUTHORIZATION, "Bearer tok-viewer-sec")
+        .header(CONTENT_TYPE, "application/json")
+        .body(Body::from(serde_json::to_string(&bad_cluster_cfg)?))?;
+    let val_cluster_resp = router.clone().oneshot(val_cluster_req).await?;
+    let val_cluster_body: ValidationResponse =
+        serde_json::from_slice(&to_bytes(val_cluster_resp.into_body(), usize::MAX).await?)?;
+    assert!(!val_cluster_body.valid);
+
+    let mut loopback_acme_cfg = valid_base_config();
+    loopback_acme_cfg.acme = Some(AcmeConfig {
+        email: "ops@example.com".to_owned(),
+        directory: "http://127.0.0.1:14000/dir".to_owned(),
+        ..AcmeConfig::default()
+    });
+    let val_acme_req = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/config/validate")
+        .header(AUTHORIZATION, "Bearer tok-viewer-sec")
+        .header(CONTENT_TYPE, "application/json")
+        .body(Body::from(serde_json::to_string(&loopback_acme_cfg)?))?;
+    let val_acme_resp = router.clone().oneshot(val_acme_req).await?;
+    let val_acme_body: ValidationResponse =
+        serde_json::from_slice(&to_bytes(val_acme_resp.into_body(), usize::MAX).await?)?;
+    assert!(!val_acme_body.valid);
+
+    let dummy_coord = Arc::new(ControlPlaneCoordinator::new(
+        RuntimeSnapshot::bootstrap(1, bad_cluster_cfg).into_shared(),
+        admin_cfg_with_tokens(),
+        None,
+    ));
+    let cluster_client = ClusterSyncClient::new(dummy_coord);
+    assert!(
+        cluster_client
+            .pull_peer_state("https://169.254.169.254/latest")
+            .await
+            .is_err()
+    );
+    assert!(
+        cluster_client
+            .pull_peer_state("https://peer.example.com?foo=bar")
+            .await
+            .is_err()
+    );
+
+    // 3. NGN-AUDIT-057: Prefix truncation of JSONL audit log starting at `seq: 2` MUST fail verification.
+    let audit_log = AuditLog::new(None);
+    let e1 = audit_log
+        .record(AuditRecordInput {
+            actor: ActorIdentity::local_signal("test"),
+            method: "POST".to_owned(),
+            path: "/v1/waf/bans".to_owned(),
+            status: 201,
+            prev_epoch: 1,
+            new_epoch: 2,
+            summary: "entry 1".to_owned(),
+        })
+        .await?;
+    let e2 = audit_log
+        .record(AuditRecordInput {
+            actor: ActorIdentity::local_signal("test"),
+            method: "DELETE".to_owned(),
+            path: "/v1/waf/bans".to_owned(),
+            status: 200,
+            prev_epoch: 2,
+            new_epoch: 3,
+            summary: "entry 2".to_owned(),
+        })
+        .await?;
+    let truncated_jsonl = format!("{}\n", serde_json::to_string(&e2)?);
+    let truncated_verify = AuditLog::verify_jsonl_str(&truncated_jsonl)?;
+    assert!(!truncated_verify.valid);
+    assert_eq!(truncated_verify.first_invalid_seq, Some(2));
+    let _ = e1;
+
+    // 4. NGN-AUDIT-075: World-accessible or special-bit UDS socket modes MUST be rejected, and
+    //    dashboard JS never uses persistent web storage.
+    assert!(
+        AdminBindTarget::from_config("unix:/run/nginora/admin.sock", Some(0o666), false).is_err()
+    );
+    assert!(
+        AdminBindTarget::from_config("unix:/run/nginora/admin.sock", Some(0o1777), false).is_err()
+    );
+    assert!(!DASHBOARD_APP_JS.contains("sessionStorage"));
+    assert!(!DASHBOARD_APP_JS.contains("localStorage"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn audit_042_rehydrates_existing_redacted_secrets_and_rejects_new_redacted_secrets()
+-> TestResult {
+    let mut base = valid_base_config();
+    base.cluster = Some(ClusterConfig {
+        nodes: Vec::new(),
+        secret: Some(SecretString::new("existing-cluster-hmac-secret")),
+        sync_interval: DurationSpec::from_secs(5),
+    });
+    base.acme = Some(AcmeConfig {
+        email: "ops@example.com".to_owned(),
+        dns_token: Some(SecretString::new("existing-dns-token-secret")),
+        challenge: AcmeChallenge::Dns01 {
+            provider: "cloudflare".to_owned(),
+        },
+        ..AcmeConfig::default()
+    });
+    let snap = RuntimeSnapshot::bootstrap(1, base.clone()).into_shared();
+    let coord = Arc::new(ControlPlaneCoordinator::new(
+        snap,
+        admin_cfg_with_tokens(),
+        None,
+    ));
+    let router = AdminServer::new(Arc::clone(&coord)).router();
+
+    // 1. Round-tripping existing base secrets serialized as `"[REDACTED]"` succeeds (`200 OK`)
+    //    and preserves the real underlying secrets on reload!
+    let mut roundtrip_cfg = base.clone();
+    roundtrip_cfg.http.server_tokens = true;
+    let roundtrip_json = serde_json::to_string(&roundtrip_cfg)?;
+    assert!(roundtrip_json.contains("[REDACTED]"));
+
+    let reload_ok = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/config/reload")
+        .header(AUTHORIZATION, "Bearer tok-admin-sec")
+        .header(CONTENT_TYPE, "application/json")
+        .body(Body::from(roundtrip_json))?;
+    assert_eq!(
+        router.clone().oneshot(reload_ok).await?.status(),
+        StatusCode::OK
+    );
+    let updated_base = coord.current_base_config().await;
+    assert_eq!(
+        updated_base
+            .cluster
+            .as_ref()
+            .and_then(|c| c.secret.as_ref())
+            .map(SecretString::expose),
+        Some("existing-cluster-hmac-secret")
+    );
+
+    // 2. Newly introduced secret field whose value is literally `"[REDACTED]"` MUST be rejected (`422`).
+    let mut injected_redacted = base;
+    injected_redacted.http.auth_jwt = Some(AuthJwtConfig {
+        realm: Some("api".to_owned()),
+        secret: Some(SecretString::new("[REDACTED]")),
+        alg: Some("HS256".to_owned()),
+        ..AuthJwtConfig::default()
+    });
+    let bad_json = serde_json::to_string(&injected_redacted)?;
+    let reload_err = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/config/reload")
+        .header(AUTHORIZATION, "Bearer tok-admin-sec")
+        .header(CONTENT_TYPE, "application/json")
+        .body(Body::from(bad_json))?;
+    assert_eq!(
+        router.oneshot(reload_err).await?.status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
     Ok(())
 }

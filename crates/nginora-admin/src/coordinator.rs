@@ -6,18 +6,19 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Write as _;
 use std::fs::OpenOptions;
 use std::io::Write;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use arc_swap::ArcSwap;
 use ipnet::IpNet;
-use nginora_acme::{Http01ChallengeMap, is_valid_acme_token};
+use nginora_acme::{Http01ChallengeMap, is_valid_acme_token, validate_acme_directory_url};
 use nginora_config::{
-    AdminApiConfig, CompileOptions, CompileOutput, ConfigDiff, DynamicUpstreamServer, IpBanEntry,
-    LbAlgorithm, LocationModifier, NginoraConfig, ReloadTier, RuntimeOverlay, ServerOverrideState,
-    Severity, UpstreamConfig, UpstreamServerOverride, WafMode, WafRuleset,
+    AdminApiConfig, AuthApiKeyConfig, AuthHmacConfig, AuthJwtConfig, CompileOptions, CompileOutput,
+    ConfigDiff, DynamicUpstreamServer, IpBanEntry, LbAlgorithm, LocationModifier, NginoraConfig,
+    ReloadTier, RuntimeOverlay, SecretString, ServerOverrideState, Severity, UpstreamConfig,
+    UpstreamServerOverride, WafConfig, WafMode, WafRuleset,
 };
 use nginora_proxy::{CertSource, CompiledCert, RuntimeSnapshot, SnapshotCompiler};
 use nginora_router::{HostMatchTier, LocationMatchTier};
@@ -26,7 +27,8 @@ use time::format_description::well_known::Rfc3339;
 use tokio::sync::Mutex;
 
 use crate::audit::{AuditLog, AuditRecordInput};
-use crate::auth::{ActorIdentity, AuthConfig};
+use crate::auth::{ActorIdentity, AuthConfig, AuthFailureLimiter};
+use crate::cluster::{ClusterReplayCache, parse_peer_endpoint};
 use crate::error::{AdminError, DiagnosticItem};
 use crate::models::{
     AcmeRenewResponse, AddUpstreamServerRequest, CachePurgeRequest, CachePurgeResponse,
@@ -157,6 +159,12 @@ pub trait RuntimeHooks: Send + Sync + 'static {
         Ok(())
     }
 
+    /// Returns the CLI [`CompileOptions`] (`strict`, `prefix_dir`, `global_directives`, etc.)
+    /// used so Admin API candidate validation matches `nginora -t` (`NGN-AUDIT-058`).
+    fn compile_options(&self) -> Option<CompileOptions> {
+        None
+    }
+
     /// Performs a dry-run route match explanation against the live `snapshot`.
     fn explain_route(
         &self,
@@ -226,6 +234,9 @@ impl DefaultRuntimeHooks {
 }
 
 impl RuntimeHooks for DefaultRuntimeHooks {
+    fn compile_options(&self) -> Option<CompileOptions> {
+        self.compile_options.clone()
+    }
     fn validate_disk_config(&self, path: &Path) -> Result<CompileOutput, AdminError> {
         match &self.compile_options {
             Some(opts) => nginora_config::validate_file_with_options(path, opts)
@@ -377,6 +388,12 @@ struct RollbackEntry {
 /// Retention window (`1 hour`) for revoked IP ban tombstones in cluster sync.
 const BAN_TOMBSTONE_TTL_SECS: u64 = 3600;
 
+/// Retention window (`30 minutes`) for revoked ACME HTTP-01 challenge tombstones.
+const ACME_TOMBSTONE_TTL_SECS: u64 = 1800;
+
+/// Default TTL (`15 minutes`) assigned to replicated ACME HTTP-01 tokens without explicit expiry.
+const DEFAULT_CLUSTER_ACME_TOKEN_TTL_SECS: u64 = 900;
+
 /// Rolling rate tracker for computing instantaneous RPS on `/v1/stats` without Data Plane locks.
 #[derive(Debug)]
 struct StatsRateWindow {
@@ -412,6 +429,7 @@ struct ControlPlaneState {
     ban_created_at: BTreeMap<String, String>,
     revoked_bans: BTreeMap<String, u64>,
     acme_tokens: BTreeMap<String, ClusterAcmeHttp01Token>,
+    revoked_acme_tokens: BTreeMap<String, u64>,
     overlay_revision: u64,
     rollback_history: VecDeque<RollbackEntry>,
     overlay_loaded_from_disk: bool,
@@ -426,8 +444,8 @@ struct ControlPlaneState {
 #[derive(Clone)]
 pub struct ControlPlaneCoordinator {
     snapshot: Arc<ArcSwap<RuntimeSnapshot>>,
-    admin_config: AdminApiConfig,
-    auth: AuthConfig,
+    admin_config: Arc<ArcSwap<AdminApiConfig>>,
+    auth: Arc<ArcSwap<AuthConfig>>,
     audit: AuditLog,
     hooks: Arc<dyn RuntimeHooks>,
     acme_http01: Http01ChallengeMap,
@@ -436,6 +454,8 @@ pub struct ControlPlaneCoordinator {
     mutation_queue: Arc<Mutex<ControlPlaneState>>,
     stats_rate_window: Arc<std::sync::Mutex<StatsRateWindow>>,
     cluster_health: Arc<std::sync::Mutex<ClusterSyncHealth>>,
+    auth_limiter: Arc<AuthFailureLimiter>,
+    cluster_replay_cache: Arc<ClusterReplayCache>,
 }
 
 impl ControlPlaneCoordinator {
@@ -506,6 +526,7 @@ impl ControlPlaneCoordinator {
             ban_created_at: BTreeMap::new(),
             revoked_bans: BTreeMap::new(),
             acme_tokens: BTreeMap::new(),
+            revoked_acme_tokens: BTreeMap::new(),
             overlay_revision: 0,
             rollback_history: VecDeque::with_capacity(admin_config.rollback_history_size.max(1)),
             overlay_loaded_from_disk,
@@ -514,8 +535,8 @@ impl ControlPlaneCoordinator {
 
         Self {
             snapshot,
-            admin_config,
-            auth,
+            admin_config: Arc::new(ArcSwap::from_pointee(admin_config)),
+            auth: Arc::new(ArcSwap::from_pointee(auth)),
             audit,
             hooks,
             acme_http01: Http01ChallengeMap::new(),
@@ -524,6 +545,8 @@ impl ControlPlaneCoordinator {
             mutation_queue: Arc::new(Mutex::new(state)),
             stats_rate_window: Arc::new(std::sync::Mutex::new(StatsRateWindow::new(now))),
             cluster_health: Arc::new(std::sync::Mutex::new(ClusterSyncHealth::default())),
+            auth_limiter: Arc::new(AuthFailureLimiter::default()),
+            cluster_replay_cache: Arc::new(ClusterReplayCache::new()),
         }
     }
 
@@ -543,15 +566,27 @@ impl ControlPlaneCoordinator {
 
     /// Overrides the [`AuthConfig`] (e.g., to register role-scoped tokens or UDS UID mappings).
     #[must_use]
-    pub fn with_auth(mut self, auth: AuthConfig) -> Self {
-        self.auth = auth;
+    pub fn with_auth(self, auth: AuthConfig) -> Self {
+        self.auth.store(Arc::new(auth));
         self
     }
 
-    /// Returns a reference to the [`AuthConfig`].
+    /// Loads the active [`AuthConfig`] atomically (hot-updated across config reloads).
     #[must_use]
-    pub const fn auth(&self) -> &AuthConfig {
-        &self.auth
+    pub fn auth(&self) -> Arc<AuthConfig> {
+        self.auth.load_full()
+    }
+
+    /// Returns a reference to the bounded authentication failure rate limiter (`NGN-AUDIT-052`).
+    #[must_use]
+    pub fn auth_limiter(&self) -> &AuthFailureLimiter {
+        &self.auth_limiter
+    }
+
+    /// Returns a reference to the bounded cluster HMAC replay cache (`NGN-AUDIT-030`).
+    #[must_use]
+    pub fn cluster_replay_cache(&self) -> &ClusterReplayCache {
+        &self.cluster_replay_cache
     }
 
     /// Returns a reference to the tamper-evident [`AuditLog`].
@@ -560,10 +595,10 @@ impl ControlPlaneCoordinator {
         &self.audit
     }
 
-    /// Returns a reference to the configured [`AdminApiConfig`].
+    /// Loads the active [`AdminApiConfig`] atomically (`NGN-AUDIT-009`).
     #[must_use]
-    pub const fn admin_config(&self) -> &AdminApiConfig {
-        &self.admin_config
+    pub fn admin_config(&self) -> Arc<AdminApiConfig> {
+        self.admin_config.load_full()
     }
 
     /// Returns a clone of the shared lock-free [`ArcSwap<RuntimeSnapshot>`] handle (`NGN-SEC-015`).
@@ -935,6 +970,7 @@ impl ControlPlaneCoordinator {
         let expires_at_unix = ttl_secs.map(|t| now.saturating_add(t.max(1)));
         self.acme_http01.insert(token.clone(), &key_authorization);
         let mut state = self.mutation_queue.lock().await;
+        state.revoked_acme_tokens.remove(&token);
         state.acme_tokens.insert(
             token.clone(),
             ClusterAcmeHttp01Token {
@@ -950,7 +986,12 @@ impl ControlPlaneCoordinator {
     pub async fn remove_acme_http01_token(&self, token: &str) {
         self.acme_http01.remove(token);
         let mut state = self.mutation_queue.lock().await;
-        state.acme_tokens.remove(token);
+        let existed = state.acme_tokens.remove(token).is_some();
+        if existed || is_valid_acme_token(token) {
+            state
+                .revoked_acme_tokens
+                .insert(token.to_owned(), now_unix_secs());
+        }
     }
 
     /// Exports local cluster state for `GET /v1/cluster/state`.
@@ -969,6 +1010,7 @@ impl ControlPlaneCoordinator {
             ban_created_at: state.ban_created_at.clone(),
             revoked_bans: state.revoked_bans.clone(),
             acme_http01_tokens,
+            revoked_acme_tokens: state.revoked_acme_tokens.clone(),
         }
     }
 
@@ -989,13 +1031,15 @@ impl ControlPlaneCoordinator {
             ban_created_at: state.ban_created_at.clone(),
             revoked_bans: state.revoked_bans.clone(),
             acme_http01_tokens,
+            revoked_acme_tokens: state.revoked_acme_tokens.clone(),
         }
     }
 
     /// Merges incoming peer state from `POST /v1/cluster/sync` (or `pull_peer_state`).
     ///
-    /// Replicates dynamic WAF IP bans (with expiry timestamps), runtime overlay overrides/epoch,
-    /// and ACME HTTP-01 challenge tokens while validating dynamic server targets against SSRF.
+    /// Replicates dynamic WAF IP bans (with expiry timestamps and tombstone resurrection guards),
+    /// monotonic runtime overlay overrides/epoch, validated dynamic servers, and TTL-bounded ACME
+    /// HTTP-01 challenge tokens while validating targets against SSRF (`NGN-AUDIT-031`).
     pub async fn apply_cluster_sync(
         &self,
         payload: ClusterSyncRequest,
@@ -1007,6 +1051,8 @@ impl ControlPlaneCoordinator {
         let now = now_unix_secs();
         prune_cluster_state_locked(&mut state, &self.acme_http01, now);
 
+        let admin_cfg = self.admin_config();
+        let is_newer_revision = payload.overlay_revision > state.overlay_revision;
         let mut new_overlay = state.overlay.clone();
         let mut new_created = state.ban_created_at.clone();
 
@@ -1016,18 +1062,30 @@ impl ControlPlaneCoordinator {
                 *entry = (*entry).max(*revoked_at);
             }
         }
-
-        // Apply peer ban revocations when the peer carries a strictly newer revision and no longer lists the ban.
-        if payload.overlay_revision > state.overlay_revision {
-            for cidr in payload.revoked_bans.keys() {
-                if !payload.overlay.ip_bans.contains_key(cidr) {
-                    new_overlay.ip_bans.remove(cidr);
-                    new_created.remove(cidr);
-                }
+        for (tok, revoked_at) in &payload.revoked_acme_tokens {
+            if now.saturating_sub(*revoked_at) <= ACME_TOMBSTONE_TTL_SECS {
+                let entry = state.revoked_acme_tokens.entry(tok.clone()).or_insert(0);
+                *entry = (*entry).max(*revoked_at);
             }
         }
 
-        // Merge active unexpired dynamic WAF IP bans (retaining longest TTL on conflict).
+        // Apply peer ban revocations whenever peer revision is strictly newer (or tombstone is newer than local creation).
+        for (cidr, revoked_at) in &state.revoked_bans {
+            if !payload.overlay.ip_bans.contains_key(cidr) && is_newer_revision {
+                new_overlay.ip_bans.remove(cidr);
+                new_created.remove(cidr);
+            } else if let Some(local_created) = new_created
+                .get(cidr)
+                .and_then(|s| parse_rfc3339_unix_secs(s))
+                && *revoked_at >= local_created
+                && !payload.overlay.ip_bans.contains_key(cidr)
+            {
+                new_overlay.ip_bans.remove(cidr);
+                new_created.remove(cidr);
+            }
+        }
+
+        // Merge active unexpired dynamic WAF IP bans unless shadowed by an active revocation tombstone.
         for (raw_cidr, incoming_ban) in &payload.overlay.ip_bans {
             if is_ban_expired(incoming_ban, now) {
                 continue;
@@ -1035,6 +1093,18 @@ impl ControlPlaneCoordinator {
             let canonical_net = incoming_ban.cidr.trunc();
             let canonical_cidr = canonical_net.to_string();
             if canonical_cidr != *raw_cidr {
+                continue;
+            }
+            let incoming_created_unix = payload
+                .ban_created_at
+                .get(&canonical_cidr)
+                .and_then(|s| parse_rfc3339_unix_secs(s))
+                .unwrap_or(payload.sent_at_unix);
+            if state
+                .revoked_bans
+                .get(&canonical_cidr)
+                .is_some_and(|rev_ts| !is_newer_revision || incoming_created_unix <= *rev_ts)
+            {
                 continue;
             }
 
@@ -1060,26 +1130,8 @@ impl ControlPlaneCoordinator {
             }
         }
 
-        // Merge upstream overrides, validated dynamic servers, and WAF mode overrides.
-        if payload.overlay_revision > state.overlay_revision
-            || (state.overlay.server_overrides.is_empty()
-                && !payload.overlay.server_overrides.is_empty())
-        {
-            for (upstream, map) in &payload.overlay.server_overrides {
-                let target = new_overlay
-                    .server_overrides
-                    .entry(upstream.clone())
-                    .or_default();
-                for (addr, ov) in map {
-                    target.insert(addr.clone(), ov.clone());
-                }
-            }
-        }
-
-        if payload.overlay_revision > state.overlay_revision
-            || (state.overlay.dynamic_servers.is_empty()
-                && !payload.overlay.dynamic_servers.is_empty())
-        {
+        // Merge validated dynamic servers strictly on newer revisions (never allow stale rollback).
+        if is_newer_revision {
             for (upstream, servers) in &payload.overlay.dynamic_servers {
                 if !state.base_config.http.upstreams.contains_key(upstream) {
                     continue;
@@ -1091,11 +1143,12 @@ impl ControlPlaneCoordinator {
                 for srv in servers {
                     if srv.weight == 0
                         || nginora_config::units::validate_upstream_peer_addr(&srv.addr).is_err()
-                        || validate_dynamic_upstream_target(
+                        || validate_dynamic_upstream_target_async(
                             &srv.addr,
-                            &self.admin_config,
+                            &admin_cfg,
                             &state.base_config,
                         )
+                        .await
                         .is_err()
                     {
                         continue;
@@ -1105,14 +1158,36 @@ impl ControlPlaneCoordinator {
                     }
                 }
             }
-        }
 
-        if payload.overlay_revision > state.overlay_revision
-            || (state.overlay.waf_mode_overrides.is_empty()
-                && !payload.overlay.waf_mode_overrides.is_empty())
-        {
+            // Merge server overrides only for known upstreams and known base/dynamic servers.
+            for (upstream, map) in &payload.overlay.server_overrides {
+                let Some(base_up) = state.base_config.http.upstreams.get(upstream) else {
+                    continue;
+                };
+                let target = new_overlay
+                    .server_overrides
+                    .entry(upstream.clone())
+                    .or_default();
+                for (addr, ov) in map {
+                    if ov.weight == Some(0) {
+                        continue;
+                    }
+                    let known_in_base = base_up.servers.iter().any(|s| s.addr == *addr);
+                    let known_in_dyn = new_overlay
+                        .dynamic_servers
+                        .get(upstream)
+                        .is_some_and(|list| list.iter().any(|s| s.addr == *addr));
+                    if known_in_base || known_in_dyn {
+                        target.insert(addr.clone(), ov.clone());
+                    }
+                }
+            }
+
+            // Merge WAF mode overrides only for validated non-empty scope keys.
             for (scope, mode) in &payload.overlay.waf_mode_overrides {
-                new_overlay.waf_mode_overrides.insert(scope.clone(), *mode);
+                if is_valid_waf_mode_scope(scope) {
+                    new_overlay.waf_mode_overrides.insert(scope.clone(), *mode);
+                }
             }
         }
 
@@ -1150,14 +1225,36 @@ impl ControlPlaneCoordinator {
             prev_epoch
         };
 
-        // Replicate valid unexpired ACME HTTP-01 challenge tokens into lock-free Http01ChallengeMap.
-        for tok in payload.acme_http01_tokens {
-            if tok.expires_at_unix.is_some_and(|exp| exp <= now) {
+        // Evict any locally held ACME HTTP-01 tokens covered by an incoming tombstone.
+        let ControlPlaneState {
+            acme_tokens,
+            revoked_acme_tokens,
+            ..
+        } = &mut *state;
+        acme_tokens.retain(|tok, _| {
+            let keep = !revoked_acme_tokens.contains_key(tok);
+            if !keep {
+                self.acme_http01.remove(tok);
+            }
+            keep
+        });
+
+        // Replicate valid unexpired ACME HTTP-01 challenge tokens into lock-free Http01ChallengeMap,
+        // bounding tokens without an explicit expiry to a 15-minute TTL (`NGN-AUDIT-031`).
+        for mut tok in payload.acme_http01_tokens {
+            if state.revoked_acme_tokens.contains_key(&tok.token) {
+                continue;
+            }
+            let effective_exp = tok
+                .expires_at_unix
+                .unwrap_or_else(|| now.saturating_add(DEFAULT_CLUSTER_ACME_TOKEN_TTL_SECS));
+            if effective_exp <= now {
                 continue;
             }
             if !is_valid_acme_token(&tok.token) || tok.key_authorization.trim().is_empty() {
                 continue;
             }
+            tok.expires_at_unix = Some(effective_exp);
             self.acme_http01
                 .insert(tok.token.clone(), &tok.key_authorization);
             state.acme_tokens.insert(tok.token.clone(), tok);
@@ -1208,9 +1305,13 @@ impl ControlPlaneCoordinator {
             Arc::clone(&state.base_config)
         };
 
-        let parsed = tokio::task::spawn_blocking(move || parse_candidate(&body, is_json))
-            .await
-            .map_err(|err| AdminError::internal(format!("validation worker failed: {err}")))?;
+        let compile_opts = self.hooks.compile_options();
+        let base_for_parse = Arc::clone(&active_base);
+        let parsed = tokio::task::spawn_blocking(move || {
+            parse_candidate(&body, is_json, compile_opts.as_ref(), Some(&base_for_parse))
+        })
+        .await
+        .map_err(|err| AdminError::internal(format!("validation worker failed: {err}")))?;
 
         match parsed {
             Ok(output) => {
@@ -1249,9 +1350,13 @@ impl ControlPlaneCoordinator {
         };
         let snap = self.current_snapshot();
 
-        let parsed = tokio::task::spawn_blocking(move || parse_candidate(&body, is_json))
-            .await
-            .map_err(|err| AdminError::internal(format!("diff worker failed: {err}")))?;
+        let compile_opts = self.hooks.compile_options();
+        let base_for_parse = Arc::clone(&active_base);
+        let parsed = tokio::task::spawn_blocking(move || {
+            parse_candidate(&body, is_json, compile_opts.as_ref(), Some(&base_for_parse))
+        })
+        .await
+        .map_err(|err| AdminError::internal(format!("diff worker failed: {err}")))?;
 
         let output = parsed.map_err(|diags| {
             AdminError::validation(
@@ -1297,9 +1402,10 @@ impl ControlPlaneCoordinator {
             return Err(err);
         }
 
+        let admin_cfg_snapshot = self.admin_config();
         let candidate_config = match pushed_body {
             Some((body, is_json)) => {
-                if !self.admin_config.allow_api_config_push {
+                if !admin_cfg_snapshot.allow_api_config_push {
                     let err = AdminError::forbidden(
                         "NGN-E0403",
                         "pushing configuration bodies requires 'allow_api_config_push on;'",
@@ -1316,9 +1422,13 @@ impl ControlPlaneCoordinator {
                     .await;
                     return Err(err);
                 }
-                let parsed = tokio::task::spawn_blocking(move || parse_candidate(&body, is_json))
-                    .await
-                    .map_err(|err| AdminError::internal(format!("reload worker failed: {err}")))?;
+                let compile_opts = self.hooks.compile_options();
+                let base_for_parse = Arc::clone(&state.base_config);
+                let parsed = tokio::task::spawn_blocking(move || {
+                    parse_candidate(&body, is_json, compile_opts.as_ref(), Some(&base_for_parse))
+                })
+                .await
+                .map_err(|err| AdminError::internal(format!("reload worker failed: {err}")))?;
                 match parsed {
                     Ok(out) => out.config,
                     Err(diags) => {
@@ -1781,9 +1891,11 @@ impl ControlPlaneCoordinator {
             return Err(err);
         }
 
-        // NGN-SEC-040: Reject SSRF targets (`upstream_deny_cidrs`, metadata, Admin UDS/TCP, `upgrade_sock`).
+        // NGN-SEC-040 & NGN-AUDIT-053: Reject SSRF targets (incl. obfuscated IPv4, DNS resolution,
+        // metadata, Admin UDS/TCP, `upgrade_sock`).
+        let admin_cfg = self.admin_config();
         if let Err(reason) =
-            validate_dynamic_upstream_target(&req.addr, &self.admin_config, &state.base_config)
+            validate_dynamic_upstream_target_async(&req.addr, &admin_cfg, &state.base_config).await
         {
             let err = AdminError::validation("NGN-E0103", reason.clone(), Vec::new());
             self.record_audit_best_effort(AuditRecordInput {
@@ -2725,7 +2837,8 @@ impl ControlPlaneCoordinator {
             return;
         }
         state.overlay_loaded_from_disk = true;
-        let Some(path_str) = self.admin_config.overlay_state_file.clone() else {
+        let admin_cfg = self.admin_config();
+        let Some(path_str) = admin_cfg.overlay_state_file.clone() else {
             return;
         };
         let loaded = tokio::task::spawn_blocking(move || {
@@ -2793,7 +2906,8 @@ impl ControlPlaneCoordinator {
         .await
         .map_err(|err| AdminError::internal(format!("snapshot compiler task panicked: {err}")))??;
 
-        if let Some(path_str) = self.admin_config.overlay_state_file.clone() {
+        let admin_cfg = self.admin_config();
+        if let Some(path_str) = admin_cfg.overlay_state_file.clone() {
             let overlay_to_persist = new_overlay.clone();
             tokio::task::spawn_blocking(move || {
                 persist_overlay_atomic(Path::new(&path_str), &overlay_to_persist)
@@ -2806,7 +2920,7 @@ impl ControlPlaneCoordinator {
         }
 
         // Push compact IR of previous epoch into bounded rollback ring buffer.
-        let cap = self.admin_config.rollback_history_size.max(1);
+        let cap = admin_cfg.rollback_history_size.max(1);
         if state.rollback_history.len() >= cap {
             state.rollback_history.pop_front();
         }
@@ -2816,6 +2930,22 @@ impl ControlPlaneCoordinator {
             overlay: state.overlay.clone(),
             ban_created_at: state.ban_created_at.clone(),
         });
+
+        // NGN-AUDIT-009: Hot-swap Control Plane admin_config and bearer/mTLS verification policy
+        // whenever reloaded base_config carries an updated `admin_api` block.
+        if let Some(new_admin) = new_base.admin_api.as_ref()
+            && *new_admin != *admin_cfg
+        {
+            self.admin_config.store(Arc::new(new_admin.clone()));
+            let prev_auth = self.auth.load();
+            let mut updated_auth = AuthConfig::from_admin_config(new_admin);
+            updated_auth.uds_default_role = prev_auth.uds_default_role;
+            updated_auth.uds_uid_roles = prev_auth.uds_uid_roles.clone();
+            updated_auth.allow_unauthenticated_loopback = prev_auth.allow_unauthenticated_loopback;
+            updated_auth.mtls_default_role = prev_auth.mtls_default_role;
+            updated_auth.mtls_subject_roles = prev_auth.mtls_subject_roles.clone();
+            self.auth.store(Arc::new(updated_auth));
+        }
 
         // Atomic lock-free Data Plane publication!
         self.snapshot.store(Arc::new(compiled));
@@ -2908,6 +3038,9 @@ fn prune_cluster_state_locked(
     state
         .revoked_bans
         .retain(|_, revoked_at| now_unix.saturating_sub(*revoked_at) <= BAN_TOMBSTONE_TTL_SECS);
+    state
+        .revoked_acme_tokens
+        .retain(|_, revoked_at| now_unix.saturating_sub(*revoked_at) <= ACME_TOMBSTONE_TTL_SECS);
     state.acme_tokens.retain(|token, entry| {
         let keep = entry.expires_at_unix.is_none_or(|exp| exp > now_unix);
         if !keep {
@@ -2915,6 +3048,26 @@ fn prune_cluster_state_locked(
         }
         keep
     });
+}
+
+fn parse_rfc3339_unix_secs(raw: &str) -> Option<u64> {
+    OffsetDateTime::parse(raw.trim(), &Rfc3339)
+        .ok()
+        .and_then(|dt| u64::try_from(dt.unix_timestamp()).ok())
+}
+
+fn is_valid_waf_mode_scope(scope: &str) -> bool {
+    let trimmed = scope.trim();
+    if trimmed.is_empty() || trimmed.len() > 256 || trimmed.bytes().any(|b| b.is_ascii_control()) {
+        return false;
+    }
+    trimmed == "http"
+        || trimmed
+            .strip_prefix("server:")
+            .is_some_and(|s| !s.is_empty())
+        || trimmed
+            .strip_prefix("location:")
+            .is_some_and(|s| !s.is_empty())
 }
 
 fn collect_acme_tokens_locked(
@@ -3147,10 +3300,15 @@ fn check_if_match(if_match: Option<u64>, current_epoch: u64) -> Result<(), Admin
     Ok(())
 }
 
-/// Parses and semantically validates a candidate JSON IR or `.conf` payload (`NGN-SEC-017`, `NGN-SEC-048`).
-fn parse_candidate(body: &str, is_json: bool) -> Result<CompileOutput, Vec<DiagnosticItem>> {
-    if is_json {
-        let cfg: NginoraConfig = serde_json::from_str(body).map_err(|err| {
+/// Parses and semantically validates a candidate JSON IR or `.conf` payload (`NGN-SEC-017`, `NGN-SEC-048`, `NGN-AUDIT-058`).
+fn parse_candidate(
+    body: &str,
+    is_json: bool,
+    hooks_opts: Option<&CompileOptions>,
+    active_base: Option<&NginoraConfig>,
+) -> Result<CompileOutput, Vec<DiagnosticItem>> {
+    let output = if is_json {
+        let mut cfg: NginoraConfig = serde_json::from_str(body).map_err(|err| {
             vec![DiagnosticItem {
                 code: "NGN-E0103".to_owned(),
                 severity: "error".to_owned(),
@@ -3162,32 +3320,266 @@ fn parse_candidate(body: &str, is_json: bool) -> Result<CompileOutput, Vec<Diagn
             }]
         })?;
 
+        if let Some(base) = active_base {
+            rehydrate_redacted_secrets_from_base(&mut cfg, base);
+        }
+
         // NGN-SEC-017: Run full semantic & security validation (`NGN-E0140`, `NGN-E0145`, `NGN-E0150`,
         // cycles, regexes, peer addresses, empty tokens) on JSON IR payloads!
+        let strict = hooks_opts.is_some_and(|o| o.strict);
         let diags = nginora_config::validate_ir(&cfg);
         let errors: Vec<DiagnosticItem> = diags
             .iter()
-            .filter(|d| d.severity == Severity::Error)
+            .filter(|d| {
+                d.severity == Severity::Error || (strict && d.severity == Severity::Warning)
+            })
             .map(DiagnosticItem::from)
             .collect();
         if !errors.is_empty() {
             return Err(errors);
         }
-        Ok(CompileOutput {
+        CompileOutput {
             config: cfg,
             diagnostics: diags,
-        })
+        }
     } else {
-        // NGN-SEC-048: Disable filesystem `include` expansion on API-pushed `.conf` payloads.
-        nginora_config::compile_from_str_with_options(body, &CompileOptions::for_api_push())
+        // NGN-SEC-048 & NGN-AUDIT-058: Inherit `-p`/`-g`/`--strict` from RuntimeHooks while ALWAYS
+        // disabling filesystem `include` expansion on untrusted API-pushed `.conf` payloads.
+        let mut opts = CompileOptions::for_api_push();
+        if let Some(base_opts) = hooks_opts {
+            opts.strict = base_opts.strict;
+            opts.ignore_unknown_directives = base_opts.ignore_unknown_directives;
+            opts.prefix_dir.clone_from(&base_opts.prefix_dir);
+            opts.global_directives
+                .clone_from(&base_opts.global_directives);
+            opts.base_dir.clone_from(&base_opts.base_dir);
+            opts.allow_includes = false;
+        }
+        nginora_config::compile_from_str_with_options(body, &opts)
             .map(|report| report.output)
             .map_err(|failure| {
                 failure
                     .diagnostics
                     .iter()
                     .map(DiagnosticItem::from)
-                    .collect()
-            })
+                    .collect::<Vec<_>>()
+            })?
+    };
+
+    validate_candidate_ssrf_parity(&output.config)?;
+    Ok(output)
+}
+
+fn rehydrate_opt_secret(cand: &mut Option<SecretString>, orig: Option<&SecretString>) {
+    if let Some(c) = cand.as_mut()
+        && c.expose() == "[REDACTED]"
+        && let Some(prev) = orig
+        && prev.expose() != "[REDACTED]"
+    {
+        *c = prev.clone();
+    }
+}
+
+fn rehydrate_secret_vec(cand: &mut [SecretString], orig: &[SecretString]) {
+    for (idx, item) in cand.iter_mut().enumerate() {
+        if item.expose() == "[REDACTED]"
+            && let Some(prev) = orig.get(idx)
+            && prev.expose() != "[REDACTED]"
+        {
+            *item = prev.clone();
+        }
+    }
+}
+
+fn rehydrate_waf_secrets(cand: Option<&mut WafConfig>, orig: Option<&WafConfig>) {
+    if let (Some(cw), Some(bw)) = (cand, orig)
+        && let (Some(cj), Some(bj)) = (cw.js_challenge.as_mut(), bw.js_challenge.as_ref())
+    {
+        rehydrate_opt_secret(&mut cj.secret, bj.secret.as_ref());
+        rehydrate_opt_secret(&mut cj.secret_file, bj.secret_file.as_ref());
+    }
+}
+
+fn rehydrate_auth_secrets(
+    c_jwt: Option<&mut AuthJwtConfig>,
+    c_hmac: Option<&mut AuthHmacConfig>,
+    c_ak: Option<&mut AuthApiKeyConfig>,
+    b_jwt: Option<&AuthJwtConfig>,
+    b_hmac: Option<&AuthHmacConfig>,
+    b_ak: Option<&AuthApiKeyConfig>,
+) {
+    if let (Some(cj), Some(bj)) = (c_jwt, b_jwt) {
+        rehydrate_opt_secret(&mut cj.secret, bj.secret.as_ref());
+    }
+    if let (Some(ch), Some(bh)) = (c_hmac, b_hmac) {
+        rehydrate_opt_secret(&mut ch.secret, bh.secret.as_ref());
+    }
+    if let (Some(ca), Some(ba)) = (c_ak, b_ak) {
+        rehydrate_secret_vec(&mut ca.clients, &ba.clients);
+    }
+}
+
+/// Rehydrates `"[REDACTED]"` placeholders in a JSON-pushed candidate from matching live slots in
+/// `base` so legitimate `serde_json::to_string(&NginoraConfig)` round-trips preserve existing
+/// secrets while any newly added `"[REDACTED]"` secret remains rejected by `validate_ir`.
+fn rehydrate_redacted_secrets_from_base(cand: &mut NginoraConfig, base: &NginoraConfig) {
+    if let (Some(ca), Some(ba)) = (cand.admin_api.as_mut(), base.admin_api.as_ref()) {
+        rehydrate_opt_secret(&mut ca.ssl_certificate_key, ba.ssl_certificate_key.as_ref());
+        rehydrate_secret_vec(&mut ca.bearer_tokens, &ba.bearer_tokens);
+    }
+    if let (Some(cc), Some(bc)) = (cand.cluster.as_mut(), base.cluster.as_ref()) {
+        rehydrate_opt_secret(&mut cc.secret, bc.secret.as_ref());
+    }
+    if let (Some(ca), Some(ba)) = (cand.acme.as_mut(), base.acme.as_ref()) {
+        rehydrate_opt_secret(&mut ca.dns_token, ba.dns_token.as_ref());
+        rehydrate_opt_secret(&mut ca.eab_hmac_key, ba.eab_hmac_key.as_ref());
+    }
+    if let (Some(cr), Some(br)) = (
+        cand.http.rate_limit_backend.as_mut(),
+        base.http.rate_limit_backend.as_ref(),
+    ) && cr.url.expose() == "[REDACTED]"
+        && br.url.expose() != "[REDACTED]"
+    {
+        cr.url = br.url.clone();
+    }
+    rehydrate_waf_secrets(cand.http.waf.as_mut(), base.http.waf.as_ref());
+    rehydrate_auth_secrets(
+        cand.http.auth_jwt.as_mut(),
+        cand.http.auth_hmac.as_mut(),
+        cand.http.auth_apikey.as_mut(),
+        base.http.auth_jwt.as_ref(),
+        base.http.auth_hmac.as_ref(),
+        base.http.auth_apikey.as_ref(),
+    );
+
+    for (idx, cs) in cand.http.servers.iter_mut().enumerate() {
+        let matched_base = base
+            .http
+            .servers
+            .iter()
+            .find(|b| !cs.server_names.is_empty() && b.server_names == cs.server_names)
+            .or_else(|| base.http.servers.get(idx));
+        let Some(bs) = matched_base else {
+            continue;
+        };
+        rehydrate_opt_secret(&mut cs.ssl.certificate_key, bs.ssl.certificate_key.as_ref());
+        rehydrate_waf_secrets(cs.waf.as_mut(), bs.waf.as_ref());
+        rehydrate_auth_secrets(
+            cs.auth_jwt.as_mut(),
+            cs.auth_hmac.as_mut(),
+            cs.auth_apikey.as_mut(),
+            bs.auth_jwt.as_ref(),
+            bs.auth_hmac.as_ref(),
+            bs.auth_apikey.as_ref(),
+        );
+        for cl in &mut cs.locations {
+            if let Some(bl) = bs
+                .locations
+                .iter()
+                .find(|b| b.modifier == cl.modifier && b.pattern == cl.pattern)
+            {
+                rehydrate_opt_secret(
+                    &mut cl.proxy_ssl.certificate_key,
+                    bl.proxy_ssl.certificate_key.as_ref(),
+                );
+                rehydrate_opt_secret(
+                    &mut cl.grpc.ssl.certificate_key,
+                    bl.grpc.ssl.certificate_key.as_ref(),
+                );
+                rehydrate_waf_secrets(cl.waf.as_mut(), bl.waf.as_ref());
+                rehydrate_auth_secrets(
+                    cl.auth_jwt.as_mut(),
+                    cl.auth_hmac.as_mut(),
+                    cl.auth_apikey.as_mut(),
+                    bl.auth_jwt.as_ref(),
+                    bl.auth_hmac.as_ref(),
+                    bl.auth_apikey.as_ref(),
+                );
+            }
+        }
+    }
+
+    if let (Some(cs_cfg), Some(bs_cfg)) = (cand.stream.as_mut(), base.stream.as_ref()) {
+        for (idx, cs) in cs_cfg.servers.iter_mut().enumerate() {
+            let matched_base = bs_cfg
+                .servers
+                .iter()
+                .find(|b| !cs.listens.is_empty() && b.listens == cs.listens)
+                .or_else(|| bs_cfg.servers.get(idx));
+            if let Some(bs) = matched_base {
+                rehydrate_opt_secret(&mut cs.ssl.certificate_key, bs.ssl.certificate_key.as_ref());
+            }
+        }
+    }
+}
+
+fn validate_candidate_ssrf_parity(cfg: &NginoraConfig) -> Result<(), Vec<DiagnosticItem>> {
+    let mut errors = Vec::new();
+    let has_acme_server = cfg.http.servers.iter().any(|s| s.acme_enabled);
+    if let Some(acme) = &cfg.acme
+        && (has_acme_server || !acme.directory.trim().is_empty())
+    {
+        if let Err(err) = validate_acme_directory_url(&acme.directory) {
+            errors.push(DiagnosticItem {
+                code: "NGN-E0103".to_owned(),
+                severity: "error".to_owned(),
+                message: format!("invalid ACME directory URL: {err}"),
+                file: None,
+                line: None,
+                column: None,
+                hint: Some("Use a public https:// ACME directory URL.".to_owned()),
+            });
+        } else {
+            let trimmed_dir = acme.directory.trim().to_ascii_lowercase();
+            let after_https = trimmed_dir.strip_prefix("https://").unwrap_or("");
+            let auth_end = after_https.find(['/', '?']).unwrap_or(after_https.len());
+            let authority = after_https.get(..auth_end).unwrap_or("");
+            let host = authority
+                .strip_prefix('[')
+                .and_then(|s| s.split_once(']').map(|(h, _)| h))
+                .unwrap_or_else(|| authority.rsplit_once(':').map_or(authority, |(h, _)| h));
+            let is_loopback_host =
+                host == "localhost" || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
+            if !trimmed_dir.starts_with("https://") || is_loopback_host {
+                errors.push(DiagnosticItem {
+                    code: "NGN-E0103".to_owned(),
+                    severity: "error".to_owned(),
+                    message: format!(
+                        "API-pushed ACME directory URL '{}' must use https:// and non-loopback hosts",
+                        acme.directory
+                    ),
+                    file: None,
+                    line: None,
+                    column: None,
+                    hint: Some("Use a public https:// ACME directory URL.".to_owned()),
+                });
+            }
+        }
+    }
+
+    if let Some(cluster) = &cfg.cluster {
+        for node in &cluster.nodes {
+            if let Err(err) = parse_peer_endpoint(node) {
+                errors.push(DiagnosticItem {
+                    code: "NGN-E0103".to_owned(),
+                    severity: "error".to_owned(),
+                    message: format!("invalid cluster node URL '{node}': {err}"),
+                    file: None,
+                    line: None,
+                    column: None,
+                    hint: Some(
+                        "Use https:// for remote cluster peers (http:// only for loopback)."
+                            .to_owned(),
+                    ),
+                });
+            }
+        }
+    }
+
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors)
     }
 }
 
@@ -3256,52 +3648,170 @@ fn validate_dynamic_upstream_target(
         return Ok(());
     }
 
-    // Block Control Plane Admin TCP and Metrics TCP listener endpoints directly.
+    // Block Control Plane Admin TCP and Metrics TCP listener endpoints directly (including wildcard binds).
     if let Ok(sock_addr) = trimmed.parse::<SocketAddr>() {
-        if let Ok(admin_sock) = normalize_localhost_addr(&admin_cfg.listen).parse::<SocketAddr>()
-            && sock_addr == admin_sock
-        {
-            return Err(format!(
-                "upstream peer '{trimmed}' cannot target the admin_api listener"
-            ));
-        }
-        if let Some(metrics_cfg) = &base_cfg.metrics
-            && let Ok(metrics_sock) =
-                normalize_localhost_addr(&metrics_cfg.listen).parse::<SocketAddr>()
-            && sock_addr == metrics_sock
-        {
-            return Err(format!(
-                "upstream peer '{trimmed}' cannot target the metrics listener"
-            ));
-        }
+        check_listener_collision(sock_addr, admin_cfg, base_cfg, trimmed)?;
         check_upstream_ip_ssrf(sock_addr.ip(), &base_cfg.http.upstream_deny_cidrs)?;
         return Ok(());
     }
 
     // Hostname:port target
-    let host_part = if let Some(rest) = trimmed.strip_prefix('[') {
-        rest.split_once(']').map_or(trimmed, |(h, _)| h)
+    let (host_part, port_part) = if let Some(rest) = trimmed.strip_prefix('[') {
+        match rest.split_once(']') {
+            Some((h, after)) => {
+                let port = after.strip_prefix(':').and_then(|p| p.parse::<u16>().ok());
+                (h, port)
+            }
+            None => (trimmed, None),
+        }
     } else {
-        trimmed.rsplit_once(':').map_or(trimmed, |(h, _)| h)
+        match trimmed.rsplit_once(':') {
+            Some((h, p)) => (h, p.parse::<u16>().ok()),
+            None => (trimmed, None),
+        }
     };
     let host_lower = host_part.trim_end_matches('.').to_ascii_lowercase();
+    if is_obfuscated_numeric_ip_host(&host_lower) {
+        return Err(format!(
+            "upstream peer '{trimmed}' uses obfuscated numeric IP encoding forbidden by SSRF policy"
+        ));
+    }
     if matches!(
         host_lower.as_str(),
         "metadata.google.internal" | "metadata" | "instance-data"
-    ) {
+    ) || host_lower.ends_with(".local")
+    {
         return Err(format!(
-            "upstream peer '{trimmed}' blocked by cloud-metadata SSRF policy"
+            "upstream peer '{trimmed}' blocked by cloud-metadata/mDNS SSRF policy"
         ));
     }
     if (host_lower == "localhost" || host_lower.ends_with(".localhost"))
         && let Ok(loopback_ip) = "127.0.0.1".parse::<IpAddr>()
     {
+        if let Some(p) = port_part {
+            check_listener_collision(
+                SocketAddr::new(loopback_ip, p),
+                admin_cfg,
+                base_cfg,
+                trimmed,
+            )?;
+        }
         check_upstream_ip_ssrf(loopback_ip, &base_cfg.http.upstream_deny_cidrs)?;
     }
     if let Ok(ip) = host_lower.parse::<IpAddr>() {
+        if let Some(p) = port_part {
+            check_listener_collision(SocketAddr::new(ip, p), admin_cfg, base_cfg, trimmed)?;
+        }
         check_upstream_ip_ssrf(ip, &base_cfg.http.upstream_deny_cidrs)?;
     }
     Ok(())
+}
+
+/// Async SSRF + DNS rebinding validation for dynamic `add_upstream_server` and cluster sync targets
+/// (`NGN-AUDIT-053`). Runs DNS resolution via `tokio::task::spawn_blocking`.
+async fn validate_dynamic_upstream_target_async(
+    raw_addr: &str,
+    admin_cfg: &AdminApiConfig,
+    base_cfg: &NginoraConfig,
+) -> Result<(), String> {
+    validate_dynamic_upstream_target(raw_addr, admin_cfg, base_cfg)?;
+    let trimmed = raw_addr.trim();
+    if trimmed.starts_with("unix:") || trimmed.parse::<SocketAddr>().is_ok() {
+        return Ok(());
+    }
+    let Some((host_part, port_str)) = (if let Some(rest) = trimmed.strip_prefix('[') {
+        rest.split_once(']')
+            .and_then(|(h, after)| after.strip_prefix(':').map(|p| (h, p)))
+    } else {
+        trimmed.rsplit_once(':')
+    }) else {
+        return Ok(());
+    };
+    let port: u16 = port_str
+        .parse()
+        .map_err(|_| format!("upstream peer '{trimmed}' has invalid port"))?;
+    let host_owned = host_part.trim_end_matches('.').to_owned();
+    if host_owned.parse::<IpAddr>().is_ok() {
+        return Ok(());
+    }
+    let raw_label = trimmed.to_owned();
+    let resolved: Vec<SocketAddr> = tokio::task::spawn_blocking(move || {
+        (host_owned.as_str(), port)
+            .to_socket_addrs()
+            .map(|iter| iter.collect::<Vec<_>>())
+    })
+    .await
+    .map_err(|err| format!("upstream DNS worker failed for '{raw_label}': {err}"))?
+    .map_err(|err| format!("upstream DNS resolution failed for '{raw_label}': {err}"))?;
+
+    if resolved.is_empty() {
+        return Err(format!(
+            "upstream peer '{trimmed}' resolved to zero IP addresses"
+        ));
+    }
+    for addr in resolved {
+        check_listener_collision(addr, admin_cfg, base_cfg, trimmed)?;
+        check_upstream_ip_ssrf(addr.ip(), &base_cfg.http.upstream_deny_cidrs)?;
+    }
+    Ok(())
+}
+
+fn check_listener_collision(
+    sock_addr: SocketAddr,
+    admin_cfg: &AdminApiConfig,
+    base_cfg: &NginoraConfig,
+    raw_addr: &str,
+) -> Result<(), String> {
+    if let Ok(admin_sock) = normalize_localhost_addr(&admin_cfg.listen).parse::<SocketAddr>()
+        && sock_addr.port() == admin_sock.port()
+        && (sock_addr.ip() == admin_sock.ip()
+            || sock_addr.ip().is_unspecified()
+            || admin_sock.ip().is_unspecified())
+    {
+        return Err(format!(
+            "upstream peer '{raw_addr}' cannot target the admin_api listener"
+        ));
+    }
+    if let Some(metrics_cfg) = &base_cfg.metrics
+        && let Ok(metrics_sock) =
+            normalize_localhost_addr(&metrics_cfg.listen).parse::<SocketAddr>()
+        && sock_addr.port() == metrics_sock.port()
+        && (sock_addr.ip() == metrics_sock.ip()
+            || sock_addr.ip().is_unspecified()
+            || metrics_sock.ip().is_unspecified())
+    {
+        return Err(format!(
+            "upstream peer '{raw_addr}' cannot target the metrics listener"
+        ));
+    }
+    Ok(())
+}
+
+fn is_obfuscated_numeric_ip_host(host_lower: &str) -> bool {
+    if host_lower.is_empty() || host_lower.parse::<IpAddr>().is_ok() {
+        return false;
+    }
+    if host_lower.parse::<u128>().is_ok() {
+        return true;
+    }
+    if let Some(hex_digits) = host_lower.strip_prefix("0x")
+        && !hex_digits.is_empty()
+        && hex_digits.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return true;
+    }
+    let parts: Vec<&str> = host_lower.split('.').collect();
+    if parts.is_empty() || parts.len() > 4 {
+        return false;
+    }
+    // Any multi-part numeric/hex/octal dot notation that std::net::IpAddr rejected (e.g. `127.1`, `0177.0.0.1`, `0x7f.0.0.1`)
+    parts.iter().all(|part| {
+        if let Some(hex_p) = part.strip_prefix("0x") {
+            !hex_p.is_empty() && hex_p.bytes().all(|b| b.is_ascii_hexdigit())
+        } else {
+            !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit())
+        }
+    })
 }
 
 fn check_upstream_ip_ssrf(ip: IpAddr, deny_cidrs: &[IpNet]) -> Result<(), String> {

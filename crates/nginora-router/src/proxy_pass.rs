@@ -348,9 +348,51 @@ impl ProxyPassRewriter {
             }
         };
 
+        validate_upstream_authority(&resolved.authority)?;
         validate_upstream_uri(&resolved.upstream_uri)?;
         Ok(resolved)
     }
+}
+
+/// Validates a resolved upstream authority before constructing upstream HTTP requests or peers
+/// (`NGN-AUDIT-041`), preventing userinfo (`@`), path/query/fragment/backslash smuggling, and
+/// control/whitespace bytes while allowing well-formed `unix:<non-empty-path>` values to reach
+/// `nginora-proxy`'s SSRF guard (`502 Bad Gateway` on dynamic UDS).
+fn validate_upstream_authority(authority: &str) -> Result<(), RouterError> {
+    if authority.is_empty() {
+        return Err(RouterError::InvalidProxyPass {
+            target: String::new(),
+            reason: "resolved upstream authority cannot be empty".to_owned(),
+        });
+    }
+    let is_unix = authority
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("unix:"));
+    if is_unix {
+        let sock_path = authority.get(5..).unwrap_or_default();
+        if sock_path.is_empty()
+            || sock_path
+                .bytes()
+                .any(|b| b <= 0x20 || b >= 0x7F || matches!(b, b'@' | b'?' | b'#' | b'\\'))
+        {
+            return Err(RouterError::InvalidProxyPass {
+                target: authority.to_owned(),
+                reason: "unix upstream authority contains forbidden characters".to_owned(),
+            });
+        }
+        return Ok(());
+    }
+    if authority
+        .bytes()
+        .any(|b| b <= 0x20 || b >= 0x7F || matches!(b, b'@' | b'/' | b'?' | b'#' | b'\\'))
+    {
+        return Err(RouterError::InvalidProxyPass {
+            target: authority.to_owned(),
+            reason: "upstream authority contains forbidden control, whitespace, or delimiter bytes"
+                .to_owned(),
+        });
+    }
+    Ok(())
 }
 
 /// Validates that an emitted upstream request-target is a well-formed origin-form (or `*`)

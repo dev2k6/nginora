@@ -4,8 +4,8 @@
 
 use std::fmt::Write as _;
 use std::fs;
-use std::io::{self, IsTerminal, Write};
-use std::path::PathBuf;
+use std::io::{self, IsTerminal, Read, Write};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use nginora_ast::FileId;
@@ -14,6 +14,7 @@ use nginora_router::HttpRouter;
 use serde::Serialize;
 use serde_json::Value;
 use thiserror::Error;
+use zeroize::Zeroizing;
 
 use crate::admin_client::{AdminClient, AdminClientError, AdminEndpoint};
 use crate::args::{
@@ -1700,7 +1701,133 @@ async fn fetch_top_snapshot(
     Ok((snapshot, resp.body, next_sample))
 }
 
-/// Executes `nginora top [--admin-sock <path>] [--admin-url <url>] [--token <bearer>] [--interval <ms>] [--once] [--json]`.
+/// Maximum bearer token file / stdin length accepted by `nginora top`.
+const MAX_TOP_TOKEN_BYTES: usize = 4096;
+
+/// Reads a bearer token from `--token-file` (verifying non-symlink regular file with no group/world
+/// permissions `mode & 0o077 == 0`), `--token -` (stdin), or deprecated `--token <BEARER>`
+/// (emitting a deprecation warning to `stderr` only) (`NGN-AUDIT-059`).
+pub fn resolve_top_bearer_token(args: &TopArgs) -> Result<Option<Zeroizing<String>>, CliError> {
+    if let Some(path) = &args.token_file {
+        return read_token_file_0600(path).map(Some);
+    }
+    let Some(raw) = &args.token else {
+        return Ok(None);
+    };
+    if raw == "-" {
+        let mut buf = Zeroizing::new(Vec::new());
+        io::stdin()
+            .lock()
+            .take((MAX_TOP_TOKEN_BYTES as u64).saturating_add(1))
+            .read_to_end(&mut buf)
+            .map_err(|e| CliError::Io(format!("failed to read token from stdin: {e}")))?;
+        if buf.len() > MAX_TOP_TOKEN_BYTES {
+            return Err(CliError::Validation(format!(
+                "stdin bearer token exceeds maximum {MAX_TOP_TOKEN_BYTES} bytes"
+            )));
+        }
+        let s = String::from_utf8(std::mem::take(&mut *buf)).map_err(|_| {
+            CliError::Validation("stdin bearer token must be valid UTF-8".to_owned())
+        })?;
+        let trimmed = Zeroizing::new(s.trim_end_matches(['\r', '\n']).to_owned());
+        if trimmed.is_empty() {
+            return Err(CliError::Validation(
+                "stdin bearer token cannot be empty".to_owned(),
+            ));
+        }
+        return Ok(Some(trimmed));
+    }
+
+    eprintln!(
+        "warning: `--token <BEARER>` exposes secrets via process arguments (ps); prefer `--token-file <PATH>`, `--token -`, or `NGINORA_ADMIN_TOKEN`"
+    );
+    Ok(Some(Zeroizing::new(raw.clone())))
+}
+
+fn read_token_file_0600(path: &Path) -> Result<Zeroizing<String>, CliError> {
+    let lmeta = fs::symlink_metadata(path).map_err(|e| {
+        CliError::Io(format!(
+            "failed to stat --token-file '{}': {e}",
+            path.display()
+        ))
+    })?;
+    if lmeta.file_type().is_symlink() || !lmeta.is_file() {
+        return Err(CliError::Validation(format!(
+            "--token-file '{}' must be a non-symlink regular file",
+            path.display()
+        )));
+    }
+
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(nix::libc::O_NOFOLLOW);
+    }
+    let file = opts.open(path).map_err(|e| {
+        CliError::Io(format!(
+            "failed to open --token-file '{}': {e}",
+            path.display()
+        ))
+    })?;
+    let meta = file.metadata().map_err(|e| {
+        CliError::Io(format!(
+            "failed to inspect --token-file '{}': {e}",
+            path.display()
+        ))
+    })?;
+    if !meta.is_file() {
+        return Err(CliError::Validation(format!(
+            "--token-file '{}' is not a regular file",
+            path.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = meta.permissions().mode() & 0o7777;
+        if (mode & 0o077) != 0 {
+            return Err(CliError::Validation(format!(
+                "--token-file '{}' has overly permissive mode {:04o} (must have no group/world access, e.g. 0600)",
+                path.display(),
+                mode
+            )));
+        }
+    }
+
+    let mut buf = Zeroizing::new(Vec::new());
+    file.take((MAX_TOP_TOKEN_BYTES as u64).saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| {
+            CliError::Io(format!(
+                "failed to read --token-file '{}': {e}",
+                path.display()
+            ))
+        })?;
+    if buf.len() > MAX_TOP_TOKEN_BYTES {
+        return Err(CliError::Validation(format!(
+            "--token-file '{}' exceeds maximum {MAX_TOP_TOKEN_BYTES} bytes",
+            path.display()
+        )));
+    }
+    let raw = String::from_utf8(std::mem::take(&mut *buf)).map_err(|_| {
+        CliError::Validation(format!(
+            "--token-file '{}' must contain valid UTF-8",
+            path.display()
+        ))
+    })?;
+    let trimmed = Zeroizing::new(raw.trim_end_matches(['\r', '\n']).to_owned());
+    if trimmed.is_empty() {
+        return Err(CliError::Validation(format!(
+            "--token-file '{}' cannot be empty",
+            path.display()
+        )));
+    }
+    Ok(trimmed)
+}
+
+/// Executes `nginora top [--admin-sock <path>] [--admin-url <url>] [--token-file <path>] [--token <bearer>] [--interval <ms>] [--once] [--json]`.
 pub async fn execute_top<W: Write>(
     cli: &Cli,
     args: &TopArgs,
@@ -1730,8 +1857,8 @@ pub async fn execute_top_with_color<W: Write>(
     let endpoint = resolve_top_endpoint(cli, args, cfg_opt.as_ref())?;
     let endpoint_label = format_endpoint_label(&endpoint);
     let mut client = AdminClient::new(endpoint);
-    if let Some(tok) = &args.token {
-        client = client.with_bearer_token(Some(tok.clone()));
+    if let Some(tok) = resolve_top_bearer_token(args)? {
+        client = client.with_bearer_token(Some(tok.as_str().to_owned()));
     }
 
     if args.json {
@@ -1994,6 +2121,7 @@ mod tests {
                         admin_sock: Some(sock_path.clone()),
                         admin_url: None,
                         token: Some("top-secret-tok".to_owned()),
+                        token_file: None,
                         interval_ms: 500,
                         once: false,
                         json: true,
@@ -2023,6 +2151,7 @@ mod tests {
                         admin_sock: Some(sock_path),
                         admin_url: None,
                         token: None,
+                        token_file: None,
                         interval_ms: 500,
                         once: true,
                         json: false,
@@ -2069,6 +2198,7 @@ mod tests {
                         admin_sock: None,
                         admin_url: Some(format!("http://{addr}")),
                         token: None,
+                        token_file: None,
                         interval_ms: 1000,
                         once: true,
                         json: false,

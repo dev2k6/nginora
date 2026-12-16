@@ -10,6 +10,7 @@ use rcgen::{
     CertificateParams, DistinguishedName, KeyPair, PKCS_ECDSA_P256_SHA256, PKCS_ECDSA_P384_SHA384,
 };
 use time::{Date, Month, PrimitiveDateTime, Time};
+use zeroize::Zeroizing;
 
 use crate::error::AcmeError;
 
@@ -110,16 +111,17 @@ fn generate_rsa_key_pair(bits: u32, key_type: AcmeKeyType) -> Result<KeyPair, Ac
         key_type: key_type.as_str().to_owned(),
         reason: format!("OpenSSL PKey conversion failed: {err}"),
     })?;
-    let pem_bytes =
-        pkey.private_key_to_pem_pkcs8()
-            .map_err(|err| AcmeError::UnsupportedKeyType {
-                key_type: key_type.as_str().to_owned(),
-                reason: format!("OpenSSL PKCS#8 PEM export failed: {err}"),
-            })?;
-    let pem_str = std::str::from_utf8(&pem_bytes).map_err(|err| AcmeError::UnsupportedKeyType {
-        key_type: key_type.as_str().to_owned(),
-        reason: format!("OpenSSL PKCS#8 PEM is not valid UTF-8: {err}"),
-    })?;
+    let pem_bytes = Zeroizing::new(pkey.private_key_to_pem_pkcs8().map_err(|err| {
+        AcmeError::UnsupportedKeyType {
+            key_type: key_type.as_str().to_owned(),
+            reason: format!("OpenSSL PKCS#8 PEM export failed: {err}"),
+        }
+    })?);
+    let pem_str =
+        std::str::from_utf8(pem_bytes.as_slice()).map_err(|err| AcmeError::UnsupportedKeyType {
+            key_type: key_type.as_str().to_owned(),
+            reason: format!("OpenSSL PKCS#8 PEM is not valid UTF-8: {err}"),
+        })?;
     Ok(KeyPair::from_pem(pem_str)?)
 }
 
@@ -173,10 +175,15 @@ pub fn parse_leaf_cert_metadata_from_pem(
 
 /// Parses `notBefore`, `notAfter`, and `issuer` directly from a DER-encoded X.509 certificate.
 pub fn parse_leaf_cert_metadata_from_der(der: &[u8]) -> Result<ParsedCertMetadata, AcmeError> {
-    let (cert_tag, cert_seq, _) = read_der_tlv(der)?;
+    let (cert_tag, cert_seq, cert_trailing) = read_der_tlv(der)?;
     if cert_tag != 0x30 {
         return Err(AcmeError::CertParse(
             "outer X.509 Certificate is not an ASN.1 SEQUENCE".to_owned(),
+        ));
+    }
+    if !cert_trailing.is_empty() {
+        return Err(AcmeError::CertParse(
+            "trailing bytes after outer X.509 Certificate DER".to_owned(),
         ));
     }
 
@@ -233,7 +240,12 @@ pub fn parse_leaf_cert_metadata_from_der(der: &[u8]) -> Result<ParsedCertMetadat
     let (nb_tag, nb_val, after_nb) = read_der_tlv(val_bytes)?;
     let not_before_unix = parse_asn1_time(nb_tag, nb_val)?;
 
-    let (na_tag, na_val, _) = read_der_tlv(after_nb)?;
+    let (na_tag, na_val, after_na) = read_der_tlv(after_nb)?;
+    if !after_na.is_empty() {
+        return Err(AcmeError::CertParse(
+            "trailing bytes inside X.509 Validity SEQUENCE".to_owned(),
+        ));
+    }
     let not_after_unix = parse_asn1_time(na_tag, na_val)?;
 
     Ok(ParsedCertMetadata {
@@ -251,9 +263,14 @@ pub fn extract_tls_alpn01_acme_identifier(cert_der: &[u8]) -> Result<[u8; 32], A
     // DER encoding of OID 1.3.6.1.5.5.7.1.31: 06 08 2B 06 01 05 05 07 01 1F
     const ACME_ID_OID_TLV: &[u8] = &[0x06, 0x08, 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x01, 0x1F];
 
-    let (cert_tag, cert_seq, _) = read_der_tlv(cert_der)?;
+    let (cert_tag, cert_seq, cert_trailing) = read_der_tlv(cert_der)?;
     if cert_tag != 0x30 {
         return Err(AcmeError::CertParse("invalid outer SEQUENCE".to_owned()));
+    }
+    if !cert_trailing.is_empty() {
+        return Err(AcmeError::CertParse(
+            "trailing bytes after outer X.509 Certificate DER".to_owned(),
+        ));
     }
     let (tbs_tag, mut cursor, _) = read_der_tlv(cert_seq)?;
     if tbs_tag != 0x30 {
@@ -287,17 +304,27 @@ pub fn extract_tls_alpn01_acme_identifier(cert_der: &[u8]) -> Result<[u8; 32], A
                         "id-pe-acmeIdentifier extension MUST be marked critical".to_owned(),
                     ));
                 }
-                let (oct_tag, oct_val, _) = read_der_tlv(after_crit)?;
+                let (oct_tag, oct_val, after_oct) = read_der_tlv(after_crit)?;
                 if oct_tag != 0x04 {
                     return Err(AcmeError::CertParse(
                         "expected extnValue OCTET STRING".to_owned(),
                     ));
                 }
+                if !after_oct.is_empty() {
+                    return Err(AcmeError::CertParse(
+                        "trailing bytes after acmeIdentifier extnValue".to_owned(),
+                    ));
+                }
                 // Inside extnValue is the DER-encoded Authorization (OCTET STRING SIZE (32)): 04 20 <32 bytes>
-                let (inner_tag, digest_slice, _) = read_der_tlv(oct_val)?;
+                let (inner_tag, digest_slice, after_inner) = read_der_tlv(oct_val)?;
                 if inner_tag != 0x04 {
                     return Err(AcmeError::CertParse(
                         "expected inner acmeIdentifier OCTET STRING".to_owned(),
+                    ));
+                }
+                if !after_inner.is_empty() {
+                    return Err(AcmeError::CertParse(
+                        "trailing bytes after inner acmeIdentifier OCTET STRING".to_owned(),
                     ));
                 }
                 let digest: [u8; 32] = digest_slice.try_into().map_err(|_| {
@@ -362,9 +389,20 @@ fn read_der_tlv(input: &[u8]) -> Result<(u8, &[u8], &[u8]), AcmeError> {
         let len_bytes = input.get(2..2 + num_octets).ok_or_else(|| {
             AcmeError::CertParse("unexpected EOF in multi-byte ASN.1 length".to_owned())
         })?;
+        // X.690 §8.1.3.5: DER requires minimal length encoding (no leading 0x00, no long-form < 128).
+        if len_bytes.first() == Some(&0) {
+            return Err(AcmeError::CertParse(
+                "non-canonical ASN.1 DER length with leading zero".to_owned(),
+            ));
+        }
         let mut acc = 0usize;
         for &b in len_bytes {
             acc = (acc << 8) | usize::from(b);
+        }
+        if acc < 128 {
+            return Err(AcmeError::CertParse(
+                "non-canonical ASN.1 DER long-form length below 128".to_owned(),
+            ));
         }
         (acc, 2 + num_octets)
     };

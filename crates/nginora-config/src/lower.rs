@@ -8,9 +8,11 @@ use nginora_ast::{ArgKind, Argument, SourceSpan, Statement};
 
 use crate::include::MAX_MERGED_BLOCK_DEPTH;
 use crate::units::{
-    arg_full_text, extract_kv, normalize_listen_addr, parse_cidr_or_ip, parse_octal_mode,
-    parse_on_off, validate_grpc_pass_target, validate_so_keepalive, validate_upstream_peer_addr,
+    arg_full_text, contains_unescaped_var, extract_kv, normalize_listen_addr, parse_cidr_or_ip,
+    parse_octal_mode, parse_on_off, validate_grpc_pass_target, validate_outbound_https_url,
+    validate_so_keepalive, validate_upstream_peer_addr,
 };
+use crate::validate::{MAX_REGEX_DFA_SIZE_LIMIT, MAX_REGEX_SIZE_LIMIT};
 use crate::{
     AccessLogConfig, AccessRule, AcmeChallenge, AcmeConfig, AddTrailerDirective, AdminApiConfig,
     AuthApiKeyConfig, AuthBasicConfig, AuthHmacConfig, AuthJwtConfig, AuthRequestConfig,
@@ -1040,6 +1042,16 @@ impl<'a> LoweringEngine<'a> {
                         } else if let Some((k, v)) = extract_kv(opt_arg) {
                             match k {
                                 "mode" => match parse_octal_mode(v) {
+                                    Ok(m) if m > 0o777 || (m & 0o007) != 0 => {
+                                        self.diagnostics.push(Diagnostic::error(
+                                            DiagnosticCode::E0103,
+                                            format!(
+                                                "insecure or invalid admin_api UDS mode '0{m:o}': world permissions and special mode bits are forbidden (e.g. 0660 or 0600)"
+                                            ),
+                                            Some(opt_arg.span),
+                                            None,
+                                        ));
+                                    }
                                     Ok(m) => cfg.mode = Some(m),
                                     Err(msg) => self.diagnostics.push(Diagnostic::error(
                                         DiagnosticCode::E0103,
@@ -1189,13 +1201,17 @@ impl<'a> LoweringEngine<'a> {
                         && let Some(arg) = stmt.args.first()
                     {
                         let url = arg.as_str();
-                        if !url.starts_with("https://") && !url.starts_with("http://") {
+                        if let Err(msg) = validate_outbound_https_url(
+                            url,
+                            "ACME directory URL",
+                            self.opts.allow_includes,
+                        ) {
                             self.diagnostics.push(Diagnostic::error(
                                 DiagnosticCode::E0103,
-                                format!("invalid ACME directory URL '{url}'"),
+                                msg,
                                 Some(arg.span),
                                 Some(
-                                    "use an https:// (or local Pebble http://) directory URL"
+                                    "use an https:// (or local loopback http:// in file configs) directory URL"
                                         .to_owned(),
                                 ),
                             ));
@@ -3502,13 +3518,15 @@ impl<'a> LoweringEngine<'a> {
                 continue;
             }
 
-            if let Some(pat) = key.strip_prefix("~*") {
-                self.validate_regex_syntax(pat, true, entry.head.span, "map");
-            } else if let Some(pat) = key.strip_prefix('~') {
-                self.validate_regex_syntax(pat, false, entry.head.span, "map");
+            if !key.starts_with('\\') {
+                if let Some(pat) = key.strip_prefix("~*") {
+                    self.validate_regex_syntax(pat, true, entry.head.span, "map");
+                } else if let Some(pat) = key.strip_prefix('~') {
+                    self.validate_regex_syntax(pat, false, entry.head.span, "map");
+                }
             }
-            let clean_key = key.strip_prefix('\\').unwrap_or(key).to_owned();
-            cfg.entries.push((clean_key, val_arg.as_str().to_owned()));
+            cfg.entries
+                .push((key.to_owned(), val_arg.as_str().to_owned()));
         }
 
         Some(cfg)
@@ -4527,7 +4545,7 @@ impl<'a> LoweringEngine<'a> {
                         if let Some(ab) = &mut props.auth_basic {
                             ab.realm = None;
                         }
-                    } else if arg.as_str().is_empty() {
+                    } else if arg.as_str().trim().is_empty() {
                         self.diagnostics.push(Diagnostic::error(
                             DiagnosticCode::E0103,
                             "auth_basic realm cannot be empty",
@@ -4558,7 +4576,7 @@ impl<'a> LoweringEngine<'a> {
                         if let Some(jwt) = &mut props.auth_jwt {
                             jwt.realm = None;
                         }
-                    } else if arg.as_str().is_empty() {
+                    } else if arg.as_str().trim().is_empty() {
                         self.diagnostics.push(Diagnostic::error(
                             DiagnosticCode::E0103,
                             "auth_jwt realm cannot be empty",
@@ -4594,20 +4612,22 @@ impl<'a> LoweringEngine<'a> {
                     && let Some(arg) = stmt.args.first()
                 {
                     let url = arg.as_str();
-                    if url.starts_with("https://") || url.starts_with("http://") {
+                    if let Err(msg) = validate_outbound_https_url(
+                        url,
+                        "auth_jwt_jwks_uri",
+                        self.opts.allow_includes,
+                    ) {
+                        self.diagnostics.push(Diagnostic::error(
+                            DiagnosticCode::E0103,
+                            msg,
+                            Some(arg.span),
+                            None,
+                        ));
+                    } else {
                         props
                             .auth_jwt
                             .get_or_insert_with(AuthJwtConfig::default)
                             .jwks_uri = Some(url.to_owned());
-                    } else {
-                        self.diagnostics.push(Diagnostic::error(
-                            DiagnosticCode::E0103,
-                            format!(
-                                "invalid auth_jwt_jwks_uri '{url}': expected http:// or https://"
-                            ),
-                            Some(arg.span),
-                            None,
-                        ));
                     }
                 }
             }
@@ -4692,15 +4712,18 @@ impl<'a> LoweringEngine<'a> {
                         flags.auth_apikey_clients = true;
                     }
                     for arg in &stmt.args {
-                        if arg.as_str().trim().is_empty() {
+                        let tok = arg.as_str();
+                        if tok.is_empty()
+                            || tok.chars().any(|c| c.is_control() || c.is_whitespace())
+                        {
                             self.diagnostics.push(Diagnostic::error(
                                 DiagnosticCode::E0103,
-                                "API key client token cannot be empty",
+                                "API key client token cannot be empty or contain whitespace/control characters",
                                 Some(arg.span),
                                 None,
                             ));
                         } else {
-                            ak.clients.push(SecretString::new(arg.as_str()));
+                            ak.clients.push(SecretString::new(tok));
                         }
                     }
                 }
@@ -6323,12 +6346,14 @@ impl<'a> LoweringEngine<'a> {
         let from_raw = first.as_str();
         let to_raw = second.as_str();
         let rule = if let Some(pat) = from_raw.strip_prefix("~*") {
+            self.validate_regex_syntax(pat, true, first.span, "proxy_redirect");
             ProxyRedirectRule::Regex {
                 pattern: pat.to_owned(),
                 case_insensitive: true,
                 replacement: to_raw.to_owned(),
             }
         } else if let Some(pat) = from_raw.strip_prefix('~') {
+            self.validate_regex_syntax(pat, false, first.span, "proxy_redirect");
             ProxyRedirectRule::Regex {
                 pattern: pat.to_owned(),
                 case_insensitive: false,
@@ -6399,6 +6424,15 @@ impl<'a> LoweringEngine<'a> {
                             self.diagnostics.push(Diagnostic::error(
                                 DiagnosticCode::E0103,
                                 "stream proxy_pass target cannot be empty",
+                                Some(arg.span),
+                                None,
+                            ));
+                        } else if !contains_unescaped_var(target)
+                            && let Err(msg) = validate_upstream_peer_addr(target)
+                        {
+                            self.diagnostics.push(Diagnostic::error(
+                                DiagnosticCode::E0103,
+                                msg,
                                 Some(arg.span),
                                 None,
                             ));
@@ -6691,6 +6725,9 @@ impl<'a> LoweringEngine<'a> {
             ));
             return None;
         }
+        if is_regex {
+            self.validate_regex_syntax(&pattern, case_insensitive, first.span, directive);
+        }
         Some(Some(ProxyCookieRewriteRule {
             pattern,
             replacement: second.as_str().to_owned(),
@@ -6735,6 +6772,9 @@ impl<'a> LoweringEngine<'a> {
                 None,
             ));
             return None;
+        }
+        if is_regex {
+            self.validate_regex_syntax(&cookie, case_insensitive, first.span, "proxy_cookie_flags");
         }
         let mut flags = Vec::with_capacity(stmt.args.len().saturating_sub(1));
         for arg in stmt.args.iter().skip(1) {
@@ -7247,6 +7287,8 @@ impl<'a> LoweringEngine<'a> {
     ) {
         if let Err(err) = regex::RegexBuilder::new(pattern)
             .case_insensitive(case_insensitive)
+            .size_limit(MAX_REGEX_SIZE_LIMIT)
+            .dfa_size_limit(MAX_REGEX_DFA_SIZE_LIMIT)
             .build()
         {
             self.diagnostics.push(Diagnostic::error(

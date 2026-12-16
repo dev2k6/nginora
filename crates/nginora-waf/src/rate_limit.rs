@@ -427,12 +427,6 @@ impl GcraTable {
             }
 
             if let Some(way_idx) = reclaim_way {
-                if directive.dry_run {
-                    return GcraDecision::Allow {
-                        sleep: Duration::ZERO,
-                        remaining_burst: directive.burst,
-                    };
-                }
                 let Some(victim_slot) = bucket.slots.get(way_idx) else {
                     break;
                 };
@@ -480,14 +474,7 @@ impl GcraTable {
         let steady_budget = (window_ns / self.emission_interval_ns.max(1)).max(1);
         let max_events = steady_budget.saturating_add(u64::from(directive.burst));
 
-        let observed = if directive.dry_run {
-            let rps = self
-                .overflow_cms
-                .rate_with(&key_hash, PROPORTIONAL_RATE_ESTIMATE_CALC_FN);
-            (rps * self.cms_window.as_secs_f64()).ceil() as isize + 1
-        } else {
-            self.overflow_cms.observe(&key_hash, 1)
-        };
+        let observed = self.overflow_cms.observe(&key_hash, 1);
 
         if observed > 0 && (observed as u64) > max_events {
             let retry_after = Duration::from_nanos(self.emission_interval_ns);
@@ -549,17 +536,14 @@ impl GcraTable {
                 });
             }
 
-            let sleep = compute_pacing_sleep(excess_ns, interval_ns, directive);
+            let sleep = if directive.dry_run {
+                Duration::ZERO
+            } else {
+                compute_pacing_sleep(excess_ns, interval_ns, directive)
+            };
             let remaining_ns = burst_allowance_ns.saturating_sub(excess_ns);
             let remaining_burst =
                 u32::try_from(remaining_ns / interval_ns.max(1)).unwrap_or(u32::MAX);
-
-            if directive.dry_run {
-                return Some(GcraDecision::Allow {
-                    sleep: Duration::ZERO,
-                    remaining_burst,
-                });
-            }
 
             let new_tat = base_tat.saturating_add(interval_ns);
             match slot.tat_ns.compare_exchange_weak(

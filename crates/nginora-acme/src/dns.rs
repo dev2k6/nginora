@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::future::Future;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -20,6 +20,7 @@ use nginora_config::{SecretString, default_upstream_deny_cidrs};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use time::{OffsetDateTime, UtcOffset};
+use zeroize::Zeroizing;
 
 use crate::challenge::normalize_sni_domain;
 use crate::client::sha256_pure;
@@ -222,27 +223,7 @@ pub fn validate_dns_provider_https_url(raw_url: &str) -> Result<String, AcmeErro
     }
 
     if let Ok(ip) = lower_host.parse::<IpAddr>() {
-        let canonical_ip = match ip {
-            IpAddr::V4(v4) => IpAddr::V4(v4),
-            IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-                Some(v4) => IpAddr::V4(v4),
-                None => IpAddr::V6(v6),
-            },
-        };
-        let deny_cidrs = default_upstream_deny_cidrs();
-        let denied_by_cidr = deny_cidrs.iter().any(|net| net.contains(&canonical_ip));
-        let denied_special = match canonical_ip {
-            IpAddr::V4(v4) => {
-                v4.is_loopback()
-                    || v4.is_private()
-                    || v4.is_link_local()
-                    || v4.is_unspecified()
-                    || v4.is_multicast()
-                    || v4.is_broadcast()
-            }
-            IpAddr::V6(v6) => v6.is_loopback() || v6.is_unspecified() || v6.is_multicast(),
-        };
-        if denied_by_cidr || denied_special {
+        if is_ssrf_denied_ip(ip) {
             return Err(AcmeError::Config(format!(
                 "DNS-01 provider endpoint IP `{ip}` is forbidden by SSRF policy"
             )));
@@ -256,30 +237,125 @@ pub fn validate_dns_provider_https_url(raw_url: &str) -> Result<String, AcmeErro
     Ok(trimmed.to_owned())
 }
 
-fn extract_url_host(authority: &str) -> Result<&str, AcmeError> {
+/// Returns `true` when `ip` falls into any forbidden SSRF range (loopback, RFC1918,
+/// link-local/metadata, CGNAT, ULA, unspecified, multicast, broadcast, or IPv4-mapped equivalents).
+pub(crate) fn is_ssrf_denied_ip(ip: IpAddr) -> bool {
+    let canonical_ip = match ip {
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => IpAddr::V6(v6),
+        },
+    };
+    let deny_cidrs = default_upstream_deny_cidrs();
+    let denied_by_cidr = deny_cidrs.iter().any(|net| net.contains(&canonical_ip));
+    let denied_special = match canonical_ip {
+        IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+        }
+        IpAddr::V6(v6) => {
+            let first_seg = v6.segments().first().copied().unwrap_or(0);
+            let is_ula = (first_seg & 0xfe00) == 0xfc00;
+            let is_link_local = (first_seg & 0xffc0) == 0xfe80;
+            v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() || is_ula || is_link_local
+        }
+    };
+    denied_by_cidr || denied_special
+}
+
+pub(crate) fn extract_url_host_port(
+    authority: &str,
+    default_port: u16,
+) -> Result<(&str, u16), AcmeError> {
     if let Some(after_open) = authority.strip_prefix('[') {
-        let (ipv6_str, remainder) = after_open.split_once(']').ok_or_else(|| {
-            AcmeError::Config("unclosed IPv6 bracket in DNS-01 endpoint URL".to_owned())
-        })?;
-        if let Some(port_str) = remainder.strip_prefix(':') {
-            validate_port_str(port_str)?;
+        let (ipv6_str, remainder) = after_open
+            .split_once(']')
+            .ok_or_else(|| AcmeError::Config("unclosed IPv6 bracket in endpoint URL".to_owned()))?;
+        let port = if let Some(port_str) = remainder.strip_prefix(':') {
+            validate_port_str(port_str)?
         } else if !remainder.is_empty() {
             return Err(AcmeError::Config(
-                "invalid authority suffix after IPv6 literal in DNS-01 endpoint URL".to_owned(),
+                "invalid authority suffix after IPv6 literal in endpoint URL".to_owned(),
             ));
-        }
-        Ok(ipv6_str)
+        } else {
+            default_port
+        };
+        Ok((ipv6_str, port))
     } else if let Some((host_part, port_part)) = authority.rsplit_once(':') {
         if host_part.contains(':') {
             return Err(AcmeError::Config(
-                "IPv6 literal in DNS-01 endpoint URL must be enclosed in `[...]`".to_owned(),
+                "IPv6 literal in endpoint URL must be enclosed in `[...]`".to_owned(),
             ));
         }
-        validate_port_str(port_part)?;
-        Ok(host_part)
+        let port = validate_port_str(port_part)?;
+        Ok((host_part, port))
     } else {
-        Ok(authority)
+        Ok((authority, default_port))
     }
+}
+
+/// Validates a set of resolved [`SocketAddr`] entries against the SSRF deny policy, failing closed
+/// if any resolved IP belongs to loopback, private, link-local, metadata, ULA, or unspecified ranges.
+pub fn validate_resolved_ssrf_addrs(
+    addrs: &[SocketAddr],
+    context: &str,
+) -> Result<Vec<SocketAddr>, AcmeError> {
+    if addrs.is_empty() {
+        return Err(AcmeError::Config(format!(
+            "{context} DNS lookup returned zero IP addresses"
+        )));
+    }
+    let mut verified = Vec::with_capacity(addrs.len());
+    for addr in addrs {
+        if is_ssrf_denied_ip(addr.ip()) {
+            return Err(AcmeError::Config(format!(
+                "{context} resolved to forbidden SSRF IP `{}`",
+                addr.ip()
+            )));
+        }
+        verified.push(*addr);
+    }
+    Ok(verified)
+}
+
+/// Resolves a validated `https://` DNS-01 URL asynchronously and verifies that EVERY returned IP
+/// passes [`validate_resolved_ssrf_addrs`], returning `(canonical_host, pinned_socket_addrs)`.
+pub async fn resolve_and_validate_dns_url(
+    raw_url: &str,
+) -> Result<(String, Vec<SocketAddr>), AcmeError> {
+    let validated = validate_dns_provider_https_url(raw_url)?;
+    let rest = if let Some(after) = validated.strip_prefix("https://") {
+        after
+    } else {
+        validated.get(8..).unwrap_or("")
+    };
+    let authority_end = rest.find(['/', '?']).unwrap_or(rest.len());
+    let authority = rest.get(..authority_end).unwrap_or("");
+    let (host, port) = extract_url_host_port(authority, 443)?;
+    let lower_host = host.trim_end_matches('.').to_ascii_lowercase();
+    if let Ok(ip) = lower_host.parse::<IpAddr>() {
+        let checked =
+            validate_resolved_ssrf_addrs(&[SocketAddr::new(ip, port)], "DNS-01 provider")?;
+        return Ok((lower_host, checked));
+    }
+    let resolved: Vec<SocketAddr> = tokio::net::lookup_host((lower_host.as_str(), port))
+        .await
+        .map_err(|err| AcmeError::DnsProvider {
+            provider: "dns-transport".to_owned(),
+            message: format!("DNS resolution failed for `{lower_host}`: {err}"),
+        })?
+        .collect();
+    let checked = validate_resolved_ssrf_addrs(&resolved, "DNS-01 provider")?;
+    Ok((lower_host, checked))
+}
+
+fn extract_url_host(authority: &str) -> Result<&str, AcmeError> {
+    extract_url_host_port(authority, 443).map(|(host, _)| host)
 }
 
 fn validate_port_str(port_str: &str) -> Result<u16, AcmeError> {
@@ -431,6 +507,90 @@ fn verify_transport_policy(
     }
     validate_dns_provider_https_url(url)?;
     Ok(())
+}
+
+/// Production SSRF-hardened [`DnsHttpTransport`] backed by `reqwest` (`https://` only,
+/// redirect-disabled, no system proxy, and DNS-resolution IP pinning against private/metadata ranges).
+#[derive(Debug, Clone)]
+pub struct PinnedReqwestDnsHttpTransport {
+    timeout: Duration,
+}
+
+impl Default for PinnedReqwestDnsHttpTransport {
+    fn default() -> Self {
+        Self::new(Duration::from_secs(15))
+    }
+}
+
+impl PinnedReqwestDnsHttpTransport {
+    /// Creates a new SSRF-pinned `reqwest` transport with the given request timeout.
+    #[must_use]
+    pub const fn new(timeout: Duration) -> Self {
+        Self { timeout }
+    }
+}
+
+impl DnsHttpTransport for PinnedReqwestDnsHttpTransport {
+    fn execute(
+        &self,
+        request: DnsHttpRequest,
+    ) -> BoxFuture<'static, Result<DnsHttpResponse, AcmeError>> {
+        let timeout = self.timeout;
+        Box::pin(async move {
+            if request.follow_redirects {
+                return Err(AcmeError::DnsProvider {
+                    provider: "dns-transport".to_owned(),
+                    message: "DNS-01 HTTPS transport forbids HTTP redirect following".to_owned(),
+                });
+            }
+            let (host, pinned_addrs) = resolve_and_validate_dns_url(&request.url).await?;
+            let method = reqwest::Method::from_bytes(request.method.as_bytes()).map_err(|_| {
+                AcmeError::DnsProvider {
+                    provider: "dns-transport".to_owned(),
+                    message: format!("invalid HTTP method `{}`", request.method),
+                }
+            })?;
+            let client = reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(timeout)
+                .timeout(timeout)
+                .resolve_to_addrs(&host, &pinned_addrs)
+                .build()
+                .map_err(|err| AcmeError::DnsProvider {
+                    provider: "dns-transport".to_owned(),
+                    message: format!("failed to build DNS-01 HTTPS client: {err}"),
+                })?;
+
+            let mut req_builder = client.request(method, &request.url);
+            if let Some(token) = &request.bearer_token {
+                req_builder = req_builder.bearer_auth(token.expose());
+            }
+            for (name, val) in &request.headers {
+                req_builder = req_builder.header(name, val);
+            }
+            if let Some(body) = request.body {
+                req_builder = req_builder.body(body);
+            }
+            let rsp = req_builder
+                .send()
+                .await
+                .map_err(|err| AcmeError::DnsProvider {
+                    provider: "dns-transport".to_owned(),
+                    message: format!("DNS-01 HTTPS request failed: {err}"),
+                })?;
+            let status = rsp.status().as_u16();
+            let body = rsp.text().await.map_err(|err| AcmeError::DnsProvider {
+                provider: "dns-transport".to_owned(),
+                message: format!("failed reading DNS-01 HTTPS response body: {err}"),
+            })?;
+            Ok(DnsHttpResponse { status, body })
+        })
+    }
+
+    fn redirects_disabled(&self) -> bool {
+        true
+    }
 }
 
 // ============================================================================
@@ -1102,13 +1262,13 @@ pub fn sign_aws_sigv4_request(
     let string_to_sign =
         format!("AWS4-HMAC-SHA256\n{amz_date}\n{credential_scope}\n{hashed_canonical_request}");
 
-    let k_secret = format!("AWS4{}", creds.secret_access_key.expose());
+    let k_secret = Zeroizing::new(format!("AWS4{}", creds.secret_access_key.expose()));
     let k_date = hmac_sha256_raw(k_secret.as_bytes(), date_stamp.as_bytes())?;
-    let k_region = hmac_sha256_raw(&k_date, region.as_bytes())?;
-    let k_service = hmac_sha256_raw(&k_region, service.as_bytes())?;
-    let k_signing = hmac_sha256_raw(&k_service, b"aws4_request")?;
-    let sig_bytes = hmac_sha256_raw(&k_signing, string_to_sign.as_bytes())?;
-    let signature = hex::encode(sig_bytes);
+    let k_region = hmac_sha256_raw(k_date.as_slice(), region.as_bytes())?;
+    let k_service = hmac_sha256_raw(k_region.as_slice(), service.as_bytes())?;
+    let k_signing = hmac_sha256_raw(k_service.as_slice(), b"aws4_request")?;
+    let sig_bytes = hmac_sha256_raw(k_signing.as_slice(), string_to_sign.as_bytes())?;
+    let signature = hex::encode(sig_bytes.as_slice());
 
     let authorization = format!(
         "AWS4-HMAC-SHA256 Credential={}/{}, SignedHeaders={}, Signature={}",
@@ -1140,13 +1300,13 @@ pub fn sign_aws_sigv4_request(
     })
 }
 
-fn hmac_sha256_raw(key: &[u8], data: &[u8]) -> Result<[u8; 32], AcmeError> {
+fn hmac_sha256_raw(key: &[u8], data: &[u8]) -> Result<Zeroizing<[u8; 32]>, AcmeError> {
     let mut mac = Hmac::<Sha256>::new_from_slice(key).map_err(|err| AcmeError::DnsProvider {
         provider: "route53".to_owned(),
         message: format!("HMAC-SHA256 key initialization failed: {err}"),
     })?;
     mac.update(data);
-    Ok(mac.finalize().into_bytes().into())
+    Ok(Zeroizing::new(mac.finalize().into_bytes().into()))
 }
 
 fn parse_sigv4_url_parts(url: &str) -> Result<(&str, &str, &str), AcmeError> {

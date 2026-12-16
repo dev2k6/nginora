@@ -1,0 +1,18 @@
+# Rust / Cargo build outputs
+target/
+fuzz/target/
+fuzz/artifacts/
+fuzz/corpus/
+
+# Release staging artifacts
+dist/
+
+# Node.js / React dashboard build inputs & intermediates (embedded assets live in crates/nginora-admin/assets/dashboard/)
+**/node_modules/
+crates/nginora-admin/dashboard-ui/dist/
+crates/nginora-admin/dashboard-ui/dist-ssr/
+
+# VCS & OS/editor clutter
+.git/
+**/.DS_Store
+*.log

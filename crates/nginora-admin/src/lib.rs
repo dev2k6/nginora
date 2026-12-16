@@ -30,12 +30,15 @@ mod sha256;
 
 pub use audit::{AuditEntry, AuditLog, AuditRecordInput, AuditVerification, GENESIS_HASH};
 pub use auth::{
-    ActorIdentity, AuthConfig, BearerTokenSpec, ClientCertIdentity, ConnectionPeer, Role,
-    UnixPeerCredInfo, parse_if_match_epoch,
+    ActorIdentity, AuthConfig, AuthFailureLimiter, BearerTokenSpec, ClientCertIdentity,
+    ConnectionPeer, DEFAULT_AUTH_FAILURE_WINDOW_SECS, DEFAULT_AUTH_MAX_FAILURES, Role,
+    UnixPeerCredInfo, parse_if_match_epoch, peer_rate_limit_key,
 };
 pub use cluster::{
-    CLUSTER_REPLAY_WINDOW_SECS, CLUSTER_SIGNATURE_HEADER, CLUSTER_TIMESTAMP_HEADER,
-    ClusterSyncClient, compute_cluster_signature, hmac_sha256, verify_cluster_signature,
+    CLUSTER_NONCE_HEADER, CLUSTER_REPLAY_WINDOW_SECS, CLUSTER_SIGNATURE_HEADER,
+    CLUSTER_TIMESTAMP_HEADER, ClusterReplayCache, ClusterSyncClient, compute_cluster_signature,
+    compute_cluster_signature_with_nonce, hmac_sha256, verify_cluster_signature,
+    verify_cluster_signature_with_cache,
 };
 pub use coordinator::{
     ControlPlaneCoordinator, DefaultRuntimeHooks, PeerRuntimeInfo, RuntimeHooks, merge_overlay,
@@ -63,8 +66,8 @@ pub use routes::{
     build_router,
 };
 pub use server::{
-    ADMIN_HEADER_AND_TLS_TIMEOUT, ADMIN_HTTP2_MAX_CONCURRENT_STREAMS, AdminBindTarget, AdminServer,
-    AdminServerHandle, IsolatedAdminRuntime, MAX_CONCURRENT_ADMIN_CONNECTIONS,
-    build_admin_ssl_acceptor, spawn_isolated_admin_runtime,
+    ADMIN_CONN_IDLE_TIMEOUT, ADMIN_HEADER_AND_TLS_TIMEOUT, ADMIN_HTTP2_MAX_CONCURRENT_STREAMS,
+    AdminBindTarget, AdminServer, AdminServerHandle, IsolatedAdminRuntime, MAX_ADMIN_CONNS_PER_IP,
+    MAX_CONCURRENT_ADMIN_CONNECTIONS, build_admin_ssl_acceptor, spawn_isolated_admin_runtime,
     spawn_isolated_admin_runtime_with_upgrade,
 };

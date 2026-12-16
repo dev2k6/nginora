@@ -210,15 +210,15 @@ All variables are resolved via a zero-allocation `VarId` enum (`64` built-in var
 
 ## 6. Nginx Directive Compatibility Matrix
 
-> For the detailed code-verified `v0.1.2` audit (including all 35 `NGN-*` codes, 17 Prometheus metrics, and 33+ Admin API / Dashboard routes), see [COMPATIBILITY_REPORT.md](COMPATIBILITY_REPORT.md).
+> For the detailed code-verified `v0.1.4` audit (including all 35 `NGN-*` codes, 17 Prometheus metrics, and 33+ Admin API / Dashboard routes), see [COMPATIBILITY_REPORT.md](COMPATIBILITY_REPORT.md).
 
 - **Tier 1 (Full Parity)**: Parsed, validated, compiled, and verified by conformance + differential tests against `nginx:stable`.
 - **Tier 2 (Extended)**: Full Nginx behavior PLUS Nginora enhancements (backward compatible).
 - **Tier 3 (Compat No-Op)**: Accepted cleanly without breaking drop-in `nginx.conf` files; emits info diagnostic (`NGN-I0301`) explaining Pingora handles it automatically.
 - **Unsupported**: Rejected cleanly with `NGN-E0199` + exact migration hint.
-- **`v0.1.2` Status Badges**: `Supported` (implemented & tested), `Partial` (core implemented; listed buffer/legacy sub-directives currently Tier-3 compat no-ops), `Compat No-Op` (`NGN-I0301`), `Unsupported` (`NGN-E0199`).
+- **`v0.1.4` Status Badges**: `Supported` (implemented & tested), `Partial` (core implemented; listed buffer/legacy sub-directives currently Tier-3 compat no-ops), `Compat No-Op` (`NGN-I0301`), `Unsupported` (`NGN-E0199`).
 
-| Context | Directive | Tier | `v0.1.2` Status | Notes / Nginora Behavior |
+| Context | Directive | Tier | `v0.1.4` Status | Notes / Nginora Behavior |
 | :--- | :--- | :-: | :-: | :--- |
 | `main` | `worker_processes` | Tier 1 | **Supported** | Integer or `auto` → sets Pingora `threads` |
 | `main` | `user` | Tier 1 | **Supported** | Drops privileges after binding ports |

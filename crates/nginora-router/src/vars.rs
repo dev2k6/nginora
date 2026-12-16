@@ -19,11 +19,15 @@ use bytes::{BufMut, Bytes, BytesMut};
 use nginora_config::{GeoConfig, MapConfig, SplitClientsConfig};
 use regex::bytes::{
     Regex as BytesRegex, RegexBuilder as BytesRegexBuilder, RegexSet as BytesRegexSet,
+    RegexSetBuilder as BytesRegexSetBuilder,
 };
 use smallvec::SmallVec;
 
-use crate::RouterError;
 use crate::template::{TemplateString, VarId, VarRef};
+use crate::{
+    MAX_REGEX_DFA_SIZE_LIMIT, MAX_REGEX_SET_DFA_SIZE_LIMIT, MAX_REGEX_SET_SIZE_LIMIT,
+    MAX_REGEX_SIZE_LIMIT, RouterError,
+};
 
 /// Maximum recursion depth when resolving nested `map`/`geo`/`split_clients` variables.
 const MAX_VAR_EVAL_DEPTH: u8 = 8;
@@ -219,9 +223,19 @@ impl CompiledMap {
         for (raw_pat, raw_val) in &cfg.entries {
             let val = TemplateString::compile(raw_val);
 
-            if let Some(pat) = raw_pat.strip_prefix("~*") {
+            if let Some(escaped_literal) = raw_pat.strip_prefix('\\') {
+                if cfg.hostnames {
+                    let lower = escaped_literal.to_ascii_lowercase();
+                    exact.insert(lower.into_bytes().into_boxed_slice(), val);
+                } else {
+                    let lower_bytes = ascii_lowercase_bytes(escaped_literal.as_bytes());
+                    exact.insert(lower_bytes.into_vec().into_boxed_slice(), val);
+                }
+            } else if let Some(pat) = raw_pat.strip_prefix("~*") {
                 let re = BytesRegexBuilder::new(pat)
                     .case_insensitive(true)
+                    .size_limit(MAX_REGEX_SIZE_LIMIT)
+                    .dfa_size_limit(MAX_REGEX_DFA_SIZE_LIMIT)
                     .build()
                     .map_err(|err| RouterError::InvalidRegex {
                         pattern: raw_pat.clone(),
@@ -235,10 +249,14 @@ impl CompiledMap {
                     has_captures,
                 });
             } else if let Some(pat) = raw_pat.strip_prefix('~') {
-                let re = BytesRegex::new(pat).map_err(|err| RouterError::InvalidRegex {
-                    pattern: raw_pat.clone(),
-                    reason: err.to_string(),
-                })?;
+                let re = BytesRegexBuilder::new(pat)
+                    .size_limit(MAX_REGEX_SIZE_LIMIT)
+                    .dfa_size_limit(MAX_REGEX_DFA_SIZE_LIMIT)
+                    .build()
+                    .map_err(|err| RouterError::InvalidRegex {
+                        pattern: raw_pat.clone(),
+                        reason: err.to_string(),
+                    })?;
                 let has_captures = re.captures_len() > 1;
                 regex_patterns.push(pat.to_owned());
                 regex_entries.push(CompiledMapRegex {
@@ -272,10 +290,14 @@ impl CompiledMap {
             None
         } else {
             Some(
-                BytesRegexSet::new(&regex_patterns).map_err(|err| RouterError::InvalidRegex {
-                    pattern: format!("map {}", cfg.target),
-                    reason: err.to_string(),
-                })?,
+                BytesRegexSetBuilder::new(&regex_patterns)
+                    .size_limit(MAX_REGEX_SET_SIZE_LIMIT)
+                    .dfa_size_limit(MAX_REGEX_SET_DFA_SIZE_LIMIT)
+                    .build()
+                    .map_err(|err| RouterError::InvalidRegex {
+                        pattern: format!("map {}", cfg.target),
+                        reason: err.to_string(),
+                    })?,
             )
         };
 

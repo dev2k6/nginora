@@ -23,6 +23,40 @@ env:
   RUST_BACKTRACE: "1"
 
 jobs:
+  dashboard-ui:
+    name: Dashboard UI (TypeScript, Build & Asset Drift Gate)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "pnpm"
+          cache-dependency-path: "crates/nginora-admin/dashboard-ui/pnpm-lock.yaml"
+
+      - name: Install dashboard dependencies (frozen lockfile, scripts disabled)
+        run: pnpm --dir crates/nginora-admin/dashboard-ui install --frozen-lockfile --ignore-scripts
+
+      - name: Run TypeScript typecheck
+        run: pnpm --dir crates/nginora-admin/dashboard-ui run typecheck
+
+      - name: Build dashboard bundle and check syntax
+        run: |
+          pnpm --dir crates/nginora-admin/dashboard-ui run build
+          node --check crates/nginora-admin/assets/dashboard/app.js
+
+      - name: Verify embedded dashboard assets match committed files (zero drift)
+        run: git diff --exit-code -- crates/nginora-admin/assets/dashboard/
+
   fmt-and-clippy:
     name: Format & Clippy (Zero-Warning / Zero-Panic Gate)
     runs-on: ubuntu-latest
@@ -93,8 +127,8 @@ jobs:
       - name: Smoke-test CLI flags and reference configurations
         run: |
           ./target/debug/nginora -V
-          ./target/debug/nginora -t -c examples/nginx-dropin.conf
-          ./target/debug/nginora -t -c examples/nginora.conf
+          ./target/debug/nginora -p . -t -c examples/nginx-dropin.conf
+          ./target/debug/nginora -p . -t -c examples/nginora.conf
 
   differential-nginx:
     name: Differential Parity Oracle vs nginx:stable
@@ -199,4 +233,4 @@ jobs:
         run: |
           cargo clippy --workspace --all-targets --locked -- -D warnings
           cargo build --locked --bin nginora
-          ./target/debug/nginora -t -c examples/nginx-dropin.conf
+          ./target/debug/nginora -p . -t -c examples/nginx-dropin.conf

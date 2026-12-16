@@ -12,11 +12,14 @@
 
 use ahash::AHashMap;
 use nginora_config::{LocationConfig, LocationModifier};
-use regex::{Regex, RegexBuilder, RegexSet};
+use regex::{Regex, RegexBuilder, RegexSet, RegexSetBuilder};
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 
-use crate::{LocationId, RouterError};
+use crate::{
+    LocationId, MAX_REGEX_DFA_SIZE_LIMIT, MAX_REGEX_SET_DFA_SIZE_LIMIT, MAX_REGEX_SET_SIZE_LIMIT,
+    MAX_REGEX_SIZE_LIMIT, RouterError,
+};
 
 /// Which precedence tier selected a winning `location`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -616,10 +619,14 @@ fn compile_scope(
                 );
             }
             LocationModifier::RegexCaseSensitive => {
-                let re = Regex::new(&cfg.pattern).map_err(|err| RouterError::InvalidRegex {
-                    pattern: cfg.pattern.clone(),
-                    reason: err.to_string(),
-                })?;
+                let re = RegexBuilder::new(&cfg.pattern)
+                    .size_limit(MAX_REGEX_SIZE_LIMIT)
+                    .dfa_size_limit(MAX_REGEX_DFA_SIZE_LIMIT)
+                    .build()
+                    .map_err(|err| RouterError::InvalidRegex {
+                        pattern: cfg.pattern.clone(),
+                        reason: err.to_string(),
+                    })?;
                 let has_captures = re.captures_len() > 1;
                 let named_groups: Box<[(usize, Box<str>)]> = re
                     .capture_names()
@@ -638,6 +645,8 @@ fn compile_scope(
             LocationModifier::RegexCaseInsensitive => {
                 let re = RegexBuilder::new(&cfg.pattern)
                     .case_insensitive(true)
+                    .size_limit(MAX_REGEX_SIZE_LIMIT)
+                    .dfa_size_limit(MAX_REGEX_DFA_SIZE_LIMIT)
                     .build()
                     .map_err(|err| RouterError::InvalidRegex {
                         pattern: cfg.pattern.clone(),
@@ -683,10 +692,14 @@ fn compile_scope(
         None
     } else {
         Some(
-            RegexSet::new(&regex_patterns).map_err(|err| RouterError::InvalidRegex {
-                pattern: "location regex set".to_owned(),
-                reason: err.to_string(),
-            })?,
+            RegexSetBuilder::new(&regex_patterns)
+                .size_limit(MAX_REGEX_SET_SIZE_LIMIT)
+                .dfa_size_limit(MAX_REGEX_SET_DFA_SIZE_LIMIT)
+                .build()
+                .map_err(|err| RouterError::InvalidRegex {
+                    pattern: "location regex set".to_owned(),
+                    reason: err.to_string(),
+                })?,
         )
     };
 

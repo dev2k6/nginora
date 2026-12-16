@@ -26,7 +26,7 @@ flowchart LR
 - `nginora-cli` (initial `-t`, `-T`, `audit`, `dump` commands)
 
 ### Deliverables
-- [x] Workspace `Cargo.toml` (Rust MSRV `1.85+`, Edition `2024`, workspace lints `#![forbid(unsafe_code)]`, `#![deny(clippy::unwrap_used, ...)]`, `cargo-deny` config).
+- [x] Workspace `Cargo.toml` (Rust MSRV `1.88+`, Edition `2024`, workspace lints `#![forbid(unsafe_code)]`, `#![deny(clippy::unwrap_used, ...)]`, `cargo-deny` config).
 - [x] Hand-written zero-copy Lexer & Recursive-Descent Parser supporting the full EBNF grammar (including inline regex `{n,m}` braces, `#` inside args, quotes/escapes, `$var`/`${var}`, multiline statements, `SourceSpan` tracking).
 - [x] Sorted glob `include` resolver with cycle detection (`NGN-E0005`) and max depth `16`.
 - [x] Canonical `serde` IR (`NginoraConfig`), context inheritance resolver, unit parser (sizes/durations/rates/CIDRs), `SecretString` redaction, and `miette` graphical diagnostics (`NGN-E0xxx` / `NGN-W0xxx`).
@@ -141,6 +141,7 @@ flowchart LR
 - [x] **Full `tls-rustls` parity** (OCSP stapling, `ssl_prefer_server_ciphers`, JWT verification, all targets Clippy & test clean) and **HTTP/3 QUIC** (`listen ... quic`, `http3 on|off`, `quic_retry`, `Alt-Svc`, `Http3Service` over `quinn` + `rustls` with static/Huffman QPACK).
 - [x] **Multi-arch Linux & Container Packaging + Lifecycle**: `x86_64`/`amd64` and `aarch64`/`arm64` `.deb`, `.rpm`, gnu/musl `.tar.gz`, multi-arch `linux/amd64,linux/arm64` distroless OCI images, classic `daemon on;` Tier-2 double-fork PID handoff, `packaging/{systemd,logrotate,debian,rpm,k8s}`, `deploy/monitoring/`, and `.github/workflows/{ci,security,release}.yml`.
 - [x] **`v0.1.2` Nginx & Apache HTTP Compatibility Release**: Added `satisfy any | all;`, async `limit_rate` / `limit_rate_after`, `valid_referers` + `$invalid_referer`, pure-Rust `ssi` / `ssi_types` / `ssi_silent_errors`, opt-in `.htaccess` / `allow_override` (bounded mtime cache + `.ht*` `403`), hardened WebDAV core (`dav_methods PUT DELETE MKCOL COPY MOVE`, `create_full_put_path`, `dav_access`), and `add_trailer` (HTTP/2 trailing `HEADERS` frames + `Trailer:` header declaration), validated by E2E and `nginx 1.31.8` differential tests.
+- [x] **`v0.1.4` Security Hardening & React 19 Admin Control Plane Release**: Remediated all 75 white-box security findings (`NGN-AUDIT-001`..`075`), rewrote the embedded `/dashboard` control plane UI in React 19 + Vite + Tailwind CSS v4 (strict CSP, zero-Node Cargo builds, hardened polling/timeout/accessibility), added `.dockerignore`, and enforced CI frontend typecheck + embedded asset drift verification.
 
 ### Exit Criteria (`v1.0.0` GA Release Gate)
 - [x] **100% pass** across all 18 conformance YAML suites (`112/112` runtime cases, `2/2` compile-error cases), live `nginx 1.31.8` Differential Oracle (`73/73` cases), `live_security_conformance` (`6/6`), all 5 top-level integration suites (`42/42`), and `auditor-security` 11/11 sweep (`0` violations).

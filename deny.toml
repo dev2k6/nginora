@@ -10,7 +10,7 @@ unmaintained = "workspace"
 unsound = "deny"
 yanked = "deny"
 ignore = [
-    { id = "RUSTSEC-2024-0320", reason = "serde_yaml 0.9.34+deprecated retained while offline Cargo.lock cannot fetch replacement; tracked in NGN-SEC-069" },
+    { id = "RUSTSEC-2024-0320", reason = "serde_yaml 0.9.34+deprecated retained while offline Cargo.lock cannot fetch replacement; tracked in NGN-SEC-069. Callers (nginora-waf/nginora-conformance) bound YAML size/depth and do not expose raw YAML parsing to untrusted data-plane HTTP input." },
 ]
 
 [licenses]

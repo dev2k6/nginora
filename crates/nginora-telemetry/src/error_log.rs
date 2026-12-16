@@ -163,6 +163,14 @@ fn open_error_log_file_sync(path: &Path) -> Result<std::fs::File, std::io::Error
             "opened error_log descriptor is not a regular file",
         ));
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = meta.permissions().mode() & 0o7777;
+        if (mode & 0o137) != 0 {
+            file.set_permissions(std::fs::Permissions::from_mode(0o640))?;
+        }
+    }
     Ok(file)
 }
 
@@ -185,9 +193,16 @@ impl ErrorLogMakeWriter {
         let current = self.state.load_full();
         let backend = match &current.backend {
             ErrorLogBackend::Off => ErrorLogWriterBackend::Off,
-            ErrorLogBackend::Stderr => ErrorLogWriterBackend::Stderr,
-            ErrorLogBackend::Stdout => ErrorLogWriterBackend::Stdout,
-            ErrorLogBackend::File { file, .. } => ErrorLogWriterBackend::File(Arc::clone(file)),
+            ErrorLogBackend::Stderr => ErrorLogWriterBackend::Stderr {
+                buf: Vec::with_capacity(256),
+            },
+            ErrorLogBackend::Stdout => ErrorLogWriterBackend::Stdout {
+                buf: Vec::with_capacity(256),
+            },
+            ErrorLogBackend::File { file, .. } => ErrorLogWriterBackend::File {
+                file: Arc::clone(file),
+                buf: Vec::with_capacity(256),
+            },
             ErrorLogBackend::Syslog {
                 config,
                 sender,
@@ -216,11 +231,68 @@ impl<'a> MakeWriter<'a> for ErrorLogMakeWriter {
     }
 }
 
+/// Maximum buffered bytes per formatted `error_log` event line (`64 KiB`).
+const MAX_ERROR_LOG_LINE_BYTES: usize = 64 * 1024;
+
+/// Sanitizes a single `error_log` event payload by stripping trailing CR/LF and escaping ALL
+/// `char::is_control()` characters (CR, LF, NUL, `\x1b` ESC, C0/C1) to prevent log/ANSI injection
+/// (`NGN-AUDIT-060`), then terminates with a single `\n`.
+fn format_sanitized_error_log_line(raw: &[u8]) -> Vec<u8> {
+    let mut end = raw.len();
+    while end > 0 {
+        match raw.get(end - 1).copied() {
+            Some(b'\n' | b'\r') => end -= 1,
+            _ => break,
+        }
+    }
+    let slice = raw.get(..end).unwrap_or(&[]);
+    let lossy = String::from_utf8_lossy(slice);
+    let mut out = String::with_capacity(slice.len().saturating_add(16));
+    for ch in lossy.chars() {
+        if ch.is_control() {
+            match ch {
+                '\r' => out.push_str("\\r"),
+                '\n' => out.push_str("\\n"),
+                '\t' => out.push_str("\\t"),
+                _ => {
+                    let code = u32::from(ch);
+                    if code <= 0xff {
+                        let _ = fmt::Write::write_fmt(&mut out, format_args!("\\x{code:02x}"));
+                    } else {
+                        let _ = fmt::Write::write_fmt(&mut out, format_args!("\\u{{{code:x}}}"));
+                    }
+                }
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\n');
+    out.into_bytes()
+}
+
+fn append_bounded_line_bytes(buf: &mut Vec<u8>, data: &[u8]) {
+    let remaining = MAX_ERROR_LOG_LINE_BYTES.saturating_sub(buf.len());
+    if remaining > 0 {
+        let take = data.len().min(remaining);
+        if let Some(slice) = data.get(..take) {
+            buf.extend_from_slice(slice);
+        }
+    }
+}
+
 enum ErrorLogWriterBackend {
     Off,
-    Stderr,
-    Stdout,
-    File(Arc<std::fs::File>),
+    Stderr {
+        buf: Vec<u8>,
+    },
+    Stdout {
+        buf: Vec<u8>,
+    },
+    File {
+        file: Arc<std::fs::File>,
+        buf: Vec<u8>,
+    },
     Syslog {
         config: SyslogTargetConfig,
         sender: Arc<SyncSyslogSender>,
@@ -236,28 +308,55 @@ pub struct ErrorLogWriter {
 }
 
 impl ErrorLogWriter {
-    fn flush_syslog_buffer(&mut self) -> Result<(), std::io::Error> {
-        if let ErrorLogWriterBackend::Syslog {
-            config,
-            sender,
-            hostname,
-            severity_override,
-            buf,
-        } = &mut self.backend
-            && !buf.is_empty()
-        {
-            let mut pkt = Vec::with_capacity(buf.len() + 64);
-            config.format_rfc3164_into(
-                SystemTime::now(),
-                *severity_override,
+    fn flush_line_or_syslog_buffer(&mut self) -> Result<(), std::io::Error> {
+        match &mut self.backend {
+            ErrorLogWriterBackend::Off => Ok(()),
+            ErrorLogWriterBackend::Stderr { buf } => {
+                if !buf.is_empty() {
+                    let sanitized = format_sanitized_error_log_line(buf);
+                    buf.clear();
+                    std::io::stderr().write_all(&sanitized)?;
+                }
+                std::io::stderr().flush()
+            }
+            ErrorLogWriterBackend::Stdout { buf } => {
+                if !buf.is_empty() {
+                    let sanitized = format_sanitized_error_log_line(buf);
+                    buf.clear();
+                    std::io::stdout().write_all(&sanitized)?;
+                }
+                std::io::stdout().flush()
+            }
+            ErrorLogWriterBackend::File { file, buf } => {
+                if !buf.is_empty() {
+                    let sanitized = format_sanitized_error_log_line(buf);
+                    buf.clear();
+                    (&**file).write_all(&sanitized)?;
+                }
+                (&**file).flush()
+            }
+            ErrorLogWriterBackend::Syslog {
+                config,
+                sender,
                 hostname,
+                severity_override,
                 buf,
-                &mut pkt,
-            );
-            buf.clear();
-            sender.try_send(&pkt)?;
+            } => {
+                if !buf.is_empty() {
+                    let mut pkt = Vec::with_capacity(buf.len() + 64);
+                    config.format_rfc3164_into(
+                        SystemTime::now(),
+                        *severity_override,
+                        hostname,
+                        buf,
+                        &mut pkt,
+                    );
+                    buf.clear();
+                    sender.try_send(&pkt)?;
+                }
+                Ok(())
+            }
         }
-        Ok(())
     }
 }
 
@@ -265,9 +364,12 @@ impl Write for ErrorLogWriter {
     fn write(&mut self, data: &[u8]) -> Result<usize, std::io::Error> {
         match &mut self.backend {
             ErrorLogWriterBackend::Off => Ok(data.len()),
-            ErrorLogWriterBackend::Stderr => std::io::stderr().write(data),
-            ErrorLogWriterBackend::Stdout => std::io::stdout().write(data),
-            ErrorLogWriterBackend::File(file) => (&**file).write(data),
+            ErrorLogWriterBackend::Stderr { buf }
+            | ErrorLogWriterBackend::Stdout { buf }
+            | ErrorLogWriterBackend::File { buf, .. } => {
+                append_bounded_line_bytes(buf, data);
+                Ok(data.len())
+            }
             ErrorLogWriterBackend::Syslog { buf, .. } => {
                 let remaining = MAX_SYSLOG_DATAGRAM_BYTES.saturating_sub(buf.len());
                 if remaining > 0 {
@@ -282,19 +384,13 @@ impl Write for ErrorLogWriter {
     }
 
     fn flush(&mut self) -> Result<(), std::io::Error> {
-        match &mut self.backend {
-            ErrorLogWriterBackend::Off => Ok(()),
-            ErrorLogWriterBackend::Stderr => std::io::stderr().flush(),
-            ErrorLogWriterBackend::Stdout => std::io::stdout().flush(),
-            ErrorLogWriterBackend::File(file) => (&**file).flush(),
-            ErrorLogWriterBackend::Syslog { .. } => self.flush_syslog_buffer(),
-        }
+        self.flush_line_or_syslog_buffer()
     }
 }
 
 impl Drop for ErrorLogWriter {
     fn drop(&mut self) {
-        let _ = self.flush_syslog_buffer();
+        let _ = self.flush_line_or_syslog_buffer();
     }
 }
 
@@ -345,10 +441,6 @@ impl ErrorLogHandle {
         honor_rust_log: bool,
     ) -> Result<(impl tracing::Subscriber + Send + Sync, Self), TelemetryError> {
         let state = ErrorLogSinkState::open(config, prefix_dir)?;
-        let use_ansi = matches!(
-            state.backend,
-            ErrorLogBackend::Stderr | ErrorLogBackend::Stdout
-        );
         let make_writer = ErrorLogMakeWriter::from_state(state);
 
         let initial_filter = build_env_filter(&config.level, honor_rust_log)?;
@@ -363,7 +455,7 @@ impl ErrorLogHandle {
 
         let fmt_layer = tracing_subscriber::fmt::layer()
             .with_target(false)
-            .with_ansi(use_ansi)
+            .with_ansi(false)
             .with_writer(make_writer.clone());
 
         let subscriber = Registry::default().with(filter_layer).with(fmt_layer);

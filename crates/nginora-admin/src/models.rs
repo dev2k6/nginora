@@ -680,6 +680,9 @@ pub struct ClusterSyncRequest {
     /// Active ACME HTTP-01 challenge tokens to replicate across peers.
     #[serde(default)]
     pub acme_http01_tokens: Vec<ClusterAcmeHttp01Token>,
+    /// Recent ACME HTTP-01 token revocation tombstones (`token -> revoked_at_unix`).
+    #[serde(default)]
+    pub revoked_acme_tokens: BTreeMap<String, u64>,
 }
 
 /// Response returned by `POST /v1/cluster/sync`.
@@ -719,6 +722,9 @@ pub struct ClusterStateResponse {
     /// Active replicated ACME HTTP-01 challenge tokens.
     #[serde(default)]
     pub acme_http01_tokens: Vec<ClusterAcmeHttp01Token>,
+    /// Recent ACME HTTP-01 token revocation tombstones (`token -> revoked_at_unix`).
+    #[serde(default)]
+    pub revoked_acme_tokens: BTreeMap<String, u64>,
 }
 
 /// Per-peer outcome recorded by [`crate::ClusterSyncClient::sync_once`].

@@ -1946,3 +1946,125 @@ async fn multi_endpoint_failover_next_upstream() -> TestResult {
     task_ok.abort();
     Ok(())
 }
+
+/// `NGN-AUDIT-049`: Reject percent-encoded `..` in `uri`/`PATH_INFO` in `try_build_params` and
+/// sanitize traversal/NUL bytes cleanly in `build_params`.
+#[test]
+fn audit_049_fastcgi_percent_encoded_traversal_and_build_params_sanitized() -> TestResult {
+    let cfg = CompiledFastCgiConfig::compile(&FastCgiConfig {
+        pass: "127.0.0.1:9000".to_owned(),
+        split_path_info: Some(r"^(.+?\.php)(/.*)$".to_owned()),
+        ..FastCgiConfig::default()
+    })?;
+
+    // Percent-encoded traversal in URI
+    let pct_uri = FastCgiRequestMeta {
+        uri: "/app/%2e%2e/etc/passwd".to_owned(),
+        document_root: "/var/www/html".to_owned(),
+        ..FastCgiRequestMeta::default()
+    };
+    assert!(matches!(
+        cfg.try_build_params(&pct_uri, None),
+        Err(FastCgiError::InvalidParam(_))
+    ));
+
+    // Traversal inside resolved PATH_INFO
+    let pct_path_info = FastCgiRequestMeta {
+        uri: "/index.php/%2e%2e/secret".to_owned(),
+        document_root: "/var/www/html".to_owned(),
+        ..FastCgiRequestMeta::default()
+    };
+    assert!(matches!(
+        cfg.try_build_params(&pct_path_info, None),
+        Err(FastCgiError::InvalidParam(_))
+    ));
+
+    // Legacy `build_params` sanitizes `..`, `%2e%2e`, and `\0` so none appear in emitted params.
+    let dirty_meta = FastCgiRequestMeta {
+        uri: "/app/%2e%2e/../etc/passwd\0".to_owned(),
+        request_uri: "/app/%2e%2e/../etc/passwd\0?x=1".to_owned(),
+        document_root: "/var/www/html\0".to_owned(),
+        headers: vec![("X-Custom\0".to_owned(), "val\0".to_owned())],
+        ..FastCgiRequestMeta::default()
+    };
+    let built = cfg.build_params(&dirty_meta, None);
+    for (k, v) in &built {
+        assert!(!k.contains('\0'), "NUL leaked into param key {k:?}");
+        assert!(!v.contains('\0'), "NUL leaked into param {k}={v:?}");
+        assert!(
+            !v.split(['/', '\\']).any(|seg| seg == ".."),
+            "traversal leaked into param {k}={v:?}"
+        );
+    }
+    Ok(())
+}
+
+/// `NGN-AUDIT-050`: Validate `X-Accel-Redirect` as strict single-`/` internal path or `@location`
+/// and reject duplicate, SSRF, or traversal targets.
+#[test]
+fn audit_050_fastcgi_x_accel_redirect_validation() -> TestResult {
+    let valid_path = b"Status: 200 OK\r\nX-Accel-Redirect: /internal/file.bin?token=1\r\n\r\n";
+    let parsed_path = parse_cgi_headers(valid_path)?;
+    assert_eq!(
+        parsed_path.x_accel_redirect.as_deref(),
+        Some("/internal/file.bin?token=1")
+    );
+
+    let valid_named = b"X-Accel-Redirect: @fallback_handler\r\n\r\n";
+    let parsed_named = parse_cgi_headers(valid_named)?;
+    assert_eq!(
+        parsed_named.x_accel_redirect.as_deref(),
+        Some("@fallback_handler")
+    );
+
+    let invalid_cases: [&[u8]; 9] = [
+        b"X-Accel-Redirect: /one\r\nX-Accel-Redirect: /two\r\n\r\n",
+        b"X-Accel-Redirect: \r\n\r\n",
+        b"X-Accel-Redirect: http://169.254.169.254/latest/meta-data/\r\n\r\n",
+        b"X-Accel-Redirect: //evil.com/leak\r\n\r\n",
+        b"X-Accel-Redirect: /internal/../etc/passwd\r\n\r\n",
+        b"X-Accel-Redirect: /internal/%2e%2e/etc/passwd\r\n\r\n",
+        b"X-Accel-Redirect: /internal\\evil\r\n\r\n",
+        b"X-Accel-Redirect: /internal/path#frag\r\n\r\n",
+        b"X-Accel-Redirect: @bad/loc\r\n\r\n",
+    ];
+    for raw in invalid_cases {
+        assert!(
+            matches!(parse_cgi_headers(raw), Err(FastCgiError::HeaderParse(_))),
+            "expected HeaderParse error for {:?}",
+            String::from_utf8_lossy(raw)
+        );
+    }
+    Ok(())
+}
+
+/// `NGN-AUDIT-069`: Buffered FastCGI execution enforces `max_buffered_body_bytes` on both
+/// `execute_with_params` and `execute_next_upstream`.
+#[tokio::test]
+async fn audit_069_fastcgi_buffered_stdout_cap() -> TestResult {
+    let (addr, _hits, srv) = spawn_tcp_mock(|_| MockReply::ok_text("X".repeat(2048))).await?;
+
+    let ep = FastCgiEndpoint::parse(&addr)?;
+    let client = FastCgiClient::new(FastCgiPool::new(FastCgiPoolConfig::default()));
+    let capped_opts = FastCgiRequestOptions {
+        max_buffered_body_bytes: 1024,
+        ..FastCgiRequestOptions::default()
+    };
+
+    let res1 = client.execute_with_params(&ep, &[], b"", capped_opts).await;
+    assert!(matches!(res1, Err(FastCgiError::Protocol(_))));
+
+    let res2 = client
+        .execute_next_upstream(
+            &[ep],
+            &[],
+            b"",
+            capped_opts,
+            FastCgiNextUpstreamPolicy::default(),
+        )
+        .await;
+    assert!(matches!(res2, Err(FastCgiError::Protocol(_))));
+
+    srv.abort();
+    Ok(())
+}

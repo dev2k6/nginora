@@ -7,13 +7,23 @@
 //! - Atomic GCRA execution via `EVALSHA` of [`REDIS_GCRA_LUA_SCRIPT`] with automatic `NOSCRIPT`
 //!   fallback to `EVAL`
 
+use std::collections::VecDeque;
 use std::fmt;
+use std::io;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use nginora_config::{RateLimitBackendConfig, SecretString};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use openssl::ssl::{SslConnector, SslMethod, SslVerifyMode};
+use openssl::x509::X509;
+use openssl::x509::store::X509StoreBuilder;
+use tokio::io::{
+    AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf,
+};
 use tokio::net::TcpStream;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Semaphore};
 
 use crate::WafError;
 use crate::rate_limit::{
@@ -23,22 +33,34 @@ use crate::rate_limit::{
 /// Default Redis port when omitted from a `redis://` URL.
 const DEFAULT_REDIS_PORT: u16 = 6379;
 
-/// Maximum RESP2 bulk string length (`16 MiB`) accepted from a Redis server.
-const MAX_RESP_BULK_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum total bytes parsed across any single RESP2 reply (`64 KiB`).
+const MAX_RESP_TOTAL_BYTES: usize = 64 * 1024;
+
+/// Maximum RESP2 bulk string length (`64 KiB`) accepted from a Redis server.
+const MAX_RESP_BULK_BYTES: usize = 64 * 1024;
+
+/// Maximum incremental read chunk when draining a RESP2 bulk string (`4 KiB`).
+const MAX_BULK_READ_CHUNK: usize = 4 * 1024;
 
 /// Maximum RESP2 array length accepted from a Redis server.
-const MAX_RESP_ARRAY_LEN: usize = 1024;
+const MAX_RESP_ARRAY_LEN: usize = 64;
 
 /// Maximum RESP2 nested array depth accepted from a Redis server.
-const MAX_RESP_DEPTH: usize = 8;
+const MAX_RESP_DEPTH: usize = 4;
 
-/// Maximum RESP2 status/error/integer line length (`64 KiB`).
-const MAX_RESP_LINE_BYTES: usize = 64 * 1024;
+/// Maximum RESP2 status/error/integer line length (`16 KiB`).
+const MAX_RESP_LINE_BYTES: usize = 16 * 1024;
 
-/// Default TCP connect timeout cap (`5s`) if command timeout is larger or smaller.
+/// Maximum concurrent in-flight Redis connections in the non-blocking pool.
+const DEFAULT_MAX_POOL_CONNECTIONS: usize = 32;
+
+/// Maximum idle Redis connections retained in the pool.
+const DEFAULT_MAX_IDLE_CONNECTIONS: usize = 16;
+
+/// Default TCP/TLS connect timeout floor (`50ms`).
 const MIN_CONNECT_TIMEOUT: Duration = Duration::from_millis(50);
 
-/// Parsed Redis connection endpoint (`redis://[user:password@]host[:port][/db]`).
+/// Parsed Redis connection endpoint (`redis[s]://[user:password@]host[:port][/db]`).
 #[derive(Clone, PartialEq, Eq)]
 pub struct RedisEndpoint {
     /// Target hostname or IP literal (without brackets for IPv6).
@@ -51,6 +73,8 @@ pub struct RedisEndpoint {
     pub password: Option<SecretString>,
     /// Logical database index (`SELECT <db>`, defaults to `0`).
     pub db: u32,
+    /// Whether TLS (`rediss://`) is required.
+    pub tls: bool,
 }
 
 impl fmt::Debug for RedisEndpoint {
@@ -61,23 +85,23 @@ impl fmt::Debug for RedisEndpoint {
             .field("username", &self.username)
             .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
             .field("db", &self.db)
+            .field("tls", &self.tls)
             .finish()
     }
 }
 
 impl RedisEndpoint {
-    /// Parses a `redis://[:password@]host[:port][/db]` or `redis://username:password@host[:port][/db]` URL.
+    /// Parses a `redis[s]://[:password@]host[:port][/db]` or
+    /// `redis[s]://username:password@host[:port][/db]` URL.
     pub fn parse(raw_url: &str) -> Result<Self, WafError> {
         let trimmed = raw_url.trim();
-        let rest = if let Some(after_scheme) = trimmed.strip_prefix("redis://") {
-            after_scheme
-        } else if trimmed.starts_with("rediss://") {
-            return Err(WafError::Compilation(
-                "rediss:// TLS URLs are not supported by the plain RESP2 TCP client".to_owned(),
-            ));
+        let (tls, rest) = if let Some(after_scheme) = trimmed.strip_prefix("redis://") {
+            (false, after_scheme)
+        } else if let Some(after_scheme) = trimmed.strip_prefix("rediss://") {
+            (true, after_scheme)
         } else {
             return Err(WafError::Compilation(
-                "invalid Redis URL: expected 'redis://' scheme".to_owned(),
+                "invalid Redis URL: expected 'redis://' or 'rediss://' scheme".to_owned(),
             ));
         };
 
@@ -137,6 +161,7 @@ impl RedisEndpoint {
             username,
             password,
             db,
+            tls,
         })
     }
 }
@@ -381,7 +406,13 @@ pub fn encode_resp_command(args: &[&[u8]]) -> Vec<u8> {
     out
 }
 
-async fn read_crlf_line(reader: &mut BufReader<TcpStream>) -> Result<String, WafError> {
+async fn read_crlf_line<S>(
+    reader: &mut BufReader<S>,
+    remaining_budget: &mut usize,
+) -> Result<String, WafError>
+where
+    S: AsyncRead + Unpin,
+{
     let mut buf = Vec::with_capacity(64);
     loop {
         let available = reader
@@ -401,6 +432,12 @@ async fn read_crlf_line(reader: &mut BufReader<TcpStream>) -> Result<String, Waf
                     "RESP2 line exceeds maximum size".to_owned(),
                 ));
             }
+            if take > *remaining_budget {
+                return Err(WafError::Compilation(
+                    "RESP2 reply exceeds maximum total response budget".to_owned(),
+                ));
+            }
+            *remaining_budget = remaining_budget.saturating_sub(take);
             if let Some(chunk) = available.get(..take) {
                 buf.extend_from_slice(chunk);
             }
@@ -414,6 +451,12 @@ async fn read_crlf_line(reader: &mut BufReader<TcpStream>) -> Result<String, Waf
                 "RESP2 line exceeds maximum size".to_owned(),
             ));
         }
+        if avail_len > *remaining_budget {
+            return Err(WafError::Compilation(
+                "RESP2 reply exceeds maximum total response budget".to_owned(),
+            ));
+        }
+        *remaining_budget = remaining_budget.saturating_sub(avail_len);
         buf.extend_from_slice(available);
         reader.consume(avail_len);
     }
@@ -428,10 +471,14 @@ async fn read_crlf_line(reader: &mut BufReader<TcpStream>) -> Result<String, Waf
     Ok(String::from_utf8_lossy(line_bytes).into_owned())
 }
 
-fn read_resp_value_boxed<'a>(
-    reader: &'a mut BufReader<TcpStream>,
+fn read_resp_value_boxed<'a, S>(
+    reader: &'a mut BufReader<S>,
     depth: usize,
-) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<RespValue, WafError>> + Send + 'a>> {
+    remaining_budget: &'a mut usize,
+) -> Pin<Box<dyn std::future::Future<Output = Result<RespValue, WafError>> + Send + 'a>>
+where
+    S: AsyncRead + Unpin + Send,
+{
     Box::pin(async move {
         if depth > MAX_RESP_DEPTH {
             return Err(WafError::Compilation(
@@ -439,7 +486,7 @@ fn read_resp_value_boxed<'a>(
             ));
         }
 
-        let line = read_crlf_line(reader).await?;
+        let line = read_crlf_line(reader, remaining_budget).await?;
         let mut chars = line.chars();
         let Some(prefix) = chars.next() else {
             return Err(WafError::Compilation("empty RESP2 frame".to_owned()));
@@ -470,11 +517,26 @@ fn read_resp_value_boxed<'a>(
                         "RESP2 bulk string exceeds maximum size".to_owned(),
                     ));
                 }
-                let mut data = vec![0_u8; ulen];
-                reader
-                    .read_exact(&mut data)
-                    .await
-                    .map_err(|e| WafError::Compilation(format!("Redis bulk read error: {e}")))?;
+                let wire_bytes = ulen.saturating_add(2);
+                if wire_bytes > *remaining_budget {
+                    return Err(WafError::Compilation(
+                        "RESP2 bulk string exceeds maximum total response budget".to_owned(),
+                    ));
+                }
+                *remaining_budget = remaining_budget.saturating_sub(wire_bytes);
+
+                let mut data = Vec::with_capacity(ulen.min(MAX_BULK_READ_CHUNK));
+                let mut chunk = [0_u8; MAX_BULK_READ_CHUNK];
+                while data.len() < ulen {
+                    let to_read = ulen.saturating_sub(data.len()).min(MAX_BULK_READ_CHUNK);
+                    let Some(slice) = chunk.get_mut(..to_read) else {
+                        break;
+                    };
+                    reader.read_exact(slice).await.map_err(|e| {
+                        WafError::Compilation(format!("Redis bulk read error: {e}"))
+                    })?;
+                    data.extend_from_slice(slice);
+                }
                 let mut crlf = [0_u8; 2];
                 reader
                     .read_exact(&mut crlf)
@@ -505,7 +567,9 @@ fn read_resp_value_boxed<'a>(
                 let mut items = Vec::with_capacity(ulen);
                 let mut idx = 0_usize;
                 while idx < ulen {
-                    let elem = read_resp_value_boxed(reader, depth.saturating_add(1)).await?;
+                    let elem =
+                        read_resp_value_boxed(reader, depth.saturating_add(1), remaining_budget)
+                            .await?;
                     items.push(elem);
                     idx = idx.saturating_add(1);
                 }
@@ -519,11 +583,56 @@ fn read_resp_value_boxed<'a>(
 }
 
 // ============================================================================
-// Async Multiplexed/Reconnect-Safe RESP2 Redis Rate-Limit Client
+// Async Pooled/Reconnect-Safe RESP2 Redis Rate-Limit Client
 // ============================================================================
 
+enum RedisIo {
+    Plain(TcpStream),
+    Tls(Box<tokio_openssl::SslStream<TcpStream>>),
+}
+
+impl AsyncRead for RedisIo {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s).poll_read(cx, buf),
+            Self::Tls(s) => Pin::new(s.as_mut()).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for RedisIo {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s).poll_write(cx, buf),
+            Self::Tls(s) => Pin::new(s.as_mut()).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s).poll_flush(cx),
+            Self::Tls(s) => Pin::new(s.as_mut()).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s).poll_shutdown(cx),
+            Self::Tls(s) => Pin::new(s.as_mut()).poll_shutdown(cx),
+        }
+    }
+}
+
 struct RespConnection {
-    reader: BufReader<TcpStream>,
+    reader: BufReader<RedisIo>,
 }
 
 impl RespConnection {
@@ -539,8 +648,21 @@ impl RespConnection {
             .flush()
             .await
             .map_err(|e| WafError::Compilation(format!("Redis flush error: {e}")))?;
-        read_resp_value_boxed(&mut self.reader, 0).await
+        let mut budget = MAX_RESP_TOTAL_BYTES;
+        read_resp_value_boxed(&mut self.reader, 0, &mut budget).await
     }
+}
+
+fn build_default_tls_connector() -> Result<SslConnector, WafError> {
+    let mut builder = SslConnector::builder(SslMethod::tls_client())
+        .map_err(|e| WafError::Compilation(format!("failed to create Redis TLS connector: {e}")))?;
+    builder.set_default_verify_paths().map_err(|e| {
+        WafError::Compilation(format!(
+            "failed to load system CA bundle for Redis TLS: {e}"
+        ))
+    })?;
+    builder.set_verify(SslVerifyMode::PEER);
+    Ok(builder.build())
 }
 
 /// Pure-Rust async Redis RESP2 client implementing [`DistributedRateLimitClient`] for distributed
@@ -550,7 +672,10 @@ pub struct RedisRateLimitClient {
     connect_timeout: Duration,
     command_timeout: Duration,
     script_sha1: String,
-    conn: Mutex<Option<RespConnection>>,
+    tls_connector: Option<SslConnector>,
+    pool: Mutex<VecDeque<RespConnection>>,
+    permits: Arc<Semaphore>,
+    max_idle: usize,
 }
 
 impl fmt::Debug for RedisRateLimitClient {
@@ -567,25 +692,62 @@ impl fmt::Debug for RedisRateLimitClient {
 impl RedisRateLimitClient {
     /// Creates a new [`RedisRateLimitClient`] targeting `url` with `command_timeout`.
     ///
-    /// Connections are established lazily on first command and automatically re-established on
-    /// network errors or timeouts.
+    /// Connections are pooled non-blockingly and established lazily on first command. For
+    /// `rediss://` endpoints, the TLS connector and system CA trust store are precompiled here.
     pub fn new(url: &str, command_timeout: Duration) -> Result<Self, WafError> {
         let endpoint = RedisEndpoint::parse(url)?;
         let cmd_timeout = command_timeout.max(Duration::from_millis(1));
         let connect_timeout = cmd_timeout.max(MIN_CONNECT_TIMEOUT);
         let script_sha1 = sha1_hex(REDIS_GCRA_LUA_SCRIPT.as_bytes());
+        let tls_connector = if endpoint.tls {
+            Some(build_default_tls_connector()?)
+        } else {
+            None
+        };
         Ok(Self {
             endpoint,
             connect_timeout,
             command_timeout: cmd_timeout,
             script_sha1,
-            conn: Mutex::new(None),
+            tls_connector,
+            pool: Mutex::new(VecDeque::with_capacity(DEFAULT_MAX_IDLE_CONNECTIONS)),
+            permits: Arc::new(Semaphore::new(DEFAULT_MAX_POOL_CONNECTIONS)),
+            max_idle: DEFAULT_MAX_IDLE_CONNECTIONS,
         })
     }
 
     /// Creates a [`RedisRateLimitClient`] from a [`RateLimitBackendConfig`].
     pub fn from_backend_config(cfg: &RateLimitBackendConfig) -> Result<Self, WafError> {
         Self::new(cfg.url.expose(), cfg.timeout.as_duration())
+    }
+
+    /// Overrides the TLS trust store with explicit PEM-encoded CA certificate(s).
+    pub fn with_tls_ca_pem(mut self, ca_pem: &[u8]) -> Result<Self, WafError> {
+        let certs = X509::stack_from_pem(ca_pem).map_err(|e| {
+            WafError::Compilation(format!("invalid Redis TLS CA PEM certificate: {e}"))
+        })?;
+        if certs.is_empty() {
+            return Err(WafError::Compilation(
+                "Redis TLS CA PEM bundle contained no certificates".to_owned(),
+            ));
+        }
+        let mut store = X509StoreBuilder::new().map_err(|e| {
+            WafError::Compilation(format!("failed to create Redis X509 store: {e}"))
+        })?;
+        for cert in certs {
+            store.add_cert(cert).map_err(|e| {
+                WafError::Compilation(format!("failed to add Redis CA certificate: {e}"))
+            })?;
+        }
+        let mut builder = SslConnector::builder(SslMethod::tls_client()).map_err(|e| {
+            WafError::Compilation(format!("failed to create Redis TLS connector: {e}"))
+        })?;
+        builder
+            .set_verify_cert_store(store.build())
+            .map_err(|e| WafError::Compilation(format!("failed to attach Redis CA store: {e}")))?;
+        builder.set_verify(SslVerifyMode::PEER);
+        self.tls_connector = Some(builder.build());
+        Ok(self)
     }
 
     /// Overrides the TCP connect timeout.
@@ -621,73 +783,112 @@ impl RedisRateLimitClient {
     }
 
     async fn connect_and_handshake(&self) -> Result<RespConnection, WafError> {
-        let stream = tokio::time::timeout(
-            self.connect_timeout,
-            TcpStream::connect((self.endpoint.host.as_str(), self.endpoint.port)),
-        )
-        .await
-        .map_err(|_| WafError::Compilation("Redis TCP connect timed out".to_owned()))?
-        .map_err(|e| WafError::Compilation(format!("Redis TCP connect failed: {e}")))?;
+        let handshake = async {
+            let tcp = TcpStream::connect((self.endpoint.host.as_str(), self.endpoint.port))
+                .await
+                .map_err(|e| WafError::Compilation(format!("Redis TCP connect failed: {e}")))?;
 
-        let _ = stream.set_nodelay(true);
-        let mut conn = RespConnection {
-            reader: BufReader::new(stream),
+            let _ = tcp.set_nodelay(true);
+            let io = if self.endpoint.tls {
+                let connector = self.tls_connector.as_ref().ok_or_else(|| {
+                    WafError::Compilation(
+                        "Redis TLS connector not configured for rediss:// endpoint".to_owned(),
+                    )
+                })?;
+                let mut ssl_cfg = connector.configure().map_err(|e| {
+                    WafError::Compilation(format!("Redis TLS configure failed: {e}"))
+                })?;
+                ssl_cfg.set_verify_hostname(true);
+                let ssl = ssl_cfg.into_ssl(&self.endpoint.host).map_err(|e| {
+                    WafError::Compilation(format!("Redis TLS SSL initialization failed: {e}"))
+                })?;
+                let mut tls_stream = tokio_openssl::SslStream::new(ssl, tcp).map_err(|e| {
+                    WafError::Compilation(format!("Redis TLS stream initialization failed: {e}"))
+                })?;
+                Pin::new(&mut tls_stream).connect().await.map_err(|e| {
+                    WafError::Compilation(format!("Redis TLS handshake failed: {e}"))
+                })?;
+                RedisIo::Tls(Box::new(tls_stream))
+            } else {
+                RedisIo::Plain(tcp)
+            };
+
+            let mut conn = RespConnection {
+                reader: BufReader::new(io),
+            };
+
+            if let Some(ref password) = self.endpoint.password {
+                let auth_resp = match &self.endpoint.username {
+                    Some(user) => {
+                        conn.send_command(&[b"AUTH", user.as_bytes(), password.expose().as_bytes()])
+                            .await?
+                    }
+                    None => {
+                        conn.send_command(&[b"AUTH", password.expose().as_bytes()])
+                            .await?
+                    }
+                };
+                match auth_resp {
+                    RespValue::SimpleString(s) if s.eq_ignore_ascii_case("OK") => {}
+                    RespValue::Error(e) => {
+                        return Err(WafError::Compilation(format!("Redis AUTH failed: {e}")));
+                    }
+                    other => {
+                        return Err(WafError::Compilation(format!(
+                            "unexpected Redis AUTH response: {other:?}"
+                        )));
+                    }
+                }
+            }
+
+            if self.endpoint.db > 0 {
+                let db_str = self.endpoint.db.to_string();
+                let select_resp = conn.send_command(&[b"SELECT", db_str.as_bytes()]).await?;
+                match select_resp {
+                    RespValue::SimpleString(s) if s.eq_ignore_ascii_case("OK") => {}
+                    RespValue::Error(e) => {
+                        return Err(WafError::Compilation(format!(
+                            "Redis SELECT {} failed: {e}",
+                            self.endpoint.db
+                        )));
+                    }
+                    other => {
+                        return Err(WafError::Compilation(format!(
+                            "unexpected Redis SELECT response: {other:?}"
+                        )));
+                    }
+                }
+            }
+
+            Ok(conn)
         };
 
-        if let Some(ref password) = self.endpoint.password {
-            let auth_resp = match &self.endpoint.username {
-                Some(user) => {
-                    conn.send_command(&[b"AUTH", user.as_bytes(), password.expose().as_bytes()])
-                        .await?
-                }
-                None => {
-                    conn.send_command(&[b"AUTH", password.expose().as_bytes()])
-                        .await?
-                }
-            };
-            match auth_resp {
-                RespValue::SimpleString(s) if s.eq_ignore_ascii_case("OK") => {}
-                RespValue::Error(e) => {
-                    return Err(WafError::Compilation(format!("Redis AUTH failed: {e}")));
-                }
-                other => {
-                    return Err(WafError::Compilation(format!(
-                        "unexpected Redis AUTH response: {other:?}"
-                    )));
-                }
-            }
-        }
+        tokio::time::timeout(self.connect_timeout, handshake)
+            .await
+            .map_err(|_| WafError::Compilation("Redis connect/handshake timed out".to_owned()))?
+    }
 
-        if self.endpoint.db > 0 {
-            let db_str = self.endpoint.db.to_string();
-            let select_resp = conn.send_command(&[b"SELECT", db_str.as_bytes()]).await?;
-            match select_resp {
-                RespValue::SimpleString(s) if s.eq_ignore_ascii_case("OK") => {}
-                RespValue::Error(e) => {
-                    return Err(WafError::Compilation(format!(
-                        "Redis SELECT {} failed: {e}",
-                        self.endpoint.db
-                    )));
-                }
-                other => {
-                    return Err(WafError::Compilation(format!(
-                        "unexpected Redis SELECT response: {other:?}"
-                    )));
-                }
-            }
-        }
+    async fn pop_pooled_conn(&self) -> Option<RespConnection> {
+        let mut pool = self.pool.lock().await;
+        pool.pop_front()
+    }
 
-        Ok(conn)
+    async fn return_pooled_conn(&self, conn: RespConnection) {
+        let mut pool = self.pool.lock().await;
+        if pool.len() < self.max_idle {
+            pool.push_back(conn);
+        }
     }
 
     async fn execute_with_reconnect(&self, args: &[&[u8]]) -> Result<RespValue, WafError> {
-        let mut guard = self.conn.lock().await;
-        // Take ownership out of the Mutex slot so any cancellation, timeout, or IO error drops the
-        // potentially half-read stream cleanly instead of leaving corrupt framing for future calls.
-        let existing = guard.take();
-        let had_existing = existing.is_some();
-
         let fut = async {
+            let _permit =
+                self.permits.acquire().await.map_err(|_| {
+                    WafError::Compilation("Redis connection pool closed".to_owned())
+                })?;
+            let existing = self.pop_pooled_conn().await;
+            let had_existing = existing.is_some();
+
             let mut conn = match existing {
                 Some(c) => c,
                 None => self.connect_and_handshake().await?,
@@ -702,14 +903,13 @@ impl RedisRateLimitClient {
                 }
                 Err(err) => return Err(err),
             };
-            Ok((conn, resp))
+            self.return_pooled_conn(conn).await;
+            Ok(resp)
         };
 
-        let (conn, resp) = tokio::time::timeout(self.command_timeout, fut)
+        tokio::time::timeout(self.command_timeout, fut)
             .await
-            .map_err(|_| WafError::Compilation("Redis command timed out".to_owned()))??;
-        *guard = Some(conn);
-        Ok(resp)
+            .map_err(|_| WafError::Compilation("Redis command timed out".to_owned()))?
     }
 
     async fn eval_gcra_inner(
@@ -732,10 +932,6 @@ impl RedisRateLimitClient {
         let burst_str = burst_us.to_string();
         let dry_run_str = if directive.dry_run { "1" } else { "0" };
 
-        let mut guard = self.conn.lock().await;
-        let existing = guard.take();
-        let had_existing = existing.is_some();
-
         let evalsha_args: [&[u8]; 9] = [
             b"EVALSHA",
             self.script_sha1.as_bytes(),
@@ -749,6 +945,13 @@ impl RedisRateLimitClient {
         ];
 
         let fut = async {
+            let _permit =
+                self.permits.acquire().await.map_err(|_| {
+                    WafError::Compilation("Redis connection pool closed".to_owned())
+                })?;
+            let existing = self.pop_pooled_conn().await;
+            let had_existing = existing.is_some();
+
             let mut conn = match existing {
                 Some(c) => c,
                 None => self.connect_and_handshake().await?,
@@ -780,13 +983,13 @@ impl RedisRateLimitClient {
                 resp = conn.send_command(&eval_args).await?;
             }
 
-            Ok((conn, resp))
+            self.return_pooled_conn(conn).await;
+            Ok(resp)
         };
 
-        let (conn, resp) = tokio::time::timeout(self.command_timeout, fut)
+        let resp = tokio::time::timeout(self.command_timeout, fut)
             .await
             .map_err(|_| WafError::Compilation("Redis EVALSHA timed out".to_owned()))??;
-        *guard = Some(conn);
 
         parse_gcra_lua_response(resp, directive.burst, reject_status)
     }

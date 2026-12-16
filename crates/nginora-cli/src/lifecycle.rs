@@ -347,6 +347,19 @@ pub fn validate_runtime_security_paths(cfg: &NginoraConfig, prefix: &Path) -> Ve
     diags
 }
 
+fn is_shared_temp_dir(path: &Path) -> bool {
+    let is_shared_literal = |p: &Path| {
+        matches!(
+            p.to_str(),
+            Some("/tmp" | "/var/tmp" | "/private/tmp" | "/private/var/tmp")
+        )
+    };
+    if is_shared_literal(path) {
+        return true;
+    }
+    fs::canonicalize(path).is_ok_and(|canon| is_shared_literal(&canon))
+}
+
 fn check_runtime_target_and_parent(path: &Path, directive: &str, diags: &mut Vec<Diagnostic>) {
     if path.file_name().is_none() {
         diags.push(Diagnostic::error(
@@ -371,7 +384,7 @@ fn check_runtime_target_and_parent(path: &Path, directive: &str, diags: &mut Vec
                 path.display()
             ),
             None,
-            Some("use a regular path inside a dedicated 0750 runtime directory".to_owned()),
+            Some("use a regular path inside a dedicated 0750/0700 runtime directory".to_owned()),
         ));
     }
 
@@ -379,6 +392,18 @@ fn check_runtime_target_and_parent(path: &Path, directive: &str, diags: &mut Vec
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
     };
+    if is_shared_temp_dir(parent) {
+        diags.push(Diagnostic::error(
+            DiagnosticCode::E0103,
+            format!(
+                "{directive} parent directory '{}' is a shared temporary directory; refusing to prevent socket/PID squatting",
+                parent.display()
+            ),
+            None,
+            Some("place runtime sockets in a dedicated 0700/0750 directory (e.g. /run/nginora/upgrade)".to_owned()),
+        ));
+        return;
+    }
     if let Ok(pmeta) = fs::symlink_metadata(parent) {
         if pmeta.file_type().is_symlink() || !pmeta.is_dir() {
             diags.push(Diagnostic::error(
@@ -404,13 +429,15 @@ fn check_runtime_target_and_parent(path: &Path, directive: &str, diags: &mut Vec
                     parent.display()
                 ),
                 None,
-                Some("place runtime sockets and PID files in a dedicated 0750 directory (e.g. /run/nginora)".to_owned()),
+                Some("place runtime sockets and PID files in a dedicated 0750/0700 directory (e.g. /run/nginora)".to_owned()),
             ));
         }
     }
 }
 
-/// Ensures `parent` exists as a real non-symlink directory that is NOT world-writable (`mode & 0o002 == 0`).
+/// Ensures `parent` exists as a real non-symlink directory not inside `/tmp`/`/var/tmp`,
+/// rejecting world-writable (`0o002`) modes (and group/world bits `0o077` when `create_mode`
+/// requests owner-only `0o700` confinement).
 pub fn ensure_secure_runtime_parent_dir(
     parent: &Path,
     create_mode: u32,
@@ -418,6 +445,20 @@ pub fn ensure_secure_runtime_parent_dir(
     if parent.as_os_str().is_empty() {
         return Ok(());
     }
+    if is_shared_temp_dir(parent) {
+        return Err(LifecycleError::Io {
+            path: parent.to_path_buf(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "refusing shared temporary directory (/tmp or /var/tmp) as runtime parent",
+            ),
+        });
+    }
+    let forbidden_mask = if (create_mode & 0o077) == 0 {
+        0o077
+    } else {
+        0o002
+    };
     match fs::symlink_metadata(parent) {
         Ok(meta) => {
             if meta.file_type().is_symlink() || !meta.is_dir() {
@@ -429,13 +470,13 @@ pub fn ensure_secure_runtime_parent_dir(
                     ),
                 });
             }
-            if (meta.mode() & 0o002) != 0 {
+            if (meta.mode() & forbidden_mask) != 0 {
                 return Err(LifecycleError::Io {
                     path: parent.to_path_buf(),
                     source: std::io::Error::new(
                         std::io::ErrorKind::PermissionDenied,
                         format!(
-                            "refusing world-writable runtime parent directory ({:04o})",
+                            "refusing overly permissive runtime parent directory ({:04o})",
                             meta.mode() & 0o7777
                         ),
                     ),
@@ -456,12 +497,16 @@ pub fn ensure_secure_runtime_parent_dir(
                 path: parent.to_path_buf(),
                 source,
             })?;
-            if meta.file_type().is_symlink() || !meta.is_dir() || (meta.mode() & 0o002) != 0 {
+            if is_shared_temp_dir(parent)
+                || meta.file_type().is_symlink()
+                || !meta.is_dir()
+                || (meta.mode() & forbidden_mask) != 0
+            {
                 return Err(LifecycleError::Io {
                     path: parent.to_path_buf(),
                     source: std::io::Error::new(
                         std::io::ErrorKind::PermissionDenied,
-                        "created runtime parent directory failed non-symlink / non-world-writable verification",
+                        "created runtime parent directory failed permission/symlink verification",
                     ),
                 });
             }
@@ -472,6 +517,12 @@ pub fn ensure_secure_runtime_parent_dir(
             source,
         }),
     }
+}
+
+/// Ensures the parent directory for `upgrade_sock` enforces owner-only `0o700` permissions
+/// (mitigating Pingora's internal `0o666` `upgrade_sock` bind without `SO_PEERCRED`).
+pub fn ensure_secure_upgrade_sock_parent_dir(parent: &Path) -> Result<(), LifecycleError> {
+    ensure_secure_runtime_parent_dir(parent, 0o700)
 }
 
 fn generate_csprng_hex_16(err_path: &Path) -> Result<String, LifecycleError> {
@@ -1300,16 +1351,18 @@ pub fn prepare_runtime_dirs_before_drop(
         return Ok(());
     };
 
+    // Enforce owner-only `0o700` confinement on `upgrade_sock`'s parent directory FIRST so a
+    // shared PID parent directory cannot relax it to `0o750` (`NGN-AUDIT-033`).
+    let upgrade_path = resolve_prefix_path(prefix, &cfg.main.upgrade_sock);
+    let upgrade_parent = upgrade_path.parent().filter(|p| !p.as_os_str().is_empty());
+    if let Some(p) = upgrade_parent {
+        ensure_and_chown_dir(p, 0o700, target.uid, target.gid)?;
+    }
+
     let pid_path = resolve_prefix_path(prefix, &cfg.main.pid);
     if let Some(p) = pid_path.parent()
         && !p.as_os_str().is_empty()
-    {
-        ensure_and_chown_dir(p, 0o750, target.uid, target.gid)?;
-    }
-
-    let upgrade_path = resolve_prefix_path(prefix, &cfg.main.upgrade_sock);
-    if let Some(p) = upgrade_path.parent()
-        && !p.as_os_str().is_empty()
+        && Some(p) != upgrade_parent
     {
         ensure_and_chown_dir(p, 0o750, target.uid, target.gid)?;
     }
@@ -1462,24 +1515,54 @@ pub fn verify_post_drop_privilege_state(
     })
 }
 
+/// Enforces fail-closed root-execution policy (`NGN-AUDIT-032`): when running with root
+/// credentials (`ruid == 0 || euid == 0`), refuses to continue without a configured non-root
+/// `user` directive (or if `user` resolves to `uid == 0`) unless `NGINORA_ALLOW_ROOT=1`.
+pub fn validate_privileged_user_policy(
+    is_privileged: bool,
+    has_user: bool,
+    target_uid: Option<u32>,
+    allow_root: bool,
+) -> Result<(), LifecycleError> {
+    if !is_privileged || allow_root {
+        return Ok(());
+    }
+    if !has_user {
+        return Err(LifecycleError::PrivilegeDrop(
+            "refusing to run as root without a non-root `user` directive (set NGINORA_ALLOW_ROOT=1 to override)"
+                .to_owned(),
+        ));
+    }
+    if target_uid == Some(0) {
+        return Err(LifecycleError::PrivilegeDrop(
+            "refusing to retain root privileges (`uid == 0`) without NGINORA_ALLOW_ROOT=1"
+                .to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 /// Evaluates `cfg.main.user` / `cfg.main.group` safely using `nix::unistd` (zero `unsafe`).
 ///
-/// - When started with root privileges (`geteuid().is_root() || getuid().is_root()`), resolves
-///   `user`/`group`, clears supplementary root groups (`setgroups`), unconditionally drops real,
-///   effective, and saved GID then UID (`setresgid`/`setresuid` or `setgid`/`setuid`), and
-///   verifies that regaining UID/GID `0` is impossible (`NGN-SEC-012`, `NGN-SEC-014`).
+/// - When started with root privileges (`geteuid().is_root() || getuid().is_root()`), requires a
+///   non-root `user` unless `NGINORA_ALLOW_ROOT=1`, clears supplementary root groups (`setgroups`
+///   on supported Unix targets), unconditionally drops real, effective, and saved GID then UID
+///   (`setresgid`/`setresuid` or `setgid`/`setuid`), and verifies that regaining UID/GID `0` is
+///   impossible (`NGN-SEC-012`, `NGN-SEC-014`, `NGN-AUDIT-032`).
 /// - When already running unprivileged (`ruid != 0 && euid != 0`) as the target UID (`systemd`
 ///   `User=nginora`), returns [`PrivilegeOutcome::AlreadyTargetUid`] without failing with `EPERM`.
 /// - When running unprivileged under a different developer UID, returns
 ///   [`PrivilegeOutcome::SkippedUnprivileged`].
 pub fn verify_or_drop_privileges(cfg: &NginoraConfig) -> Result<PrivilegeOutcome, LifecycleError> {
-    let Some(user_name) = &cfg.main.user else {
-        return Ok(PrivilegeOutcome::Unconfigured);
-    };
-
     let current_euid = geteuid();
     let current_ruid = getuid();
     let is_privileged = current_euid.is_root() || current_ruid.is_root();
+    let allow_root = std::env::var("NGINORA_ALLOW_ROOT").as_deref() == Ok("1");
+
+    let Some(user_name) = &cfg.main.user else {
+        validate_privileged_user_policy(is_privileged, false, None, allow_root)?;
+        return Ok(PrivilegeOutcome::Unconfigured);
+    };
 
     if !is_privileged {
         let resolved_user = User::from_name(user_name).map_err(|err| {
@@ -1499,8 +1582,16 @@ pub fn verify_or_drop_privileges(cfg: &NginoraConfig) -> Result<PrivilegeOutcome
 
     let target = resolve_privilege_target(cfg)?
         .ok_or_else(|| LifecycleError::PrivilegeDrop("missing privilege drop target".to_owned()))?;
+    validate_privileged_user_policy(true, true, Some(target.uid.as_raw()), allow_root)?;
+    if target.gid.as_raw() == 0 && !allow_root {
+        return Err(LifecycleError::PrivilegeDrop(
+            "refusing to retain root primary group (`gid == 0`) without NGINORA_ALLOW_ROOT=1"
+                .to_owned(),
+        ));
+    }
 
     // 1. Clear supplementary root groups (`0`/`wheel`/`adm`) while still root (`NGN-SEC-014`).
+    // Note: `nix` compiles `setgroups` on Linux, BSDs, and Solaris, excluding `apple_targets`/Redox/Haiku.
     #[cfg(not(any(
         target_os = "macos",
         target_os = "ios",
@@ -1512,7 +1603,7 @@ pub fn verify_or_drop_privileges(cfg: &NginoraConfig) -> Result<PrivilegeOutcome
     )))]
     {
         let supp_groups: Vec<Gid> = match target.admin_gid {
-            Some(agid) if agid != target.gid => vec![target.gid, agid],
+            Some(agid) if agid != target.gid && agid.as_raw() != 0 => vec![target.gid, agid],
             _ => vec![target.gid],
         };
         nix::unistd::setgroups(&supp_groups).map_err(|err| {

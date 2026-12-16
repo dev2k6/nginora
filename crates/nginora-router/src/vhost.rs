@@ -8,11 +8,14 @@
 //! 5. Tier 5 — `default_server` fallback for the listener
 
 use ahash::AHashMap;
-use regex::{Regex, RegexBuilder, RegexSet};
+use regex::{Regex, RegexBuilder, RegexSet, RegexSetBuilder};
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 
-use crate::{RouterError, ServerId};
+use crate::{
+    MAX_REGEX_DFA_SIZE_LIMIT, MAX_REGEX_SET_DFA_SIZE_LIMIT, MAX_REGEX_SET_SIZE_LIMIT,
+    MAX_REGEX_SIZE_LIMIT, RouterError, ServerId,
+};
 
 /// Which of the 5 Nginx `server_name` precedence tiers matched an incoming request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -301,6 +304,8 @@ impl VirtualHostRouter {
                     // Nginx server_name regexes are case-insensitive (PCRE_CASELESS) on hostnames.
                     let re = RegexBuilder::new(pat)
                         .case_insensitive(true)
+                        .size_limit(MAX_REGEX_SIZE_LIMIT)
+                        .dfa_size_limit(MAX_REGEX_DFA_SIZE_LIMIT)
                         .build()
                         .map_err(|err| RouterError::InvalidRegex {
                             pattern: raw_name.clone(),
@@ -355,10 +360,14 @@ impl VirtualHostRouter {
             None
         } else {
             Some(
-                RegexSet::new(&regex_patterns).map_err(|err| RouterError::InvalidRegex {
-                    pattern: "server_name regex set".to_owned(),
-                    reason: err.to_string(),
-                })?,
+                RegexSetBuilder::new(&regex_patterns)
+                    .size_limit(MAX_REGEX_SET_SIZE_LIMIT)
+                    .dfa_size_limit(MAX_REGEX_SET_DFA_SIZE_LIMIT)
+                    .build()
+                    .map_err(|err| RouterError::InvalidRegex {
+                        pattern: "server_name regex set".to_owned(),
+                        reason: err.to_string(),
+                    })?,
             )
         };
 

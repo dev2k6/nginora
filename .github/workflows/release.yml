@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version_tag:
-        description: "Version tag for dry-run verification (e.g. v0.1.2)"
+        description: "Version tag for dry-run verification (e.g. v0.1.4)"
         required: false
-        default: "v0.1.2"
+        default: "v0.1.4"
         type: string
 
 permissions:
@@ -36,13 +36,19 @@ jobs:
 
       - name: Resolve release version metadata
         id: meta
+        env:
+          INPUT_VERSION_TAG: ${{ inputs.version_tag || 'v0.1.4' }}
         run: |
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             VERSION_TAG="${GITHUB_REF_NAME}"
             IS_TAG_PUSH="true"
           else
-            VERSION_TAG="${{ inputs.version_tag || 'v0.1.2' }}"
+            VERSION_TAG="${INPUT_VERSION_TAG}"
             IS_TAG_PUSH="false"
+          fi
+          if ! [[ "${VERSION_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9._-]+)?$ ]]; then
+            echo "::error::Invalid version tag format: ${VERSION_TAG}"
+            exit 1
           fi
           SEMVER="${VERSION_TAG#v}"
           RPM_VERSION="${SEMVER//-/_}"
@@ -65,6 +71,26 @@ jobs:
             echo "is_prerelease=${IS_PRERELEASE}"
             echo "is_tag_push=${IS_TAG_PUSH}"
           } >> "${GITHUB_OUTPUT}"
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "pnpm"
+          cache-dependency-path: "crates/nginora-admin/dashboard-ui/pnpm-lock.yaml"
+
+      - name: Verify Dashboard UI build, typecheck & embedded asset drift
+        run: |
+          pnpm --dir crates/nginora-admin/dashboard-ui install --frozen-lockfile --ignore-scripts
+          pnpm --dir crates/nginora-admin/dashboard-ui run typecheck
+          pnpm --dir crates/nginora-admin/dashboard-ui run build
+          node --check crates/nginora-admin/assets/dashboard/app.js
+          git diff --exit-code -- crates/nginora-admin/assets/dashboard/
 
       - name: Install Linux build dependencies
         run: |
@@ -132,11 +158,13 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Install host build and packaging prerequisites
+        env:
+          CROSS_CC: ${{ matrix.cross_cc }}
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             build-essential pkg-config perl cmake libssl-dev clang dpkg-dev fakeroot
-          if [ "${{ matrix.cross_cc }}" = "aarch64-linux-gnu" ]; then
+          if [ "${CROSS_CC}" = "aarch64-linux-gnu" ]; then
             sudo apt-get install -y --no-install-recommends \
               gcc-aarch64-linux-gnu g++-aarch64-linux-gnu binutils-aarch64-linux-gnu qemu-user-static
           fi
@@ -156,14 +184,18 @@ jobs:
         uses: taiki-e/install-action@cross
 
       - name: Compile release binary (openssl-vendored)
+        env:
+          USE_CROSS: ${{ matrix.use_cross }}
+          TARGET: ${{ matrix.target }}
+          CROSS_CC: ${{ matrix.cross_cc }}
         run: |
-          if [ "${{ matrix.use_cross }}" = "true" ]; then
+          if [ "${USE_CROSS}" = "true" ]; then
             cross build --release --locked \
-              --target "${{ matrix.target }}" \
+              --target "${TARGET}" \
               --bin nginora \
               --features openssl-vendored
           else
-            if [ "${{ matrix.cross_cc }}" = "aarch64-linux-gnu" ]; then
+            if [ "${CROSS_CC}" = "aarch64-linux-gnu" ]; then
               export CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc
               export CXX_aarch64_unknown_linux_gnu=aarch64-linux-gnu-g++
               export AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar
@@ -171,17 +203,19 @@ jobs:
               export PKG_CONFIG_ALLOW_CROSS=1
             fi
             cargo build --release --locked \
-              --target "${{ matrix.target }}" \
+              --target "${TARGET}" \
               --bin nginora \
               --features openssl-vendored
           fi
 
       - name: Verify GNU release binary sanity and drop-in config check
         if: matrix.target == 'x86_64-unknown-linux-gnu' || matrix.target == 'aarch64-unknown-linux-gnu'
+        env:
+          TARGET: ${{ matrix.target }}
         run: |
-          BIN="target/${{ matrix.target }}/release/nginora"
+          BIN="target/${TARGET}/release/nginora"
           ls -lh "${BIN}"
-          if [ "${{ matrix.target }}" = "x86_64-unknown-linux-gnu" ]; then
+          if [ "${TARGET}" = "x86_64-unknown-linux-gnu" ]; then
             ldd "${BIN}"
             if ldd "${BIN}" | grep -E 'libssl\.so|libcrypto\.so'; then
               echo "::error::Vendored OpenSSL build must not dynamically link libssl/libcrypto"
@@ -202,9 +236,10 @@ jobs:
           fi
 
       - name: Stage portable .tar.gz archive
+        env:
+          VERSION_TAG: ${{ needs.verify-release-gate.outputs.version_tag }}
+          TARGET: ${{ matrix.target }}
         run: |
-          VERSION_TAG="${{ needs.verify-release-gate.outputs.version_tag }}"
-          TARGET="${{ matrix.target }}"
           ARCHIVE_BASENAME="nginora-${VERSION_TAG}-${TARGET}"
           STAGE="dist/${ARCHIVE_BASENAME}"
 
@@ -222,10 +257,11 @@ jobs:
 
       - name: Build Debian (.deb) package
         if: matrix.package_distro
+        env:
+          SEMVER: ${{ needs.verify-release-gate.outputs.semver }}
+          DEB_ARCH: ${{ matrix.deb_arch }}
+          TARGET: ${{ matrix.target }}
         run: |
-          SEMVER="${{ needs.verify-release-gate.outputs.semver }}"
-          DEB_ARCH="${{ matrix.deb_arch }}"
-          TARGET="${{ matrix.target }}"
           PKG_DIR="$(mktemp -d)/nginora_${SEMVER}-1_${DEB_ARCH}"
 
           mkdir -p "${PKG_DIR}/DEBIAN"
@@ -268,11 +304,11 @@ jobs:
 
       - name: Build RPM (.rpm) package from packaging/rpm/nginora.spec
         if: matrix.package_distro
+        env:
+          RPM_VERSION: ${{ needs.verify-release-gate.outputs.rpm_version }}
+          RPM_ARCH: ${{ matrix.rpm_arch }}
+          TARGET: ${{ matrix.target }}
         run: |
-          RPM_VERSION="${{ needs.verify-release-gate.outputs.rpm_version }}"
-          RPM_ARCH="${{ matrix.rpm_arch }}"
-          TARGET="${{ matrix.target }}"
-
           RPM_STAGE="$(mktemp -d)"
           SRC_DIR="${RPM_STAGE}/nginora-${RPM_VERSION}"
           mkdir -p "${SRC_DIR}/target/release"
@@ -333,8 +369,9 @@ jobs:
         uses: taiki-e/install-action@cargo-cyclonedx
 
       - name: Generate CycloneDX JSON SBOM from locked workspace
+        env:
+          VERSION_TAG: ${{ needs.verify-release-gate.outputs.version_tag }}
         run: |
-          VERSION_TAG="${{ needs.verify-release-gate.outputs.version_tag }}"
           mkdir -p dist
           cargo cyclonedx --format json --spec-version 1.5 --all
           python3 - "${VERSION_TAG}" <<'PY'

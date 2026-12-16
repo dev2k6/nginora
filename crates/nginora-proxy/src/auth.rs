@@ -13,11 +13,13 @@
 //!   `rustls::crypto::ring::default_provider().signature_verification_algorithms` under
 //!   `tls-rustls`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use ahash::AHashMap;
 use arc_swap::ArcSwap;
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD as B64_STD, URL_SAFE_NO_PAD as B64_URL_NO_PAD};
@@ -25,13 +27,18 @@ use crossbeam_utils::CachePadded;
 use hmac::{Hmac, Mac};
 use http::HeaderName;
 use md5::Md5;
-use nginora_config::{AuthApiKeyConfig, AuthBasicConfig, AuthHmacConfig, AuthJwtConfig};
+use nginora_config::{
+    AuthApiKeyConfig, AuthBasicConfig, AuthHmacConfig, AuthJwtConfig, default_upstream_deny_cidrs,
+};
 use serde::{Deserialize, Serialize};
 use sha1::Sha1;
 use sha2::{Digest as Sha2Digest, Sha256, Sha384, Sha512};
 use subtle::ConstantTimeEq;
 use thiserror::Error;
+use tokio::sync::Semaphore;
 use zeroize::Zeroizing;
+
+use crate::upstream::{canonicalize_ssrf_ip, check_ssrf_cidrs};
 
 #[cfg(feature = "tls-openssl")]
 use openssl::{
@@ -50,10 +57,25 @@ use rustls::SignatureScheme;
 pub const DEFAULT_JWT_CLOCK_SKEW_SECS: u64 = 60;
 
 /// Maximum bcrypt cost accepted by [`HtpasswdVerifier`] to guard against CPU exhaustion.
-pub const MAX_BCRYPT_COST: u32 = 20;
+pub const MAX_BCRYPT_COST: u32 = 14;
 
 /// Maximum `$5$` / `$6$` rounds accepted by [`HtpasswdVerifier`] to guard against CPU exhaustion.
-pub const MAX_SHA_CRYPT_ROUNDS: u32 = 1_000_000;
+pub const MAX_SHA_CRYPT_ROUNDS: u32 = 100_000;
+
+/// Maximum password length accepted by [`HtpasswdVerifier`] (`NGN-AUDIT-017`).
+pub const MAX_HTPASSWD_PASSWORD_BYTES: usize = 4_096;
+
+/// Maximum concurrent password KDF verifications offloaded to `spawn_blocking`.
+const MAX_HTPASSWD_KDF_CONCURRENCY: usize = 16;
+
+/// Maximum JWKS HTTP response payload size (1 MiB) (`NGN-AUDIT-015`).
+const MAX_JWKS_BODY_BYTES: usize = 1024 * 1024;
+
+/// Minimum cooldown between demand-driven JWKS refreshes (`NGN-AUDIT-015`).
+const JWKS_REFRESH_COOLDOWN: Duration = Duration::from_secs(5);
+
+/// Maximum bounded replay cache entries retained by [`HmacAuthenticator`] (`NGN-AUDIT-017`).
+const MAX_HMAC_REPLAY_ENTRIES: usize = 16_384;
 
 /// Number of shards in [`HtpasswdCache`].
 const HTPASSWD_CACHE_SHARDS: usize = 64;
@@ -978,6 +1000,7 @@ pub struct HtpasswdVerifier {
     realm: String,
     users: Arc<BTreeMap<String, HtpasswdEntry>>,
     cache: Arc<HtpasswdCache>,
+    kdf_semaphore: Arc<Semaphore>,
 }
 
 impl HtpasswdVerifier {
@@ -1012,6 +1035,7 @@ impl HtpasswdVerifier {
             realm: realm.into(),
             users: Arc::new(users),
             cache: Arc::new(HtpasswdCache::default()),
+            kdf_semaphore: Arc::new(Semaphore::new(MAX_HTPASSWD_KDF_CONCURRENCY)),
         })
     }
 
@@ -1066,9 +1090,16 @@ impl HtpasswdVerifier {
 
     /// Verify a `(username, password)` pair synchronously using the memoization cache.
     pub fn verify_sync(&self, username: &str, password: &str) -> bool {
+        if password.len() > MAX_HTPASSWD_PASSWORD_BYTES {
+            return false;
+        }
         let Some(entry) = self.users.get(username) else {
-            // Perform a cheap deterministic hash so unknown-user lookup does not trivially bypass.
-            let _dummy: [u8; 32] = Sha256::digest(password.as_bytes()).into();
+            // Execute dummy KDF work matching loaded entries to prevent user enumeration timing leaks.
+            if let Some(rep) = self.users.values().next() {
+                let _ = rep.verify_password(password.as_bytes());
+            } else {
+                let _ = sha256_crypt_hash(password.as_bytes(), b"dummysalt", 5_000);
+            }
             return false;
         };
         let cache_key = HtpasswdCache::key_digest(entry.raw_hash(), username, password);
@@ -1082,11 +1113,26 @@ impl HtpasswdVerifier {
 
     /// Verify a `(username, password)` pair asynchronously without blocking Tokio workers.
     ///
-    /// Cache hits resolve inline in nanoseconds; cache misses offload KDF verification to
-    /// `tokio::task::spawn_blocking`.
+    /// Cache hits resolve inline in nanoseconds; cache misses acquire a bounded KDF permit and
+    /// offload KDF verification to `tokio::task::spawn_blocking` (`NGN-AUDIT-017`).
     pub async fn verify(&self, username: &str, password: &str) -> bool {
+        if password.len() > MAX_HTPASSWD_PASSWORD_BYTES {
+            return false;
+        }
         let Some(entry) = self.users.get(username).cloned() else {
-            let _dummy: [u8; 32] = Sha256::digest(password.as_bytes()).into();
+            let rep = self.users.values().next().cloned();
+            let password_owned = Zeroizing::new(password.as_bytes().to_vec());
+            let Ok(_permit) = Arc::clone(&self.kdf_semaphore).acquire_owned().await else {
+                return false;
+            };
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Some(e) = rep {
+                    let _ = e.verify_password(&password_owned);
+                } else {
+                    let _ = sha256_crypt_hash(&password_owned, b"dummysalt", 5_000);
+                }
+            })
+            .await;
             return false;
         };
         let cache_key = HtpasswdCache::key_digest(entry.raw_hash(), username, password);
@@ -1094,6 +1140,9 @@ impl HtpasswdVerifier {
             return cached;
         }
 
+        let Ok(_permit) = Arc::clone(&self.kdf_semaphore).acquire_owned().await else {
+            return false;
+        };
         let password_owned = Zeroizing::new(password.as_bytes().to_vec());
         let ok = tokio::task::spawn_blocking(move || entry.verify_password(&password_owned))
             .await
@@ -1926,6 +1975,7 @@ impl core::fmt::Debug for JwtKeyKind {
 struct JwtKeyEntry {
     kid: Option<String>,
     alg_hint: Option<JwtAlgorithm>,
+    from_jwks: bool,
     kind: JwtKeyKind,
 }
 
@@ -1971,10 +2021,102 @@ pub struct JwtAuthenticator {
     expected_iss: Option<String>,
     expected_aud: Option<String>,
     clock_skew_secs: u64,
+    require_exp: bool,
     static_keys: Arc<Vec<JwtKeyEntry>>,
     jwks_keys: Arc<ArcSwap<Vec<JwtKeyEntry>>>,
     jwks_uri: Option<String>,
-    http_client: reqwest::Client,
+    last_jwks_refresh: Arc<Mutex<Option<Instant>>>,
+}
+
+#[derive(Debug, Clone)]
+struct ParsedJwksUri {
+    host: String,
+    port: u16,
+    is_literal_loopback: bool,
+}
+
+fn parse_and_validate_jwks_uri(raw: &str) -> Result<ParsedJwksUri, AuthError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() != raw.len()
+        || trimmed.bytes().any(|b| b <= 0x20 || b >= 0x7f)
+    {
+        return Err(AuthError::InvalidJwtConfig(format!(
+            "invalid auth_jwt_jwks_uri '{raw}'"
+        )));
+    }
+    let (is_http, after_scheme) = if let Some(rest) = trimmed.strip_prefix("https://") {
+        (false, rest)
+    } else if let Some(rest) = trimmed.strip_prefix("http://") {
+        (true, rest)
+    } else {
+        return Err(AuthError::InvalidJwtConfig(format!(
+            "auth_jwt_jwks_uri '{raw}' must use https://"
+        )));
+    };
+    let authority = after_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default();
+    if authority.is_empty() || authority.contains('@') {
+        return Err(AuthError::InvalidJwtConfig(format!(
+            "invalid authority in auth_jwt_jwks_uri '{raw}'"
+        )));
+    }
+    let default_port = if is_http { 80_u16 } else { 443_u16 };
+    let (host, port) = if let Some(after_open) = authority.strip_prefix('[') {
+        let Some((v6_str, port_part)) = after_open.split_once(']') else {
+            return Err(AuthError::InvalidJwtConfig(format!(
+                "invalid IPv6 bracket in auth_jwt_jwks_uri '{raw}'"
+            )));
+        };
+        let port = if let Some(p_str) = port_part.strip_prefix(':') {
+            p_str.parse::<u16>().map_err(|_| {
+                AuthError::InvalidJwtConfig(format!("invalid port in auth_jwt_jwks_uri '{raw}'"))
+            })?
+        } else if port_part.is_empty() {
+            default_port
+        } else {
+            return Err(AuthError::InvalidJwtConfig(format!(
+                "malformed authority in auth_jwt_jwks_uri '{raw}'"
+            )));
+        };
+        (v6_str.to_owned(), port)
+    } else if let Some((h, p_str)) = authority.split_once(':') {
+        let port = p_str.parse::<u16>().map_err(|_| {
+            AuthError::InvalidJwtConfig(format!("invalid port in auth_jwt_jwks_uri '{raw}'"))
+        })?;
+        (h.to_owned(), port)
+    } else {
+        (authority.to_owned(), default_port)
+    };
+
+    if host.is_empty() {
+        return Err(AuthError::InvalidJwtConfig(
+            "auth_jwt_jwks_uri missing host".to_owned(),
+        ));
+    }
+
+    let is_literal_loopback = if let Ok(ip) = host.parse::<IpAddr>() {
+        match ip {
+            IpAddr::V4(v4) => v4 == std::net::Ipv4Addr::LOCALHOST,
+            IpAddr::V6(v6) => v6 == Ipv6Addr::LOCALHOST,
+        }
+    } else {
+        host.eq_ignore_ascii_case("localhost")
+    };
+
+    if is_http && !is_literal_loopback {
+        return Err(AuthError::InvalidJwtConfig(format!(
+            "plaintext http:// auth_jwt_jwks_uri '{raw}' is forbidden for non-loopback targets"
+        )));
+    }
+
+    Ok(ParsedJwksUri {
+        host,
+        port,
+        is_literal_loopback,
+    })
 }
 
 impl JwtAuthenticator {
@@ -1992,12 +2134,24 @@ impl JwtAuthenticator {
             None => None,
         };
 
+        let allow_oct = matches!(
+            required_alg,
+            Some(JwtAlgorithm::Hs256 | JwtAlgorithm::Hs384 | JwtAlgorithm::Hs512)
+        );
+
         let mut static_keys = Vec::new();
         if let Some(secret) = &cfg.secret {
+            let secret_bytes = secret.expose().as_bytes();
+            if secret_bytes.is_empty() {
+                return Err(AuthError::InvalidJwtConfig(
+                    "auth_jwt_secret must not be empty".to_owned(),
+                ));
+            }
             static_keys.push(JwtKeyEntry {
                 kid: None,
                 alg_hint: None,
-                kind: JwtKeyKind::Hmac(Zeroizing::new(secret.expose().as_bytes().to_vec())),
+                from_jwks: false,
+                kind: JwtKeyKind::Hmac(Zeroizing::new(secret_bytes.to_vec())),
             });
         }
         if let Some(key_file) = &cfg.key_file {
@@ -2005,7 +2159,8 @@ impl JwtAuthenticator {
                 path: key_file.clone(),
                 message: err.to_string(),
             })?;
-            let mut loaded = parse_key_material(&content)?;
+            let mut loaded =
+                parse_key_material_with_policy(&content, allow_oct || required_alg.is_none())?;
             static_keys.append(&mut loaded);
         }
 
@@ -2016,17 +2171,9 @@ impl JwtAuthenticator {
             ));
         }
 
-        let mut client_builder = reqwest::Client::builder().timeout(Duration::from_secs(10));
-        if cfg.jwks_uri.as_deref().is_some_and(|u| {
-            u.starts_with("http://127.0.0.1")
-                || u.starts_with("http://localhost")
-                || u.starts_with("http://[::1]")
-        }) {
-            client_builder = client_builder.no_proxy();
+        if let Some(ref uri) = cfg.jwks_uri {
+            let _ = parse_and_validate_jwks_uri(uri)?;
         }
-        let http_client = client_builder
-            .build()
-            .map_err(|err| AuthError::InvalidJwtConfig(err.to_string()))?;
 
         Ok(Some(Self {
             realm: realm.to_owned(),
@@ -2034,10 +2181,11 @@ impl JwtAuthenticator {
             expected_iss: cfg.iss.clone(),
             expected_aud: cfg.aud.clone(),
             clock_skew_secs: DEFAULT_JWT_CLOCK_SKEW_SECS,
+            require_exp: true,
             static_keys: Arc::new(static_keys),
             jwks_keys: Arc::new(ArcSwap::from_pointee(Vec::new())),
             jwks_uri: cfg.jwks_uri.clone(),
-            http_client,
+            last_jwks_refresh: Arc::new(Mutex::new(None)),
         }))
     }
 
@@ -2056,9 +2204,22 @@ impl JwtAuthenticator {
         self
     }
 
+    /// Configure whether JWT tokens without an `exp` claim are rejected (`true` by default).
+    pub fn with_require_exp(mut self, require_exp: bool) -> Self {
+        self.require_exp = require_exp;
+        self
+    }
+
+    fn allows_remote_oct(&self) -> bool {
+        matches!(
+            self.required_alg,
+            Some(JwtAlgorithm::Hs256 | JwtAlgorithm::Hs384 | JwtAlgorithm::Hs512)
+        )
+    }
+
     /// Replace the cached JWKS keyset directly from a JWKS JSON document.
     pub fn set_jwks_json(&self, jwks_json: &str) -> Result<usize, AuthError> {
-        let parsed = parse_jwks_json(jwks_json)?;
+        let parsed = parse_jwks_json_with_policy(jwks_json, self.allows_remote_oct())?;
         let count = parsed.len();
         self.jwks_keys.store(Arc::new(parsed));
         Ok(count)
@@ -2069,6 +2230,22 @@ impl JwtAuthenticator {
         self.jwks_keys.load().len()
     }
 
+    /// Refreshes JWKS at most once every 5 seconds (`NGN-AUDIT-015`).
+    pub async fn refresh_jwks_if_due(&self) -> Result<(), AuthError> {
+        {
+            let Ok(mut guard) = self.last_jwks_refresh.lock() else {
+                return Err(AuthError::JwksFetch(
+                    "JWKS refresh state lock poisoned".to_owned(),
+                ));
+            };
+            if guard.is_some_and(|t| t.elapsed() < JWKS_REFRESH_COOLDOWN) {
+                return Ok(());
+            }
+            *guard = Some(Instant::now());
+        }
+        self.refresh_jwks().await.map(|_| ())
+    }
+
     /// Fetch the configured `auth_jwt_jwks_uri` and atomically swap the cached JWKS keyset.
     pub async fn refresh_jwks(&self) -> Result<usize, AuthError> {
         let Some(uri) = self.jwks_uri.as_deref() else {
@@ -2076,8 +2253,37 @@ impl JwtAuthenticator {
                 "auth_jwt_jwks_uri is not configured".to_owned(),
             ));
         };
-        let resp = self
-            .http_client
+        let parsed = parse_and_validate_jwks_uri(uri)?;
+        let mut client_builder = reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy();
+
+        if !parsed.is_literal_loopback {
+            let deny_cidrs = default_upstream_deny_cidrs();
+            let resolved: Vec<SocketAddr> =
+                tokio::net::lookup_host((parsed.host.as_str(), parsed.port))
+                    .await
+                    .map_err(|e| AuthError::JwksFetch(format!("JWKS DNS lookup failed: {e}")))?
+                    .collect();
+            let Some(&first_sa) = resolved.first() else {
+                return Err(AuthError::JwksFetch(format!(
+                    "JWKS host '{}' resolved to no addresses",
+                    parsed.host
+                )));
+            };
+            for sa in &resolved {
+                check_ssrf_cidrs(&parsed.host, canonicalize_ssrf_ip(sa.ip()), &deny_cidrs)
+                    .map_err(|e| AuthError::JwksFetch(format!("JWKS SSRF blocked: {e}")))?;
+            }
+            client_builder = client_builder.resolve(&parsed.host, first_sa);
+        }
+
+        let http_client = client_builder
+            .build()
+            .map_err(|err| AuthError::JwksFetch(err.to_string()))?;
+
+        let mut resp = http_client
             .get(uri)
             .send()
             .await
@@ -2088,11 +2294,32 @@ impl JwtAuthenticator {
                 resp.status().as_u16()
             )));
         }
-        let body = resp
-            .text()
+        if resp
+            .content_length()
+            .is_some_and(|len| len > MAX_JWKS_BODY_BYTES as u64)
+        {
+            return Err(AuthError::JwksFetch(
+                "JWKS response Content-Length exceeded 1 MiB limit".to_owned(),
+            ));
+        }
+
+        let mut raw_body = Vec::new();
+        while let Some(chunk) = resp
+            .chunk()
             .await
-            .map_err(|err| AuthError::JwksFetch(err.to_string()))?;
-        self.set_jwks_json(&body)
+            .map_err(|err| AuthError::JwksFetch(err.to_string()))?
+        {
+            if raw_body.len().saturating_add(chunk.len()) > MAX_JWKS_BODY_BYTES {
+                return Err(AuthError::JwksFetch(
+                    "JWKS response body exceeded 1 MiB limit".to_owned(),
+                ));
+            }
+            raw_body.extend_from_slice(&chunk);
+        }
+
+        let body = std::str::from_utf8(&raw_body)
+            .map_err(|_| AuthError::JwksFetch("JWKS response is not valid UTF-8".to_owned()))?;
+        self.set_jwks_json(body)
     }
 
     /// Spawn a background Tokio task that refreshes JWKS periodically until `shutdown` fires.
@@ -2237,12 +2464,23 @@ impl JwtAuthenticator {
         signature: &[u8],
         jwks_keys: &[JwtKeyEntry],
     ) -> bool {
+        let any_key_has_kid = self
+            .static_keys
+            .iter()
+            .chain(jwks_keys.iter())
+            .any(|k| k.kid.is_some());
+        let strict_kid = self.jwks_uri.is_some() || any_key_has_kid;
         for entry in self.static_keys.iter().chain(jwks_keys.iter()) {
-            if let Some(expected_kid) = kid
-                && let Some(entry_kid) = entry.kid.as_deref()
-                && entry_kid != expected_kid
-            {
-                continue;
+            if let Some(expected_kid) = kid {
+                if entry.from_jwks || strict_kid {
+                    if entry.kid.as_deref() != Some(expected_kid) {
+                        continue;
+                    }
+                } else if let Some(entry_kid) = entry.kid.as_deref()
+                    && entry_kid != expected_kid
+                {
+                    continue;
+                }
             }
             if let Some(hint) = entry.alg_hint
                 && hint != alg
@@ -2270,6 +2508,8 @@ impl JwtAuthenticator {
             if now_unix_secs > exp.saturating_add(skew) {
                 return Err("JWT token expired");
             }
+        } else if self.require_exp {
+            return Err("JWT missing required exp claim");
         }
 
         if let Some(nbf_val) = claims.get("nbf") {
@@ -2585,13 +2825,16 @@ fn der_wrap_bit_string(bytes: &[u8]) -> Vec<u8> {
     der_wrap_tlv(0x03, &body)
 }
 
-fn parse_key_material(content: &str) -> Result<Vec<JwtKeyEntry>, AuthError> {
+fn parse_key_material_with_policy(
+    content: &str,
+    allow_oct: bool,
+) -> Result<Vec<JwtKeyEntry>, AuthError> {
     let trimmed = content.trim();
     if trimmed.starts_with('{') {
         if let Ok(set) = serde_json::from_str::<JwkSetPayload>(trimmed) {
             let mut entries = Vec::with_capacity(set.keys.len());
             for jwk in set.keys {
-                if let Some(entry) = parse_single_jwk(jwk)? {
+                if let Some(entry) = parse_single_jwk(jwk, allow_oct, true)? {
                     entries.push(entry);
                 }
             }
@@ -2603,7 +2846,7 @@ fn parse_key_material(content: &str) -> Result<Vec<JwtKeyEntry>, AuthError> {
             return Ok(entries);
         }
         if let Ok(single) = serde_json::from_str::<JwkPayload>(trimmed) {
-            let entry = parse_single_jwk(single)?.ok_or_else(|| {
+            let entry = parse_single_jwk(single, allow_oct, true)?.ok_or_else(|| {
                 AuthError::InvalidKeyMaterial("unsupported JWK key type".to_owned())
             })?;
             return Ok(vec![entry]);
@@ -2616,19 +2859,26 @@ fn parse_key_material(content: &str) -> Result<Vec<JwtKeyEntry>, AuthError> {
     parse_pem_public_keys(trimmed)
 }
 
-fn parse_jwks_json(jwks_json: &str) -> Result<Vec<JwtKeyEntry>, AuthError> {
+fn parse_jwks_json_with_policy(
+    jwks_json: &str,
+    allow_oct: bool,
+) -> Result<Vec<JwtKeyEntry>, AuthError> {
     let set = serde_json::from_str::<JwkSetPayload>(jwks_json)
         .map_err(|err| AuthError::JwksFetch(format!("invalid JWKS JSON: {err}")))?;
     let mut entries = Vec::with_capacity(set.keys.len());
     for jwk in set.keys {
-        if let Some(entry) = parse_single_jwk(jwk)? {
+        if let Some(entry) = parse_single_jwk(jwk, allow_oct, true)? {
             entries.push(entry);
         }
     }
     Ok(entries)
 }
 
-fn parse_single_jwk(jwk: JwkPayload) -> Result<Option<JwtKeyEntry>, AuthError> {
+fn parse_single_jwk(
+    jwk: JwkPayload,
+    allow_oct: bool,
+    from_jwks: bool,
+) -> Result<Option<JwtKeyEntry>, AuthError> {
     let alg_hint = jwk.alg.as_deref().and_then(JwtAlgorithm::parse);
     let kind =
         match jwk.kty.as_str() {
@@ -2692,12 +2942,20 @@ fn parse_single_jwk(jwk: JwkPayload) -> Result<Option<JwtKeyEntry>, AuthError> {
                 build_ed25519_key_kind(raw_pub)
             }
             "oct" => {
+                if !allow_oct {
+                    return Ok(None);
+                }
                 let k_b64 = jwk.k.as_deref().ok_or_else(|| {
                     AuthError::InvalidKeyMaterial("oct JWK missing 'k'".to_owned())
                 })?;
                 let raw = B64_URL_NO_PAD
                     .decode(k_b64.as_bytes())
                     .map_err(|_| AuthError::InvalidKeyMaterial("invalid oct JWK 'k'".to_owned()))?;
+                if raw.is_empty() {
+                    return Err(AuthError::InvalidKeyMaterial(
+                        "oct JWK 'k' must not be empty".to_owned(),
+                    ));
+                }
                 JwtKeyKind::Hmac(Zeroizing::new(raw))
             }
             _ => return Ok(None),
@@ -2706,6 +2964,7 @@ fn parse_single_jwk(jwk: JwkPayload) -> Result<Option<JwtKeyEntry>, AuthError> {
     Ok(Some(JwtKeyEntry {
         kid: jwk.kid,
         alg_hint,
+        from_jwks,
         kind,
     }))
 }
@@ -2921,6 +3180,7 @@ fn parse_pem_public_keys(pem_str: &str) -> Result<Vec<JwtKeyEntry>, AuthError> {
             entries.push(JwtKeyEntry {
                 kid: None,
                 alg_hint: None,
+                from_jwks: false,
                 kind,
             });
         } else if pem.label == "RSA PUBLIC KEY" {
@@ -2944,6 +3204,7 @@ fn parse_pem_public_keys(pem_str: &str) -> Result<Vec<JwtKeyEntry>, AuthError> {
             entries.push(JwtKeyEntry {
                 kid: None,
                 alg_hint: None,
+                from_jwks: false,
                 kind,
             });
         }
@@ -3184,12 +3445,54 @@ impl HmacAlgorithm {
     }
 }
 
+#[derive(Debug, Default)]
+struct HmacReplayCache {
+    entries: AHashMap<[u8; 32], Instant>,
+    order: VecDeque<([u8; 32], Instant)>,
+}
+
+impl HmacReplayCache {
+    fn check_and_insert(&mut self, digest: [u8; 32], now: Instant, ttl: Duration) -> bool {
+        while let Some((front_key, front_exp)) = self.order.front().copied() {
+            if front_exp <= now {
+                self.order.pop_front();
+                if self.entries.get(&front_key).is_some_and(|&exp| exp <= now) {
+                    self.entries.remove(&front_key);
+                }
+            } else {
+                break;
+            }
+        }
+        if self.entries.get(&digest).is_some_and(|&exp| exp > now) {
+            return false;
+        }
+        while self.entries.len() >= MAX_HMAC_REPLAY_ENTRIES {
+            if let Some((oldest_key, oldest_exp)) = self.order.pop_front() {
+                if self
+                    .entries
+                    .get(&oldest_key)
+                    .is_some_and(|&exp| exp == oldest_exp)
+                {
+                    self.entries.remove(&oldest_key);
+                }
+            } else {
+                break;
+            }
+        }
+        let exp = now + ttl;
+        self.entries.insert(digest, exp);
+        self.order.push_back((digest, exp));
+        true
+    }
+}
+
 /// Request HMAC signature verifier (`auth_hmac*`).
 #[derive(Debug, Clone)]
 pub struct HmacAuthenticator {
     header: HeaderName,
     secret: Zeroizing<Vec<u8>>,
     alg: HmacAlgorithm,
+    replay_cache: Arc<Mutex<HmacReplayCache>>,
 }
 
 impl HmacAuthenticator {
@@ -3204,6 +3507,11 @@ impl HmacAuthenticator {
             .secret
             .as_ref()
             .ok_or_else(|| AuthError::InvalidAuthConfig("auth_hmac missing secret".to_owned()))?;
+        if secret.expose().is_empty() {
+            return Err(AuthError::InvalidAuthConfig(
+                "auth_hmac secret must not be empty".to_owned(),
+            ));
+        }
         let header_str = cfg.header.as_deref().unwrap_or("X-Signature");
         let header = HeaderName::from_bytes(header_str.as_bytes()).map_err(|err| {
             AuthError::InvalidAuthConfig(format!("invalid auth_hmac_header '{header_str}': {err}"))
@@ -3219,6 +3527,7 @@ impl HmacAuthenticator {
             header,
             secret: Zeroizing::new(secret.expose().as_bytes().to_vec()),
             alg,
+            replay_cache: Arc::new(Mutex::new(HmacReplayCache::default())),
         }))
     }
 
@@ -3362,6 +3671,25 @@ impl HmacAuthenticator {
 
         let payload = Self::canonical_payload(method, uri, ts_str, body_digest.unwrap_or(""));
         if self.verify_signature(&payload, sig) {
+            let mut h = Sha256::new();
+            h.update(self.alg.name().as_bytes());
+            h.update([0]);
+            h.update(&payload);
+            let replay_key: [u8; 32] = h.finalize().into();
+            let ttl = max_timestamp_skew
+                .unwrap_or(Duration::from_secs(300))
+                .max(Duration::from_secs(1));
+            let accepted = match self.replay_cache.lock() {
+                Ok(mut guard) => guard.check_and_insert(replay_key, Instant::now(), ttl),
+                Err(_) => false,
+            };
+            if !accepted {
+                return AuthOutcome::Challenge(AuthChallenge {
+                    status: 401,
+                    www_authenticate: None,
+                    reason: "HMAC request replay detected".to_owned(),
+                });
+            }
             let mut claims = BTreeMap::new();
             claims.insert("hmac_alg".to_owned(), self.alg.name().to_owned());
             AuthOutcome::Authenticated(AuthIdentity {
@@ -3928,12 +4256,20 @@ bcrypt_2b_72:$2b$05$puP8MvtWSQeqBStujVF1HeU5K/ifBlfFAkOsf7Mp7buorHaLfisM.
             AuthOutcome::Authenticated(id) if id.scheme == AuthScheme::Hmac
         ));
 
-        let b64_hdr = B64_STD.encode(raw_sig);
+        let canonical_b64 = HmacAuthenticator::canonical_payload(
+            "POST",
+            "/hooks/github-b64",
+            "1700000001",
+            &body_digest,
+        );
+        let mut mac_b64 = <Hmac<Sha256> as Mac>::new_from_slice(b"webhook_secret")?;
+        mac_b64.update(&canonical_b64);
+        let b64_hdr = B64_STD.encode(mac_b64.finalize().into_bytes());
         assert!(matches!(
             auth.authenticate(
                 "POST",
-                "/hooks/github",
-                Some("1700000000"),
+                "/hooks/github-b64",
+                Some("1700000001"),
                 Some(&body_digest),
                 Some(&b64_hdr),
                 None

@@ -359,9 +359,13 @@ pub struct TopArgs {
     #[arg(long = "admin-url", value_name = "URL")]
     pub admin_url: Option<String>,
 
-    /// Bearer token for authenticating against the Admin API (overrides `NGINORA_ADMIN_TOKEN`).
-    #[arg(long = "token", value_name = "BEARER")]
+    /// Deprecated: Bearer token on argv (visible in `ps`; prefer `--token-file`, `--token -`, or `NGINORA_ADMIN_TOKEN`).
+    #[arg(long = "token", value_name = "BEARER", conflicts_with = "token_file")]
     pub token: Option<String>,
+
+    /// Read Admin API Bearer token from a `0600` non-symlink regular file.
+    #[arg(long = "token-file", value_name = "PATH", conflicts_with = "token")]
+    pub token_file: Option<PathBuf>,
 
     /// Refresh interval in milliseconds (default: `1000`, minimum: `100`).
     #[arg(long = "interval", value_name = "MS", default_value_t = 1000)]
@@ -493,6 +497,7 @@ mod tests {
                 assert!(args.admin_sock.is_none());
                 assert!(args.admin_url.is_none());
                 assert!(args.token.is_none());
+                assert!(args.token_file.is_none());
                 assert_eq!(args.interval_ms, 1000);
                 assert!(!args.once);
                 assert!(!args.json);
@@ -520,6 +525,7 @@ mod tests {
                 );
                 assert!(args.admin_url.is_none());
                 assert_eq!(args.token.as_deref(), Some("secret-bearer"));
+                assert!(args.token_file.is_none());
                 assert_eq!(args.interval_ms, 250);
                 assert!(args.once);
                 assert!(args.json);

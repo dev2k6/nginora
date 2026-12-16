@@ -247,6 +247,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "foreign-types"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f6f339eb8adc052cd2ca78910fda869aefa38d22d5cb648e6485e4d3fc06f3b1"
+dependencies = [
+ "foreign-types-shared",
+]
+
+[[package]]
+name = "foreign-types-shared"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "00b0228411908ca8685dba7fc2cdd70ec9990a6e753e89b6ac91a84c40fbaf4b"
+
+[[package]]
 name = "generic-array"
 version = "0.14.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -583,7 +598,7 @@ dependencies = [
 
 [[package]]
 name = "nginora-ast"
-version = "0.1.0"
+version = "0.1.4"
 dependencies = [
  "miette",
  "serde",
@@ -592,7 +607,7 @@ dependencies = [
 
 [[package]]
 name = "nginora-config"
-version = "0.1.0"
+version = "0.1.4"
 dependencies = [
  "getrandom 0.3.4",
  "glob",
@@ -610,7 +625,7 @@ dependencies = [
 
 [[package]]
 name = "nginora-fastcgi"
-version = "0.1.0"
+version = "0.1.4"
 dependencies = [
  "bytes",
  "nginora-config",
@@ -636,7 +651,7 @@ dependencies = [
 
 [[package]]
 name = "nginora-router"
-version = "0.1.0"
+version = "0.1.4"
 dependencies = [
  "ahash",
  "bytes",
@@ -651,7 +666,7 @@ dependencies = [
 
 [[package]]
 name = "nginora-waf"
-version = "0.1.0"
+version = "0.1.4"
 dependencies = [
  "ahash",
  "aho-corasick",
@@ -665,13 +680,18 @@ dependencies = [
  "ipnet",
  "md-5",
  "nginora-config",
+ "openssl",
  "pingora-limits",
  "regex",
+ "regex-syntax",
  "serde",
+ "serde_json",
+ "serde_yaml",
  "sha2",
  "subtle",
  "thiserror",
  "tokio",
+ "tokio-openssl",
  "zstd",
 ]
 
@@ -702,6 +722,43 @@ name = "once_cell"
 version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
+
+[[package]]
+name = "openssl"
+version = "0.10.82"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4de8111e94a56adca7ebfe6c365b6d42f99deb69b74b6becacd4204e2f193aa2"
+dependencies = [
+ "bitflags",
+ "cfg-if",
+ "foreign-types",
+ "libc",
+ "openssl-macros",
+ "openssl-sys",
+]
+
+[[package]]
+name = "openssl-macros"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "69b95b14a57dba1226deefbd9a1199f14bd1e8fbe47f87166ce2af627c8f7842"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
+
+[[package]]
+name = "openssl-sys"
+version = "0.9.118"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "19c413d6ec9ebaf5e1c829d355cb3e9f783778d700f135be0921d52fce3c60ae"
+dependencies = [
+ "cc",
+ "libc",
+ "pkg-config",
+ "vcpkg",
+]
 
 [[package]]
 name = "owo-colors"
@@ -1123,6 +1180,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "tokio-openssl"
+version = "0.6.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "59df6849caa43bb7567f9a36f863c447d95a11d5903c9cc334ba32576a27eadd"
+dependencies = [
+ "openssl",
+ "openssl-sys",
+ "tokio",
+]
+
+[[package]]
 name = "tracing"
 version = "0.1.44"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1194,6 +1262,12 @@ name = "utf_types"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a3b425286980a367278453f3b6d28cdcb134b574e5a35824a6ff5eebad50bb6"
+
+[[package]]
+name = "vcpkg"
+version = "0.2.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
 
 [[package]]
 name = "version_check"

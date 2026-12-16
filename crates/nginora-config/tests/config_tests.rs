@@ -5,14 +5,15 @@ use std::path::Path;
 use ipnet::IpNet;
 use nginora_config::units::{is_loopback_listen_addr, normalize_listen_addr};
 use nginora_config::{
-    AccessRule, AcmeChallenge, AdminApiConfig, AutoindexFormat, CompileOptions, ConfigDiff,
+    AccessRule, AcmeChallenge, AcmeConfig, AdminApiConfig, AuthApiKeyConfig, AuthBasicConfig,
+    AuthHmacConfig, AuthJwtConfig, AutoindexFormat, ClusterConfig, CompileOptions, ConfigDiff,
     DavMethod, DiagnosticCode, DisableSymlinks, DurationSpec, DynamicUpstreamServer, GeoConfig,
-    IfCondition, IpBanEntry, LargeClientHeaderBuffers, LbAlgorithm, LocationConfig,
-    LocationModifier, MAX_CONFIG_FILE_BYTES, MAX_GLOB_MATCHES, MapConfig, NginoraConfig,
-    OnBodyLimit, ProxyRedirectRule, RateLimitBackendConfig, RateSpec, ReloadTier, RuntimeOverlay,
-    SatisfyMode, SecretString, ServerConfig, ServerOverrideState, Severity, SizeBytes,
-    StaticCompressionMode, StreamConfig, StreamListenConfig, StreamServerConfig,
-    UpstreamServerOverride, WafMode, WafRuleset, WorkerProcesses, audit_file, audit_str,
+    IfCondition, IpBanEntry, JsChallengeConfig, LargeClientHeaderBuffers, LbAlgorithm,
+    LocationConfig, LocationModifier, MAX_CONFIG_FILE_BYTES, MAX_GLOB_MATCHES, MapConfig,
+    NginoraConfig, OnBodyLimit, ProxyRedirectRule, RateLimitBackendConfig, RateSpec, ReloadTier,
+    RuntimeOverlay, SatisfyMode, SecretString, ServerConfig, ServerOverrideState, Severity,
+    SizeBytes, StaticCompressionMode, StreamConfig, StreamListenConfig, StreamServerConfig,
+    UpstreamServerOverride, WafConfig, WafMode, WafRuleset, WorkerProcesses, audit_file, audit_str,
     compile_from_str, compile_from_str_with_options, default_upstream_deny_cidrs, validate_file,
     validate_file_with_options, validate_ir,
 };
@@ -676,7 +677,7 @@ fn runtime_overlay_deterministic_merge_expiry_and_atomic_0600_persistence() -> T
             weight: 4,
             backup: false,
         },
-    );
+    )?;
     overlay.set_server_override(
         "api",
         "10.0.1.1:8080",
@@ -2259,6 +2260,562 @@ fn parses_v012_nginx_apache_compat_directives() -> Result<(), String> {
     assert!(compile_from_str("http { server { listen 80; valid_referers ~[unclosed; } }").is_err());
     assert!(
         compile_from_str("http { server { listen 80; add_trailer Content-Length 10; } }").is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn audit_007_redacts_all_v02_secret_directives_in_expanded_conf_and_miette() -> TestResult {
+    let secret_conf = r#"
+    acme {
+        email ops@example.com;
+        challenge dns-01 cloudflare;
+        dns_token "cf_secret_tok_123";
+        eab_kid "kid_1";
+        eab_hmac_key "eab_hmac_secret_987";
+    }
+    http {
+        rate_limit_backend redis://user:redis_pw_555@127.0.0.1:6379 prefix=rl: on_error=fail_open;
+        server {
+            listen 80;
+            location /jwt {
+                auth_jwt "API";
+                auth_jwt_secret "jwt_hs256_secret_abc";
+                return 200 "ok";
+            }
+            location /hmac {
+                auth_hmac on;
+                auth_hmac_secret "hmac_req_secret_def";
+                return 200 "ok";
+            }
+            location /apikey1 {
+                auth_apikey on;
+                auth_apikey_client "api_key_single_ghi";
+                return 200 "ok";
+            }
+            location /apikey2 {
+                auth_apikey on;
+                auth_apikey_clients "api_key_multi_jkl" "api_key_multi_mno";
+                return 200 "ok";
+            }
+            location /grpc {
+                grpc_pass grpcs://10.0.0.1:50051;
+                grpc_ssl_certificate /etc/nginora/grpc.crt;
+                grpc_ssl_certificate_key "/etc/nginora/grpc_secret_pqr.key";
+            }
+        }
+    }
+    "#;
+    let rep = compile_from_str_with_options(secret_conf, &CompileOptions::default())
+        .map_err(|f| f.render_miette())?;
+    for leaked in [
+        "cf_secret_tok_123",
+        "eab_hmac_secret_987",
+        "redis_pw_555",
+        "jwt_hs256_secret_abc",
+        "hmac_req_secret_def",
+        "api_key_single_ghi",
+        "api_key_multi_jkl",
+        "api_key_multi_mno",
+        "grpc_secret_pqr.key",
+    ] {
+        assert!(
+            !rep.expanded_conf.contains(leaked),
+            "expanded_conf leaked secret '{leaked}'"
+        );
+    }
+    assert!(rep.expanded_conf.contains("prefix=rl:"));
+
+    // Error snippet rendering via miette must also redact v0.2 secret directives on the same source.
+    let err_conf = r#"
+    http {
+        server {
+            listen 80;
+            auth_jwt "API";
+            auth_jwt_secret "jwt_miette_secret_xyz";
+            unknown_bad_directive 1;
+        }
+    }
+    "#;
+    let Err(fail) = compile_from_str_with_options(err_conf, &CompileOptions::default()) else {
+        return Err("expected unknown_bad_directive failure".to_owned());
+    };
+    let rendered = fail.render_miette();
+    assert!(!rendered.contains("jwt_miette_secret_xyz"));
+    Ok(())
+}
+
+#[test]
+fn audit_009_classifies_non_hot_reloadable_fields_as_tier2_and_admin_policy_as_tier1() -> TestResult
+{
+    let base = compile_from_str(
+        r#"
+        admin_api {
+            listen unix:/run/nginora/admin.sock mode=0660;
+            bearer_token "tok1";
+            allow_api_config_push off;
+            rollback_history_size 5;
+        }
+        metrics {
+            listen 127.0.0.1:9100;
+            path /metrics;
+        }
+        tracing {
+            otlp_endpoint http://127.0.0.1:4318/v1/traces;
+            service_name nginora;
+            sample_ratio 0.1;
+        }
+        http {
+            http2_max_concurrent_streams 128;
+            large_client_header_buffers 4 8k;
+            keepalive_timeout 65s;
+            keepalive_requests 1000;
+            server {
+                listen 443 ssl http2;
+                ssl_certificate /etc/nginora/cert.pem;
+                ssl_certificate_key /etc/nginora/key.pem;
+                location / { return 200 "ok"; }
+            }
+        }
+        "#,
+    )
+    .map_err(|e| format!("{e:?}"))?
+    .config;
+
+    // Tier-1 soft-reloadable admin policy changes stay Tier1Soft.
+    let mut admin_policy = base.clone();
+    if let Some(ref mut a) = admin_policy.admin_api {
+        a.bearer_tokens.push(SecretString::new("tok2"));
+        a.allow_api_config_push = true;
+        a.rollback_history_size = 20;
+    }
+    assert_eq!(
+        ConfigDiff::classify(&base, &admin_policy).tier,
+        ReloadTier::Tier1Soft
+    );
+
+    // Every non-hot-reloaded change must escalate to Tier2Upgrade.
+    let mut c = base.clone();
+    if let Some(srv) = c.http.servers.first_mut()
+        && let Some(l) = srv.listens.first_mut()
+    {
+        l.http2 = false;
+    }
+    assert_eq!(
+        ConfigDiff::classify(&base, &c).tier,
+        ReloadTier::Tier2Upgrade
+    );
+
+    let mut c = base.clone();
+    c.http.http2_max_concurrent_streams = 256;
+    assert_eq!(
+        ConfigDiff::classify(&base, &c).tier,
+        ReloadTier::Tier2Upgrade
+    );
+
+    let mut c = base.clone();
+    if let Some(srv) = c.http.servers.first_mut() {
+        srv.http2_max_concurrent_streams = Some(64);
+    }
+    assert_eq!(
+        ConfigDiff::classify(&base, &c).tier,
+        ReloadTier::Tier2Upgrade
+    );
+
+    let mut c = base.clone();
+    c.http.large_client_header_buffers.count = 8;
+    assert_eq!(
+        ConfigDiff::classify(&base, &c).tier,
+        ReloadTier::Tier2Upgrade
+    );
+
+    let mut c = base.clone();
+    if let Some(srv) = c.http.servers.first_mut() {
+        srv.large_client_header_buffers = Some(LargeClientHeaderBuffers {
+            count: 8,
+            size: SizeBytes(16 * 1024),
+        });
+    }
+    assert_eq!(
+        ConfigDiff::classify(&base, &c).tier,
+        ReloadTier::Tier2Upgrade
+    );
+
+    let mut c = base.clone();
+    c.http.keepalive_timeout = DurationSpec::from_secs(120);
+    assert_eq!(
+        ConfigDiff::classify(&base, &c).tier,
+        ReloadTier::Tier2Upgrade
+    );
+
+    let mut c = base.clone();
+    c.http.keepalive_requests = 2000;
+    assert_eq!(
+        ConfigDiff::classify(&base, &c).tier,
+        ReloadTier::Tier2Upgrade
+    );
+
+    let mut c = base.clone();
+    c.main.grace_period_seconds = 60;
+    assert_eq!(
+        ConfigDiff::classify(&base, &c).tier,
+        ReloadTier::Tier2Upgrade
+    );
+
+    let mut c = base.clone();
+    c.main.graceful_shutdown_timeout_seconds = 600;
+    assert_eq!(
+        ConfigDiff::classify(&base, &c).tier,
+        ReloadTier::Tier2Upgrade
+    );
+
+    let mut c = base.clone();
+    if let Some(ref mut a) = c.admin_api {
+        a.audit_log = Some("/var/log/nginora/audit.jsonl".to_owned());
+    }
+    assert_eq!(
+        ConfigDiff::classify(&base, &c).tier,
+        ReloadTier::Tier2Upgrade
+    );
+
+    let mut c = base.clone();
+    if let Some(ref mut a) = c.admin_api {
+        a.overlay_state_file = Some("/var/lib/nginora/overlay.json".to_owned());
+    }
+    assert_eq!(
+        ConfigDiff::classify(&base, &c).tier,
+        ReloadTier::Tier2Upgrade
+    );
+
+    let mut c = base.clone();
+    c.acme = Some(AcmeConfig::default());
+    assert_eq!(
+        ConfigDiff::classify(&base, &c).tier,
+        ReloadTier::Tier2Upgrade
+    );
+
+    let mut c = base.clone();
+    c.cluster = Some(ClusterConfig::default());
+    assert_eq!(
+        ConfigDiff::classify(&base, &c).tier,
+        ReloadTier::Tier2Upgrade
+    );
+
+    let mut c = base.clone();
+    if let Some(ref mut m) = c.metrics {
+        m.path = "/prom".to_owned();
+    }
+    assert_eq!(
+        ConfigDiff::classify(&base, &c).tier,
+        ReloadTier::Tier2Upgrade
+    );
+
+    let mut c = base.clone();
+    if let Some(ref mut t) = c.tracing {
+        t.sample_ratio = 0.5;
+    }
+    assert_eq!(
+        ConfigDiff::classify(&base, &c).tier,
+        ReloadTier::Tier2Upgrade
+    );
+
+    let mut c = base.clone();
+    if let Some(srv) = c.http.servers.first_mut() {
+        srv.ssl.prefer_server_ciphers = true;
+    }
+    assert_eq!(
+        ConfigDiff::classify(&base, &c).tier,
+        ReloadTier::Tier2Upgrade
+    );
+
+    Ok(())
+}
+
+#[test]
+fn audit_016_029_outbound_url_https_ssrf_and_nonempty_auth_secrets() -> TestResult {
+    // Normal .conf allows loopback http:// for local test mocks (127.0.0.1, [::1], localhost).
+    for url in [
+        "http://127.0.0.1:8080/jwks.json",
+        "http://[::1]:8080/jwks.json",
+        "http://localhost:8080/jwks.json",
+        "https://idp.example.com/.well-known/jwks.json",
+    ] {
+        let conf = format!(
+            "http {{ server {{ listen 80; location / {{ auth_jwt \"API\"; auth_jwt_jwks_uri \"{url}\"; return 200 \"ok\"; }} }} }}"
+        );
+        assert!(
+            compile_from_str(&conf).is_ok(),
+            "expected normal conf jwks_uri '{url}' to succeed"
+        );
+    }
+
+    // API push rejects plaintext http:// even on loopback.
+    let loopback_jwks = r#"
+    http {
+        server {
+            listen 80;
+            location / {
+                auth_jwt "API";
+                auth_jwt_jwks_uri "http://127.0.0.1:8080/jwks.json";
+                return 200 "ok";
+            }
+        }
+    }
+    "#;
+    assert!(compile_from_str_with_options(loopback_jwks, &CompileOptions::for_api_push()).is_err());
+
+    let loopback_acme = r#"
+    acme {
+        email ops@example.com;
+        directory "http://127.0.0.1:14000/dir";
+        challenge http-01;
+    }
+    http { server { listen 80; return 200 "ok"; } }
+    "#;
+    assert!(compile_from_str(loopback_acme).is_ok());
+    assert!(compile_from_str_with_options(loopback_acme, &CompileOptions::for_api_push()).is_err());
+
+    // Non-loopback http:// and SSRF IP literals (metadata, unspecified, RFC1918, ULA, mapped v6)
+    // must be rejected on both auth_jwt_jwks_uri and acme.directory.
+    for bad_url in [
+        "http://idp.example.com/jwks.json",
+        "https://169.254.169.254/latest/meta-data",
+        "https://[fe80::1]/jwks.json",
+        "https://0.0.0.0/jwks.json",
+        "https://[::]/jwks.json",
+        "https://10.0.0.1/jwks.json",
+        "https://192.168.1.10/jwks.json",
+        "https://172.16.0.1/jwks.json",
+        "https://100.64.0.1/jwks.json",
+        "https://[fc00::1]/jwks.json",
+        "https://[::ffff:127.0.0.1]/jwks.json",
+    ] {
+        let jwks_conf = format!(
+            "http {{ server {{ listen 80; location / {{ auth_jwt \"API\"; auth_jwt_jwks_uri \"{bad_url}\"; return 200 \"ok\"; }} }} }}"
+        );
+        assert!(
+            compile_from_str(&jwks_conf).is_err(),
+            "expected jwks_uri '{bad_url}' to be rejected"
+        );
+        let acme_conf = format!(
+            "acme {{ email ops@example.com; directory \"{bad_url}\"; challenge tls-alpn-01; }} http {{ server {{ listen 443 ssl; acme on; ssl_certificate /etc/c.pem; ssl_certificate_key /etc/k.pem; }} }}"
+        );
+        assert!(
+            compile_from_str(&acme_conf).is_err(),
+            "expected acme.directory '{bad_url}' to be rejected"
+        );
+    }
+
+    // 0-byte / empty auth secrets rejected in .conf and validate_ir.
+    assert!(
+        compile_from_str(
+            r#"http { server { listen 80; location / { auth_jwt "API"; auth_jwt_secret ""; } } }"#
+        )
+        .is_err()
+    );
+    assert!(
+        compile_from_str(
+            r#"http { server { listen 80; location / { auth_hmac on; auth_hmac_secret ""; } } }"#
+        )
+        .is_err()
+    );
+
+    let mut ir = NginoraConfig::default();
+    ir.http.servers.push(ServerConfig {
+        locations: vec![LocationConfig {
+            pattern: "/".to_owned(),
+            auth_jwt: Some(AuthJwtConfig {
+                secret: Some(SecretString::new("")),
+                ..AuthJwtConfig::default()
+            }),
+            auth_hmac: Some(AuthHmacConfig {
+                secret: Some(SecretString::new("")),
+                ..AuthHmacConfig::default()
+            }),
+            ..LocationConfig::default()
+        }],
+        ..ServerConfig::default()
+    });
+    assert!(!validate_ir(&ir).is_empty());
+    Ok(())
+}
+
+#[test]
+fn audit_042_075_validate_ir_parity_redacted_rejection_proxy_regexes_and_admin_mode() -> TestResult
+{
+    // 1. validate_ir parity checks: alg=none, whitespace API key, empty realm, unsafe stream proxy_pass.
+    let mut bad_ir = NginoraConfig::default();
+    bad_ir.http.auth_basic = Some(AuthBasicConfig {
+        realm: Some("   ".to_owned()),
+        user_file: None,
+    });
+    bad_ir.http.auth_jwt = Some(AuthJwtConfig {
+        realm: Some(String::new()),
+        alg: Some("none".to_owned()),
+        ..AuthJwtConfig::default()
+    });
+    bad_ir.http.auth_apikey = Some(AuthApiKeyConfig {
+        enabled: true,
+        clients: vec![SecretString::new("bad key")],
+        ..AuthApiKeyConfig::default()
+    });
+    bad_ir.stream = Some(StreamConfig {
+        servers: vec![StreamServerConfig {
+            proxy_pass: Some("10.0.0.1:5432; inject".to_owned()),
+            ..StreamServerConfig::default()
+        }],
+        ..StreamConfig::default()
+    });
+    let diags = validate_ir(&bad_ir);
+    assert!(
+        diags.len() >= 5,
+        "expected multiple parity errors: {diags:?}"
+    );
+
+    // 2. Live SecretString "[REDACTED]" placeholders rejected by validate_ir.
+    let mut redacted_ir = NginoraConfig {
+        admin_api: Some(AdminApiConfig {
+            bearer_tokens: vec![SecretString::new("[REDACTED]")],
+            ..AdminApiConfig::default()
+        }),
+        acme: Some(AcmeConfig {
+            dns_token: Some(SecretString::new("[REDACTED]")),
+            eab_hmac_key: Some(SecretString::new("[REDACTED]")),
+            ..AcmeConfig::default()
+        }),
+        cluster: Some(ClusterConfig {
+            secret: Some(SecretString::new("[REDACTED]")),
+            ..ClusterConfig::default()
+        }),
+        ..NginoraConfig::default()
+    };
+    redacted_ir.http.waf = Some(WafConfig {
+        js_challenge: Some(JsChallengeConfig {
+            secret: Some(SecretString::new("[REDACTED]")),
+            ..JsChallengeConfig::default()
+        }),
+        ..WafConfig::default()
+    });
+    redacted_ir.http.auth_jwt = Some(AuthJwtConfig {
+        secret: Some(SecretString::new("[REDACTED]")),
+        ..AuthJwtConfig::default()
+    });
+    redacted_ir.http.auth_apikey = Some(AuthApiKeyConfig {
+        clients: vec![SecretString::new("[REDACTED]")],
+        ..AuthApiKeyConfig::default()
+    });
+    redacted_ir.http.auth_hmac = Some(AuthHmacConfig {
+        secret: Some(SecretString::new("[REDACTED]")),
+        ..AuthHmacConfig::default()
+    });
+    let redacted_diags = validate_ir(&redacted_ir);
+    assert!(
+        redacted_diags.len() >= 8,
+        "expected [REDACTED] rejections across all live auth/signing fields: {redacted_diags:?}"
+    );
+
+    // 3. proxy_redirect ~ and proxy_cookie_* ~ invalid regexes rejected in .conf compilation.
+    for bad_conf in [
+        r#"http { server { listen 80; location / { proxy_redirect ~[unclosed http://x; proxy_pass http://127.0.0.1:8080; } } }"#,
+        r#"http { server { listen 80; location / { proxy_cookie_domain ~[unclosed example.com; proxy_pass http://127.0.0.1:8080; } } }"#,
+        r#"http { server { listen 80; location / { proxy_cookie_path ~[unclosed /; proxy_pass http://127.0.0.1:8080; } } }"#,
+        r#"http { server { listen 80; location / { proxy_cookie_flags ~[unclosed secure; proxy_pass http://127.0.0.1:8080; } } }"#,
+    ] {
+        assert!(
+            compile_from_str(bad_conf).is_err(),
+            "expected regex failure for {bad_conf}"
+        );
+    }
+
+    // 4. World-accessible or special-mode-bit admin_api UDS modes rejected in .conf and validate_ir.
+    for bad_mode in ["0666", "0777", "04750"] {
+        let conf = format!("admin_api {{ listen unix:/run/nginora/admin.sock mode={bad_mode}; }}");
+        assert!(
+            compile_from_str(&conf).is_err(),
+            "expected admin_api mode={bad_mode} to be rejected"
+        );
+    }
+    let ir_bad_mode = NginoraConfig {
+        admin_api: Some(AdminApiConfig {
+            mode: Some(0o666),
+            ..AdminApiConfig::default()
+        }),
+        ..NginoraConfig::default()
+    };
+    assert!(!validate_ir(&ir_bad_mode).is_empty());
+    Ok(())
+}
+
+#[test]
+fn audit_064_065_regex_bounds_map_escape_overlay_validation_and_trailer_blocklist() -> TestResult {
+    // 1. Single regex exceeding compiled NFA/DFA limit is rejected.
+    let huge_pat = "[a-z0-9_-]{1000}{200}";
+    let huge_conf = format!(
+        "http {{ server {{ listen 80; location ~ \"{huge_pat}\" {{ return 200 \"ok\"; }} }} }}"
+    );
+    assert!(compile_from_str(&huge_conf).is_err());
+
+    // 2. Aggregate RegexSet exceeding 4 MiB compiled limit while each single regex < 1 MiB.
+    let single_pat_part = "[a-z0-9_]{200}{10}";
+    let mut locs_src = String::from("http { server { listen 80;\n");
+    for idx in 0..80 {
+        locs_src.push_str(&format!(
+            "location ~ \"^/p{idx}/{single_pat_part}\" {{ return 200 \"ok\"; }}\n"
+        ));
+    }
+    locs_src.push_str("} }");
+    assert!(compile_from_str(&locs_src).is_err());
+
+    // 3. Escaped `\~` in map is treated as a literal key, not a regex.
+    let escaped_map_conf = r#"
+    http {
+        map $uri $out {
+            default none;
+            \~[unclosed literal_hit;
+        }
+        server { listen 80; return 200 "$out"; }
+    }
+    "#;
+    let out = compile_from_str(escaped_map_conf).map_err(|e| format!("{e:?}"))?;
+    let m = out.config.http.maps.first().ok_or("missing map")?;
+    assert_eq!(
+        m.entries.first().map(|(k, _)| k.as_str()),
+        Some(r"\~[unclosed")
+    );
+
+    // 4. RuntimeOverlay::add_dynamic_server validates peer addr and weight >= 1.
+    let mut overlay = RuntimeOverlay::default();
+    assert!(
+        overlay
+            .add_dynamic_server(
+                "api",
+                DynamicUpstreamServer {
+                    addr: "10.0.0.2:8080; inject".to_owned(),
+                    weight: 1,
+                    backup: false,
+                },
+            )
+            .is_err()
+    );
+    assert!(
+        overlay
+            .add_dynamic_server(
+                "api",
+                DynamicUpstreamServer {
+                    addr: "10.0.0.2:8080".to_owned(),
+                    weight: 0,
+                    backup: false,
+                },
+            )
+            .is_err()
+    );
+
+    // 5. NGN-AUDIT-065: Set-Cookie and Location rejected in add_trailer (.conf and validate_ir).
+    assert!(
+        compile_from_str("http { server { listen 80; add_trailer Set-Cookie a=1; } }").is_err()
+    );
+    assert!(
+        compile_from_str("http { server { listen 80; add_trailer Location /evil; } }").is_err()
     );
     Ok(())
 }

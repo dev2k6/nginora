@@ -43,7 +43,7 @@ use nginora_conformance::{
     allocate_ephemeral_loopback_addr, ensure_nginora_binary, send_raw_http1,
 };
 use nginora_proxy::http3::{
-    Http3BackendHandler, Http3Request, format_alt_svc_header, qpack_decode_headers,
+    Http3BackendHandler, Http3MtlsMeta, Http3Request, format_alt_svc_header, qpack_decode_headers,
     qpack_encode_headers,
 };
 use nginora_proxy::proxy_protocol::encode_proxy_protocol_v2;
@@ -1866,7 +1866,9 @@ http {{
             headers: http::HeaderMap::new(),
             body: Bytes::new(),
             peer_addr: "127.0.0.1:45000".parse()?,
+            server_port: proc.listen_addr.port(),
             server_name: Some("wire.example.test".to_owned()),
+            mtls_meta: Http3MtlsMeta::default(),
         };
         let h3_resp = loop_backend.handle(h3_req).await;
         assert_eq!(h3_resp.status, StatusCode::OK);

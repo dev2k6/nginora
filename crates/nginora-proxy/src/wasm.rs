@@ -170,6 +170,15 @@ pub struct WasmFilterPlugin {
     fuel_limit: u64,
 }
 
+/// Maximum host headers permitted per proxy-wasm hook invocation (`NGN-AUDIT-037`).
+const MAX_WASM_HOST_HEADERS: usize = 128;
+
+/// Maximum cumulative header key+value bytes permitted per proxy-wasm hook (`NGN-AUDIT-037`).
+const MAX_WASM_HOST_HEADER_BYTES: usize = 65_536;
+
+/// Maximum `proxy_log` calls emitted/recorded per proxy-wasm hook invocation (`NGN-AUDIT-037`).
+const MAX_WASM_HOOK_LOGS: usize = 64;
+
 impl WasmFilterPlugin {
     /// Parse and validate a `.wasm` binary module into an immutable [`WasmFilterPlugin`].
     pub fn from_bytes(wasm_bytes: &[u8], config_json: Option<String>) -> Result<Self, WasmError> {
@@ -236,6 +245,43 @@ impl WasmFilterPlugin {
         headers: &mut Vec<(String, String)>,
     ) -> Result<WasmFilterExecution, WasmError> {
         self.run_header_hook(HeaderPhase::Response, headers)
+    }
+
+    /// Asynchronously executes `proxy_on_http_request_headers` inside `tokio::task::spawn_blocking`
+    /// so guest execution never blocks Pingora Tokio worker threads (`NGN-AUDIT-067`).
+    pub async fn run_request_headers_async(
+        &self,
+        headers: &mut Vec<(String, String)>,
+    ) -> Result<WasmFilterExecution, WasmError> {
+        self.run_header_hook_async(HeaderPhase::Request, headers)
+            .await
+    }
+
+    /// Asynchronously executes `proxy_on_http_response_headers` inside `tokio::task::spawn_blocking`
+    /// so guest execution never blocks Pingora Tokio worker threads (`NGN-AUDIT-067`).
+    pub async fn run_response_headers_async(
+        &self,
+        headers: &mut Vec<(String, String)>,
+    ) -> Result<WasmFilterExecution, WasmError> {
+        self.run_header_hook_async(HeaderPhase::Response, headers)
+            .await
+    }
+
+    async fn run_header_hook_async(
+        &self,
+        phase: HeaderPhase,
+        headers: &mut Vec<(String, String)>,
+    ) -> Result<WasmFilterExecution, WasmError> {
+        let plugin = self.clone();
+        let mut owned_headers = std::mem::take(headers);
+        let (updated_headers, exec_res) = tokio::task::spawn_blocking(move || {
+            let res = plugin.run_header_hook(phase, &mut owned_headers);
+            (owned_headers, res)
+        })
+        .await
+        .map_err(|err| WasmError::Join(err.to_string()))?;
+        *headers = updated_headers;
+        exec_res
     }
 
     fn run_header_hook(
@@ -699,6 +745,11 @@ impl WasmModule {
                             0x01 => {
                                 let _elem_type = sec.read_u8()?;
                                 let (init, _max) = sec.read_limits()?;
+                                if init > 4_096 {
+                                    return Err(WasmError::InvalidModule(format!(
+                                        "imported table initial length {init} exceeds cap 4096"
+                                    )));
+                                }
                                 initial_table_len = initial_table_len.max(init);
                                 ImportKind::Table
                             }
@@ -746,7 +797,12 @@ impl WasmModule {
                     for _ in 0..count {
                         let _elem_type = sec.read_u8()?;
                         let (init, _max) = sec.read_limits()?;
-                        initial_table_len = init.min(4_096);
+                        if init > 4_096 {
+                            return Err(WasmError::InvalidModule(format!(
+                                "table initial length {init} exceeds cap 4096"
+                            )));
+                        }
+                        initial_table_len = initial_table_len.max(init);
                     }
                     sec.ensure_eof("table section")?;
                 }
@@ -1957,6 +2013,13 @@ impl<'a> WasmInstance<'a> {
                 }
                 Instr::End => {
                     if labels.pop().is_none() {
+                        if self.stack.len() != entry_stack_height.saturating_add(func_result_cnt) {
+                            return Err(WasmError::Trap(format!(
+                                "function result stack arity mismatch: expected {}, got {}",
+                                func_result_cnt,
+                                self.stack.len().saturating_sub(entry_stack_height)
+                            )));
+                        }
                         break;
                     }
                     pc += 1;
@@ -2083,6 +2146,15 @@ impl<'a> WasmInstance<'a> {
                     pc += 1;
                 }
                 Instr::GlobalSet(idx) => {
+                    let spec =
+                        self.module.globals.get(*idx as usize).ok_or_else(|| {
+                            WasmError::Trap("global index out of bounds".to_owned())
+                        })?;
+                    if !spec.mutable {
+                        return Err(WasmError::Trap(format!(
+                            "cannot write immutable global {idx}"
+                        )));
+                    }
                     let v = self.pop()?;
                     let slot = self
                         .globals
@@ -2511,6 +2583,13 @@ impl<'a> WasmInstance<'a> {
                 }
             }
         }
+        if self.stack.len() != entry_stack_height.saturating_add(func_result_cnt) {
+            return Err(WasmError::Trap(format!(
+                "function result stack arity mismatch: expected {}, got {}",
+                func_result_cnt,
+                self.stack.len().saturating_sub(entry_stack_height)
+            )));
+        }
         Ok(())
     }
 
@@ -2665,9 +2744,19 @@ impl<'a> WasmInstance<'a> {
 
                 let key = self.mem_read_utf8(key_ptr, key_len)?;
                 let val = self.mem_read_utf8(val_ptr, val_len)?;
+                let cur_bytes: usize = host
+                    .headers
+                    .iter()
+                    .map(|(k, v)| k.len().saturating_add(v.len()))
+                    .sum();
                 if !host.matches_phase(map_type)
                     || !is_valid_header_token(&key)
                     || contains_crlf(&val)
+                    || host.headers.len() >= MAX_WASM_HOST_HEADERS
+                    || cur_bytes
+                        .saturating_add(key.len())
+                        .saturating_add(val.len())
+                        > MAX_WASM_HOST_HEADER_BYTES
                 {
                     self.push(Value::I32(PROXY_STATUS_BAD_ARGUMENT))?;
                     return Ok(());
@@ -2684,9 +2773,24 @@ impl<'a> WasmInstance<'a> {
 
                 let key = self.mem_read_utf8(key_ptr, key_len)?;
                 let val = self.mem_read_utf8(val_ptr, val_len)?;
+                let (rem_count, rem_bytes) = host
+                    .headers
+                    .iter()
+                    .filter(|(k, _)| !k.eq_ignore_ascii_case(&key))
+                    .fold((0_usize, 0_usize), |(c, b), (k, v)| {
+                        (
+                            c.saturating_add(1),
+                            b.saturating_add(k.len()).saturating_add(v.len()),
+                        )
+                    });
                 if !host.matches_phase(map_type)
                     || !is_valid_header_token(&key)
                     || contains_crlf(&val)
+                    || rem_count >= MAX_WASM_HOST_HEADERS
+                    || rem_bytes
+                        .saturating_add(key.len())
+                        .saturating_add(val.len())
+                        > MAX_WASM_HOST_HEADER_BYTES
                 {
                     self.push(Value::I32(PROXY_STATUS_BAD_ARGUMENT))?;
                     return Ok(());
@@ -2825,17 +2929,17 @@ impl<'a> WasmInstance<'a> {
                 } else {
                     String::new()
                 };
-                let level = WasmLogLevel::from_i32(level_raw);
-                match level {
-                    WasmLogLevel::Trace => tracing::trace!(target: "nginora::wasm", "{msg}"),
-                    WasmLogLevel::Debug => tracing::debug!(target: "nginora::wasm", "{msg}"),
-                    WasmLogLevel::Info => tracing::info!(target: "nginora::wasm", "{msg}"),
-                    WasmLogLevel::Warn => tracing::warn!(target: "nginora::wasm", "{msg}"),
-                    WasmLogLevel::Error | WasmLogLevel::Critical => {
-                        tracing::error!(target: "nginora::wasm", "{msg}")
+                if host.logs.len() < MAX_WASM_HOOK_LOGS {
+                    let level = WasmLogLevel::from_i32(level_raw);
+                    match level {
+                        WasmLogLevel::Trace => tracing::trace!(target: "nginora::wasm", "{msg}"),
+                        WasmLogLevel::Debug => tracing::debug!(target: "nginora::wasm", "{msg}"),
+                        WasmLogLevel::Info => tracing::info!(target: "nginora::wasm", "{msg}"),
+                        WasmLogLevel::Warn => tracing::warn!(target: "nginora::wasm", "{msg}"),
+                        WasmLogLevel::Error | WasmLogLevel::Critical => {
+                            tracing::error!(target: "nginora::wasm", "{msg}")
+                        }
                     }
-                }
-                if host.logs.len() < 64 {
                     host.logs.push((level, msg));
                 }
                 self.push(Value::I32(PROXY_STATUS_OK))?;

@@ -2,8 +2,10 @@
 //! authenticated with RFC 2104 HMAC-SHA256, bounded replay-window timestamp checks, and
 //! `subtle::ConstantTimeEq` tag verification.
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
-use std::sync::Arc;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::body::{Body, to_bytes};
@@ -33,8 +35,58 @@ pub const CLUSTER_TIMESTAMP_HEADER: &str = "x-nginora-cluster-timestamp";
 /// Header carrying the lowercase hex HMAC-SHA256 signature over the canonical request.
 pub const CLUSTER_SIGNATURE_HEADER: &str = "x-nginora-cluster-signature";
 
+/// Header carrying a per-request 128-bit hex CSPRNG nonce (`NGN-AUDIT-030`).
+pub const CLUSTER_NONCE_HEADER: &str = "x-nginora-cluster-nonce";
+
 /// Default bounded replay window (`±60` seconds) for `x-nginora-cluster-timestamp`.
 pub const CLUSTER_REPLAY_WINDOW_SECS: u64 = 60;
+
+/// Hard cap on entries retained inside [`ClusterReplayCache`].
+const MAX_CLUSTER_REPLAY_ENTRIES: usize = 8192;
+
+/// Bounded replay cache tracking seen cluster request nonces / signed digests within the replay
+/// window (`NGN-AUDIT-030`).
+#[derive(Debug, Default)]
+pub struct ClusterReplayCache {
+    seen: Mutex<HashMap<String, u64>>,
+}
+
+impl ClusterReplayCache {
+    /// Creates an empty [`ClusterReplayCache`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Checks and inserts `key` at `ts_secs`, rejecting duplicates seen within `window_secs`.
+    pub fn check_and_record(
+        &self,
+        key: String,
+        ts_secs: u64,
+        now_secs: u64,
+        window_secs: u64,
+    ) -> Result<(), AdminError> {
+        let Ok(mut guard) = self.seen.lock() else {
+            return Err(AdminError::internal("cluster replay cache lock poisoned"));
+        };
+        guard.retain(|_, seen_ts| now_secs.abs_diff(*seen_ts) <= window_secs);
+        if guard.contains_key(&key) {
+            return Err(AdminError::unauthorized(
+                "replayed cluster sync request rejected",
+            ));
+        }
+        if guard.len() >= MAX_CLUSTER_REPLAY_ENTRIES
+            && let Some(oldest_key) = guard
+                .iter()
+                .min_by_key(|(_, seen_ts)| **seen_ts)
+                .map(|(k, _)| k.clone())
+        {
+            guard.remove(&oldest_key);
+        }
+        guard.insert(key, ts_secs);
+        Ok(())
+    }
+}
 
 /// Maximum accepted response body (`1 MiB`) from a peer cluster node.
 const MAX_CLUSTER_RESPONSE_BYTES: usize = 1024 * 1024;
@@ -91,22 +143,44 @@ pub fn compute_cluster_signature(
     path: &str,
     body: &[u8],
 ) -> String {
-    let mac = compute_cluster_mac(secret, timestamp_secs, method, path, body);
+    let mac = compute_cluster_mac(secret, timestamp_secs, None, method, path, body);
+    encode_hex_32(&mac)
+}
+
+/// Computes the canonical cluster HMAC-SHA256 hex signature bound to an explicit request `nonce`
+/// (`"{timestamp_secs}\n{nonce}\n{METHOD}\n{path}\n{body_sha256_hex}"`).
+#[must_use]
+pub fn compute_cluster_signature_with_nonce(
+    secret: &SecretString,
+    timestamp_secs: u64,
+    nonce: &str,
+    method: &str,
+    path: &str,
+    body: &[u8],
+) -> String {
+    let mac = compute_cluster_mac(secret, timestamp_secs, Some(nonce), method, path, body);
     encode_hex_32(&mac)
 }
 
 fn compute_cluster_mac(
     secret: &SecretString,
     timestamp_secs: u64,
+    nonce: Option<&str>,
     method: &str,
     path: &str,
     body: &[u8],
 ) -> [u8; 32] {
     let body_hash_hex = sha256::digest_hex(body);
-    let canonical = format!(
-        "{timestamp_secs}\n{}\n{path}\n{body_hash_hex}",
-        method.to_ascii_uppercase()
-    );
+    let canonical = match nonce {
+        Some(n) => format!(
+            "{timestamp_secs}\n{n}\n{}\n{path}\n{body_hash_hex}",
+            method.to_ascii_uppercase()
+        ),
+        None => format!(
+            "{timestamp_secs}\n{}\n{path}\n{body_hash_hex}",
+            method.to_ascii_uppercase()
+        ),
+    };
     hmac_sha256(secret.expose().as_bytes(), canonical.as_bytes())
 }
 
@@ -124,6 +198,29 @@ pub fn verify_cluster_signature(
     now_secs: u64,
     max_skew_secs: u64,
 ) -> Result<u64, AdminError> {
+    verify_cluster_signature_with_cache(
+        secret,
+        headers,
+        method,
+        path,
+        body,
+        (now_secs, max_skew_secs),
+        None,
+    )
+}
+
+/// Verifies cluster HMAC authentication and records/rejects replays in `replay_cache`
+/// (`NGN-AUDIT-030`). `window` is `(now_secs, max_skew_secs)`.
+pub fn verify_cluster_signature_with_cache(
+    secret: Option<&SecretString>,
+    headers: &HeaderMap,
+    method: &str,
+    path: &str,
+    body: &[u8],
+    window: (u64, u64),
+    replay_cache: Option<&ClusterReplayCache>,
+) -> Result<u64, AdminError> {
+    let (now_secs, max_skew_secs) = window;
     let secret = secret.ok_or_else(|| {
         AdminError::unauthorized("cluster synchronization secret is not configured")
     })?;
@@ -148,6 +245,27 @@ pub fn verify_cluster_signature(
         ));
     }
 
+    let nonce = match headers.get(CLUSTER_NONCE_HEADER) {
+        Some(raw_val) => {
+            let s = raw_val
+                .to_str()
+                .map_err(|_| AdminError::unauthorized("invalid x-nginora-cluster-nonce header"))?
+                .trim();
+            if s.len() < 8
+                || s.len() > 128
+                || !s
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            {
+                return Err(AdminError::unauthorized(
+                    "malformed x-nginora-cluster-nonce header",
+                ));
+            }
+            Some(s)
+        }
+        None => None,
+    };
+
     let sig_raw = headers
         .get(CLUSTER_SIGNATURE_HEADER)
         .and_then(|v| v.to_str().ok())
@@ -155,7 +273,7 @@ pub fn verify_cluster_signature(
         .ok_or_else(|| AdminError::unauthorized("missing x-nginora-cluster-signature header"))?;
     let sig_hex = sig_raw.strip_prefix("sha256=").unwrap_or(sig_raw);
 
-    let expected_mac = compute_cluster_mac(secret, ts_secs, method, path, body);
+    let expected_mac = compute_cluster_mac(secret, ts_secs, nonce, method, path, body);
     let (candidate_mac, valid_hex) = decode_hex_32_constant_shape(sig_hex);
     let mac_matches = expected_mac.ct_eq(&candidate_mac) & Choice::from(u8::from(valid_hex));
 
@@ -163,6 +281,14 @@ pub fn verify_cluster_signature(
         return Err(AdminError::unauthorized(
             "invalid x-nginora-cluster-signature HMAC",
         ));
+    }
+
+    if let Some(cache) = replay_cache {
+        let replay_key = match nonce {
+            Some(n) => format!("nonce:{n}"),
+            None => format!("mac:{ts_secs}:{}", sig_hex.to_ascii_lowercase()),
+        };
+        cache.check_and_record(replay_key, ts_secs, now_secs, max_skew_secs)?;
     }
 
     Ok(ts_secs)
@@ -378,13 +504,15 @@ impl ClusterSyncClient {
         let endpoint = parse_peer_endpoint(peer_url)?;
         let req_path = join_base_path(&endpoint.base_path, "/v1/cluster/state");
         let ts = now_unix_secs();
-        let sig = compute_cluster_signature(secret, ts, "GET", &req_path, b"");
+        let nonce = generate_cluster_nonce();
+        let sig = compute_cluster_signature_with_nonce(secret, ts, &nonce, "GET", &req_path, b"");
 
         let (status, resp_body) = execute_peer_http(PeerHttpRequest {
             endpoint: &endpoint,
             method: Method::GET,
             path: &req_path,
             timestamp_secs: ts,
+            nonce: &nonce,
             signature_hex: &sig,
             body: Vec::new(),
             timeout: self.http_timeout,
@@ -414,6 +542,7 @@ impl ClusterSyncClient {
             ban_created_at: state_resp.ban_created_at.clone(),
             revoked_bans: state_resp.revoked_bans.clone(),
             acme_http01_tokens: state_resp.acme_http01_tokens.clone(),
+            revoked_acme_tokens: state_resp.revoked_acme_tokens.clone(),
         };
         let _ = self.coordinator.apply_cluster_sync(sync_req).await?;
         Ok(state_resp)
@@ -481,13 +610,16 @@ impl ClusterSyncClient {
 
         let req_path = join_base_path(&endpoint.base_path, "/v1/cluster/sync");
         let ts = now_unix_secs();
-        let sig = compute_cluster_signature(secret, ts, "POST", &req_path, body_bytes);
+        let nonce = generate_cluster_nonce();
+        let sig =
+            compute_cluster_signature_with_nonce(secret, ts, &nonce, "POST", &req_path, body_bytes);
 
         match execute_peer_http(PeerHttpRequest {
             endpoint: &endpoint,
             method: Method::POST,
             path: &req_path,
             timestamp_secs: ts,
+            nonce: &nonce,
             signature_hex: &sig,
             body: body_bytes.to_vec(),
             timeout: self.http_timeout,
@@ -524,16 +656,57 @@ impl ClusterSyncClient {
 }
 
 #[derive(Debug, Clone)]
-struct ParsedPeerEndpoint {
-    is_tls: bool,
-    host: String,
-    port: u16,
-    host_header: String,
-    base_path: String,
+pub(crate) struct ParsedPeerEndpoint {
+    pub is_tls: bool,
+    pub host: String,
+    pub port: u16,
+    pub host_header: String,
+    pub base_path: String,
+    pub is_explicit_loopback: bool,
 }
 
-fn parse_peer_endpoint(raw_url: &str) -> Result<ParsedPeerEndpoint, AdminError> {
+fn is_forbidden_cluster_ip(ip: IpAddr, allow_explicit_loopback: bool) -> bool {
+    let canonical = match ip {
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => IpAddr::V6(v6),
+        },
+    };
+    match canonical {
+        IpAddr::V4(v4) => {
+            if v4.is_loopback() {
+                return !allow_explicit_loopback;
+            }
+            v4.is_link_local() || v4.is_unspecified() || v4.is_multicast() || v4.is_broadcast()
+        }
+        IpAddr::V6(v6) => {
+            if v6.is_loopback() {
+                return !allow_explicit_loopback;
+            }
+            let first_seg = v6.segments().first().copied().unwrap_or(0);
+            let is_link_local = (first_seg & 0xffc0) == 0xfe80;
+            v6.is_unspecified() || v6.is_multicast() || is_link_local
+        }
+    }
+}
+
+/// Validates and parses a cluster peer URL (`NGN-AUDIT-056`):
+/// - Enforces `https://` for non-loopback peers (`http://` allowed ONLY for `localhost`/`127.0.0.1`/`[::1]`)
+/// - Rejects `?` query strings, `#` fragments, `@` userinfo, control/whitespace chars, port `0`
+/// - Rejects metadata/link-local/unspecified/multicast/broadcast IPs and `metadata*`/`.local` hostnames.
+pub(crate) fn parse_peer_endpoint(raw_url: &str) -> Result<ParsedPeerEndpoint, AdminError> {
     let trimmed = raw_url.trim().trim_end_matches('/');
+    if trimmed.is_empty()
+        || trimmed
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return Err(AdminError::bad_request(
+            "cluster peer URL must not be empty or contain whitespace/control characters",
+        ));
+    }
+
     let (is_tls, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
         (true, r)
     } else if let Some(r) = trimmed.strip_prefix("http://") {
@@ -543,6 +716,12 @@ fn parse_peer_endpoint(raw_url: &str) -> Result<ParsedPeerEndpoint, AdminError> 
             "invalid cluster peer URL '{raw_url}': expected http:// or https://"
         )));
     };
+
+    if rest.contains('?') || rest.contains('#') {
+        return Err(AdminError::bad_request(format!(
+            "cluster peer URL '{raw_url}' must not contain query `?` or fragment `#`"
+        )));
+    }
 
     let (authority, base_path) = match rest.find('/') {
         Some(idx) => (
@@ -576,6 +755,11 @@ fn parse_peer_endpoint(raw_url: &str) -> Result<ParsedPeerEndpoint, AdminError> 
         };
         (v6.to_owned(), port)
     } else if let Some((h, port_str)) = authority.rsplit_once(':') {
+        if h.contains(':') {
+            return Err(AdminError::bad_request(format!(
+                "IPv6 literal in cluster peer URL '{raw_url}' must use `[...]`"
+            )));
+        }
         let port = port_str.parse::<u16>().map_err(|_| {
             AdminError::bad_request(format!("invalid port in cluster peer URL '{raw_url}'"))
         })?;
@@ -584,18 +768,53 @@ fn parse_peer_endpoint(raw_url: &str) -> Result<ParsedPeerEndpoint, AdminError> 
         (authority.to_owned(), default_port)
     };
 
-    if host.is_empty() {
+    if port == 0 {
         return Err(AdminError::bad_request(format!(
-            "empty host in cluster peer URL '{raw_url}'"
+            "port 0 is forbidden in cluster peer URL '{raw_url}'"
+        )));
+    }
+
+    let lower_host = host.trim_end_matches('.').to_ascii_lowercase();
+    if lower_host.is_empty()
+        || lower_host == "metadata.google.internal"
+        || lower_host == "metadata"
+        || lower_host.ends_with(".local")
+        || lower_host.ends_with(".localhost")
+    {
+        return Err(AdminError::bad_request(format!(
+            "forbidden host in cluster peer URL '{raw_url}'"
+        )));
+    }
+
+    let is_explicit_loopback = lower_host == "localhost"
+        || lower_host.parse::<IpAddr>().is_ok_and(|ip| match ip {
+            IpAddr::V4(v4) => v4.is_loopback(),
+            IpAddr::V6(v6) => {
+                v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+            }
+        });
+
+    if !is_tls && !is_explicit_loopback {
+        return Err(AdminError::bad_request(format!(
+            "cluster peer URL '{raw_url}' must use `https://` for non-loopback hosts"
+        )));
+    }
+
+    if let Ok(ip) = lower_host.parse::<IpAddr>()
+        && is_forbidden_cluster_ip(ip, true)
+    {
+        return Err(AdminError::bad_request(format!(
+            "cluster peer IP '{ip}' is forbidden by SSRF policy"
         )));
     }
 
     Ok(ParsedPeerEndpoint {
         is_tls,
-        host,
+        host: lower_host,
         port,
         host_header: authority.to_owned(),
         base_path: base_path.trim_end_matches('/').to_owned(),
+        is_explicit_loopback,
     })
 }
 
@@ -628,10 +847,27 @@ struct PeerHttpRequest<'a> {
     method: Method,
     path: &'a str,
     timestamp_secs: u64,
+    nonce: &'a str,
     signature_hex: &'a str,
     body: Vec<u8>,
     timeout: Duration,
     allow_insecure_tls: bool,
+}
+
+fn generate_cluster_nonce() -> String {
+    let mut bytes = [0u8; 16];
+    let _ = getrandom::fill(&mut bytes);
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(32);
+    for &b in &bytes {
+        let hi = usize::from(b >> 4);
+        let lo = usize::from(b & 0x0f);
+        if let (Some(&c1), Some(&c2)) = (HEX.get(hi), HEX.get(lo)) {
+            out.push(char::from(c1));
+            out.push(char::from(c2));
+        }
+    }
+    out
 }
 
 async fn execute_peer_http(params: PeerHttpRequest<'_>) -> Result<(u16, Vec<u8>), AdminError> {
@@ -640,25 +876,57 @@ async fn execute_peer_http(params: PeerHttpRequest<'_>) -> Result<(u16, Vec<u8>)
         method,
         path,
         timestamp_secs,
+        nonce,
         signature_hex,
         body,
         timeout,
         allow_insecure_tls,
     } = params;
-    let connect_target = if endpoint.host.contains(':') {
-        format!("[{}]:{}", endpoint.host, endpoint.port)
+    let pinned_addr: SocketAddr = if let Ok(ip) = endpoint.host.parse::<IpAddr>() {
+        if is_forbidden_cluster_ip(ip, endpoint.is_explicit_loopback) {
+            return Err(AdminError::bad_request(format!(
+                "cluster peer IP '{ip}' is forbidden by SSRF policy"
+            )));
+        }
+        SocketAddr::new(ip, endpoint.port)
     } else {
-        format!("{}:{}", endpoint.host, endpoint.port)
+        let resolved: Vec<SocketAddr> =
+            tokio::net::lookup_host((endpoint.host.as_str(), endpoint.port))
+                .await
+                .map_err(|err| {
+                    AdminError::internal(format!(
+                        "cluster peer DNS resolution failed ({}): {err}",
+                        endpoint.host
+                    ))
+                })?
+                .collect();
+        let mut valid_addr: Option<SocketAddr> = None;
+        for addr in resolved {
+            if is_forbidden_cluster_ip(addr.ip(), endpoint.is_explicit_loopback) {
+                return Err(AdminError::bad_request(format!(
+                    "cluster peer host '{}' resolved to forbidden SSRF IP '{}'",
+                    endpoint.host,
+                    addr.ip()
+                )));
+            }
+            if valid_addr.is_none() {
+                valid_addr = Some(addr);
+            }
+        }
+        valid_addr.ok_or_else(|| {
+            AdminError::internal(format!(
+                "cluster peer host '{}' resolved to zero IP addresses",
+                endpoint.host
+            ))
+        })?
     };
 
-    let tcp = tokio::time::timeout(timeout, TcpStream::connect(&connect_target))
+    let tcp = tokio::time::timeout(timeout, TcpStream::connect(pinned_addr))
         .await
-        .map_err(|_| {
-            AdminError::internal(format!("cluster peer connect timeout: {connect_target}"))
-        })?
+        .map_err(|_| AdminError::internal(format!("cluster peer connect timeout: {pinned_addr}")))?
         .map_err(|err| {
             AdminError::internal(format!(
-                "cluster peer connect failed ({connect_target}): {err}"
+                "cluster peer connect failed ({pinned_addr}): {err}"
             ))
         })?;
 
@@ -667,6 +935,7 @@ async fn execute_peer_http(params: PeerHttpRequest<'_>) -> Result<(u16, Vec<u8>)
         .uri(path)
         .header(HOST, &endpoint.host_header)
         .header(CLUSTER_TIMESTAMP_HEADER, timestamp_secs.to_string())
+        .header(CLUSTER_NONCE_HEADER, nonce)
         .header(CLUSTER_SIGNATURE_HEADER, signature_hex)
         .header("x-nginora-admin", "cluster-sync");
 

@@ -282,14 +282,14 @@ impl Alpn01ChallengeMap {
     where
         I: IntoIterator<Item = &'a [u8]>,
     {
-        let has_acme_alpn = advertised_alpn_protocols
-            .into_iter()
-            .any(|proto| proto == ACME_TLS_ALPN_PROTOCOL);
-        if has_acme_alpn {
-            self.lookup_sni(sni_hostname)
-        } else {
-            None
+        // RFC 8737 §3: TLS-ALPN-01 challenge certificates must ONLY be served
+        // when the client exclusively negotiates `acme-tls/1` (no mixed HTTP ALPNs).
+        let mut iter = advertised_alpn_protocols.into_iter();
+        let first = iter.next()?;
+        if first != ACME_TLS_ALPN_PROTOCOL || iter.next().is_some() {
+            return None;
         }
+        self.lookup_sni(sni_hostname)
     }
 
     /// Returns the number of active TLS-ALPN-01 challenges.

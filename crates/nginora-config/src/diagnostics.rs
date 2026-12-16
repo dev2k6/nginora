@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use miette::{GraphicalReportHandler, GraphicalTheme, LabeledSpan, NamedSource, SourceCode};
 use nginora_ast::{
     ArgKind, ConfigFile, FileId, Lexer, MAX_FORMAT_DEPTH, ParseError, SourceSpan, Statement,
-    TokenKind, is_secret_kv_key, redact_url_userinfo,
+    TokenKind, is_secret_directive, is_secret_kv_key, redact_url_userinfo,
 };
 
 use crate::{Diagnostic, DiagnosticCode, Severity};
@@ -291,19 +291,6 @@ pub fn format_expanded_conf_redacted(
     out
 }
 
-#[must_use]
-fn is_all_args_secret_directive(name: &str) -> bool {
-    matches!(
-        name,
-        "ssl_certificate_key"
-            | "proxy_ssl_certificate_key"
-            | "bearer_token"
-            | "dns_token"
-            | "secret"
-            | "secret_file"
-    )
-}
-
 fn remap_offset_start(pos: usize, edits: &[RedactionEdit]) -> usize {
     let mut delta: isize = 0;
     for edit in edits {
@@ -382,7 +369,7 @@ fn redact_source_with_ast(src: &str, statements: &[Statement]) -> (String, Vec<R
     while let Some((stmts, depth)) = stack.pop() {
         for stmt in stmts {
             let name = stmt.name();
-            if is_all_args_secret_directive(name) {
+            if name != "rate_limit_backend" && is_secret_directive(name) {
                 for arg in &stmt.args {
                     replacements.push((arg.span.offset, arg.span.len, "\"[REDACTED]\"".to_owned()));
                 }
@@ -438,7 +425,7 @@ fn redact_source_lexical(file_id: FileId, src: &str) -> (String, Vec<RedactionEd
                         head_name = Some(value);
                         arg_idx = 0;
                     } else if let Some(ref dir) = head_name {
-                        if is_all_args_secret_directive(dir)
+                        if (dir != "rate_limit_backend" && is_secret_directive(dir))
                             || (dir == "rate_limit_backend" && arg_idx == 0)
                         {
                             replacements.push((
@@ -470,7 +457,7 @@ fn redact_source_lexical(file_id: FileId, src: &str) -> (String, Vec<RedactionEd
             Ok(None) => break,
             Err(ParseError::UnterminatedString { span }) => {
                 let is_secret_ctx = head_name.as_deref().is_some_and(|dir| {
-                    is_all_args_secret_directive(dir)
+                    (dir != "rate_limit_backend" && is_secret_directive(dir))
                         || (dir == "rate_limit_backend" && arg_idx == 0)
                 });
                 let tail = src.get(span.offset..).unwrap_or_default();

@@ -49,7 +49,7 @@ case "$1" in
 
         # On package upgrade, validate config and trigger Tier-2 zero-downtime upgrade
         # instead of hard-restarting the running daemon.
-        if [ -n "$2" ] && [ -f /run/nginora/nginora.pid ]; then
+        if [ -n "$2" ] && [ ! -L /run/nginora/nginora.pid ] && [ -f /run/nginora/nginora.pid ]; then
             if /usr/bin/nginora -t -q -c /etc/nginora/nginora.conf; then
                 /usr/bin/nginora -s upgrade -c /etc/nginora/nginora.conf || true
             else

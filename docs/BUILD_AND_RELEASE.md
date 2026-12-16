@@ -21,7 +21,7 @@ flowchart LR
 ## 2. Developer Toolchain & System Prerequisites
 
 ### 2.1 Required Toolchain
-- **Rust MSRV**: `1.85+` (Edition `2024`) via `rustup` (`rust-toolchain.toml` pins the exact stable channel).
+- **Rust MSRV**: `1.88+` (Edition `2024`) via `rustup` (`rust-toolchain.toml` pins the exact stable channel).
 - **Components**: `rustfmt`, `clippy`.
 - **Linux Build Dependencies** (Debian/Ubuntu):
   ```bash

@@ -1,0 +1,202 @@
+@import "tailwindcss" source(none);
+@source "../index.html";
+@source "./";
+
+@theme {
+  --font-sans: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  --font-serif: "Instrument Serif", "Iowan Old Style", Palatino, Georgia, serif;
+  --color-ink: #07070a;
+  --color-panel: #0d0d13;
+  --color-panel-2: #111119;
+  --color-line: rgba(255, 255, 255, 0.08);
+  --color-fg: #f4f3fa;
+  --color-muted: #8e8aa8;
+  --color-dim: #8b87a8;
+  --color-violet: #7c6cff;
+  --color-violet-soft: #9d8fff;
+  --color-violet-pale: #c4bcff;
+}
+
+html,
+body {
+  margin: 0;
+  background: var(--color-ink);
+  color: var(--color-fg);
+  color-scheme: dark;
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+  scroll-behavior: smooth;
+  overflow-x: clip;
+}
+
+.no-scrollbar {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+::selection {
+  background: rgba(124, 108, 255, 0.35);
+}
+
+/* Violet horizon glow shared with the nginora.com landing page */
+.horizon {
+  position: absolute;
+  left: 50%;
+  top: -1480px;
+  width: 2400px;
+  height: 1600px;
+  transform: translateX(-50%);
+  border-radius: 50%;
+  background: radial-gradient(
+    ellipse 55% 100% at 50% 100%,
+    rgba(124, 108, 255, 0.22) 0%,
+    rgba(110, 90, 255, 0.08) 45%,
+    transparent 75%
+  );
+  border-bottom: 1px solid rgba(255, 214, 160, 0.45);
+  pointer-events: none;
+}
+
+.horizon-modal {
+  top: -1540px;
+}
+
+@keyframes dm-pop {
+  from {
+    opacity: 0;
+    transform: scaleY(0.3);
+  }
+  to {
+    opacity: 1;
+    transform: scaleY(1);
+  }
+}
+
+.dm-cell {
+  transform-box: fill-box;
+  transform-origin: 50% 100%;
+  animation: dm-pop 0.45s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+@keyframes fade-up {
+  from {
+    opacity: 0;
+    transform: translateY(10px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.fade-up {
+  animation: fade-up 0.6s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .dm-cell,
+  .fade-up {
+    animation: none;
+  }
+}
+
+/* Responsive table -> structured cards on mobile (<640px) and tablet portrait (640px-1023px) */
+@media (max-width: 1023px) {
+  .rtable thead {
+    display: none;
+  }
+
+  .rtable,
+  .rtable tbody {
+    display: block;
+    width: 100%;
+  }
+
+  .rtable tbody {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 10px;
+    padding: 12px;
+  }
+
+  .rtable tr {
+    display: block;
+    border: 1px solid var(--color-line);
+    border-radius: 12px;
+    background: rgba(255, 255, 255, 0.018);
+    padding: 4px 14px;
+  }
+
+  .rtable tr[data-empty="true"] {
+    grid-column: 1 / -1;
+    border: 0;
+    background: transparent;
+    padding: 0;
+  }
+
+  .rtable td {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+    padding: 9px 0;
+    text-align: right;
+    overflow-wrap: anywhere;
+  }
+
+  .rtable td:first-child {
+    padding-top: 11px;
+    padding-bottom: 11px;
+    border-bottom-color: rgba(255, 255, 255, 0.09);
+  }
+
+  .rtable td:last-child {
+    border-bottom: 0;
+    padding-bottom: 11px;
+  }
+
+  .rtable td[data-empty-cell="true"] {
+    display: block;
+    border-bottom: 0;
+    padding: 28px 12px;
+    text-align: center;
+  }
+
+  .rtable td[data-label]::before {
+    content: attr(data-label);
+    flex-shrink: 0;
+    font-family: var(--font-sans);
+    font-size: 11px;
+    font-weight: 400;
+    color: var(--color-dim);
+    text-align: left;
+  }
+
+  .rtable td[data-label=""]::before,
+  .rtable td[data-empty-cell="true"]::before {
+    display: none;
+  }
+
+  .rtable td[data-actions="true"] {
+    justify-content: flex-end;
+    padding-top: 10px;
+  }
+
+  .rtable td[data-actions="true"][data-label]:not([data-label=""]) {
+    justify-content: space-between;
+    flex-wrap: wrap;
+  }
+}
+
+@media (min-width: 640px) and (max-width: 1023px) {
+  .rtable tbody {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+    padding: 14px;
+  }
+}

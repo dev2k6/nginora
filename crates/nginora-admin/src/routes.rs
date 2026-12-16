@@ -19,10 +19,10 @@ use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use tokio::sync::Semaphore;
 
-use crate::auth::{ActorIdentity, ConnectionPeer, Role, parse_if_match_epoch};
+use crate::auth::{ActorIdentity, ConnectionPeer, Role, parse_if_match_epoch, peer_rate_limit_key};
 use crate::cluster::{
     CLUSTER_REPLAY_WINDOW_SECS, CLUSTER_SIGNATURE_HEADER, CLUSTER_TIMESTAMP_HEADER,
-    verify_cluster_signature,
+    verify_cluster_signature_with_cache,
 };
 use crate::coordinator::ControlPlaneCoordinator;
 use crate::dashboard::{DASHBOARD_APP_JS, DASHBOARD_HTML};
@@ -35,6 +35,7 @@ use crate::models::{
     RouteExplainRequest, ServerAddrQuery, StatsResponse, UpstreamListResponse, WafBansListResponse,
 };
 use crate::render::render_config_as_conf;
+use crate::server::AdminBindTarget;
 
 /// Default maximum request body size (`64 KiB`) for JSON control/overlay endpoints (`NGN-SEC-039`).
 pub const CONTROL_JSON_BODY_LIMIT: usize = 64 * 1024;
@@ -162,37 +163,63 @@ fn check_csrf_and_host_policy(
 ) -> Result<(), AdminError> {
     let headers = req.headers();
 
-    // 1. Reject cross-site Fetch Metadata requests (`Sec-Fetch-Site: cross-site`).
-    if let Some(sfs) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok())
-        && sfs.trim().eq_ignore_ascii_case("cross-site")
-    {
-        return Err(AdminError::forbidden(
-            "NGN-E0403",
-            "cross-site browser requests are forbidden on Admin API",
-        ));
+    // 1. Reject cross-site Fetch Metadata requests across all `Sec-Fetch-Site` headers,
+    //    except clean top-level browser `GET /dashboard` (or `/dashboard/`) document navigation.
+    let allow_cross_site_dashboard_nav = is_top_level_dashboard_navigation(req);
+    for val in headers.get_all("sec-fetch-site") {
+        let Ok(sfs) = val.to_str() else {
+            return Err(AdminError::forbidden(
+                "NGN-E0403",
+                "malformed Sec-Fetch-Site header rejected on Admin API",
+            ));
+        };
+        if sfs.trim().eq_ignore_ascii_case("cross-site") && !allow_cross_site_dashboard_nav {
+            return Err(AdminError::forbidden(
+                "NGN-E0403",
+                "cross-site browser requests are forbidden on Admin API",
+            ));
+        }
     }
 
-    // 2. Reject cross-origin browser `Origin` headers (Admin API is a non-CORS Control Plane;
-    //    permit strictly same-origin requests originating from the embedded `/dashboard` UI).
-    if let Some(raw_origin) = headers.get(ORIGIN).and_then(|v| v.to_str().ok())
-        && !is_same_origin_request(
-            raw_origin,
-            headers.get(HOST).and_then(|v| v.to_str().ok()),
-            coord.admin_config().ssl,
-        )
-    {
-        return Err(AdminError::forbidden(
-            "NGN-E0403",
-            "browser Origin header rejected by Admin API CSRF protection",
-        ));
+    // Extract single `Host` header (reject ambiguous multi-Host requests).
+    let mut host_iter = headers.get_all(HOST).iter();
+    let single_host = match (host_iter.next(), host_iter.next()) {
+        (_, Some(_)) => {
+            return Err(AdminError::forbidden(
+                "NGN-E0403",
+                "multiple Host headers rejected on Admin API",
+            ));
+        }
+        (Some(v), None) => Some(v.to_str().map_err(|_| {
+            AdminError::forbidden("NGN-E0403", "non-ASCII Host header rejected on Admin API")
+        })?),
+        (None, None) => None,
+    };
+
+    let admin_cfg = coord.admin_config();
+
+    // 2. Reject cross-origin browser `Origin` headers across all occurrences.
+    for val in headers.get_all(ORIGIN) {
+        let Ok(raw_origin) = val.to_str() else {
+            return Err(AdminError::forbidden(
+                "NGN-E0403",
+                "malformed Origin header rejected by Admin API CSRF protection",
+            ));
+        };
+        if !is_same_origin_request(raw_origin, single_host, admin_cfg.ssl) {
+            return Err(AdminError::forbidden(
+                "NGN-E0403",
+                "browser Origin header rejected by Admin API CSRF protection",
+            ));
+        }
     }
 
     let peer = req.extensions().get::<ConnectionPeer>();
 
     // 3. DNS-rebinding protection on loopback TCP listeners: verify `Host` is a loopback authority.
-    let is_loopback_listener = is_loopback_admin_listen(&coord.admin_config().listen);
+    let is_loopback_listener = is_loopback_admin_listen(&admin_cfg.listen);
     if matches!(peer, Some(ConnectionPeer::Tcp { .. })) && is_loopback_listener {
-        match headers.get(HOST).and_then(|v| v.to_str().ok()) {
+        match single_host {
             Some(raw_host) if is_trusted_loopback_host_header(raw_host) => {}
             Some(raw_host) => {
                 return Err(AdminError::forbidden(
@@ -207,7 +234,7 @@ fn check_csrf_and_host_policy(
                 ));
             }
         }
-    } else if let Some(raw_host) = headers.get(HOST).and_then(|v| v.to_str().ok())
+    } else if let Some(raw_host) = single_host
         && is_loopback_listener
         && !is_trusted_loopback_host_header(raw_host)
     {
@@ -263,6 +290,41 @@ fn check_csrf_and_host_policy(
     Ok(())
 }
 
+fn is_top_level_dashboard_navigation(req: &Request) -> bool {
+    if *req.method() != Method::GET {
+        return false;
+    }
+    let path = req.uri().path();
+    if path != "/dashboard" && path != "/dashboard/" {
+        return false;
+    }
+    let headers = req.headers();
+    if headers.get_all("sec-fetch-site").iter().count() != 1 {
+        return false;
+    }
+    let mut mode_iter = headers.get_all("sec-fetch-mode").iter();
+    let Some(mode_val) = mode_iter.next() else {
+        return false;
+    };
+    if mode_iter.next().is_some() {
+        return false;
+    }
+    let Ok(mode_str) = mode_val.to_str() else {
+        return false;
+    };
+    if !mode_str.trim().eq_ignore_ascii_case("navigate") {
+        return false;
+    }
+    let mut dest_iter = headers.get_all("sec-fetch-dest").iter();
+    match (dest_iter.next(), dest_iter.next()) {
+        (_, Some(_)) => false,
+        (Some(dest_val), None) => dest_val
+            .to_str()
+            .is_ok_and(|s| s.trim().eq_ignore_ascii_case("document")),
+        (None, None) => true,
+    }
+}
+
 fn is_same_origin_request(raw_origin: &str, host_header: Option<&str>, ssl: bool) -> bool {
     let Some(host) = host_header.map(str::trim).filter(|h| !h.is_empty()) else {
         return false;
@@ -283,14 +345,10 @@ fn is_same_origin_request(raw_origin: &str, host_header: Option<&str>, ssl: bool
 }
 
 fn is_loopback_admin_listen(listen: &str) -> bool {
-    let trimmed = listen.trim();
-    if trimmed.starts_with("unix:") {
-        return false;
-    }
-    trimmed.starts_with("127.")
-        || trimmed.starts_with("[::1]")
-        || trimmed.starts_with("localhost:")
-        || trimmed == "localhost"
+    matches!(
+        AdminBindTarget::from_config(listen, None, true),
+        Ok(AdminBindTarget::Tcp { addr, .. }) if addr.ip().is_loopback()
+    )
 }
 
 fn is_trusted_loopback_host_header(raw_host: &str) -> bool {
@@ -321,7 +379,10 @@ fn is_trusted_loopback_host_header(raw_host: &str) -> bool {
         }
         None => trimmed,
     };
-    host_only.eq_ignore_ascii_case("localhost") || host_only == "127.0.0.1"
+    host_only.eq_ignore_ascii_case("localhost")
+        || host_only
+            .parse::<std::net::Ipv4Addr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }
 
 fn auth_check(
@@ -330,9 +391,28 @@ fn auth_check(
     headers: &HeaderMap,
     required: Role,
 ) -> Result<ActorIdentity, AdminError> {
-    coord
+    let rate_key = peer_rate_limit_key(peer);
+    if let Some(ref key) = rate_key {
+        coord.auth_limiter().check_allowed(key)?;
+    }
+    match coord
         .auth()
         .authenticate_and_authorize(peer, headers, required)
+    {
+        Ok(actor) => {
+            if let Some(ref key) = rate_key {
+                coord.auth_limiter().record_success(key);
+            }
+            Ok(actor)
+        }
+        Err(err @ AdminError::Unauthorized { .. }) => {
+            if let Some(ref key) = rate_key {
+                coord.auth_limiter().record_failure(key);
+            }
+            Err(err)
+        }
+        Err(err) => Err(err),
+    }
 }
 
 fn is_json_content_type(headers: &HeaderMap) -> bool {
@@ -1060,24 +1140,43 @@ async fn get_dashboard_js() -> Response {
 async fn post_cluster_sync(
     State(state): State<RouterState>,
     OriginalUri(uri): OriginalUri,
+    peer: Option<Extension<ConnectionPeer>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Json<ClusterSyncResponse>, AdminError> {
+    let rate_key = peer_rate_limit_key(peer.as_ref().map(|e| &e.0));
+    if let Some(ref key) = rate_key {
+        state.coord.auth_limiter().check_allowed(key)?;
+    }
+
     let snap = state.coord.current_snapshot();
     let cluster_secret = snap.config.cluster.as_ref().and_then(|c| c.secret.as_ref());
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
 
-    let _ts = verify_cluster_signature(
+    match verify_cluster_signature_with_cache(
         cluster_secret,
         &headers,
         "POST",
         uri.path(),
         &body,
-        now,
-        CLUSTER_REPLAY_WINDOW_SECS,
-    )?;
+        (now, CLUSTER_REPLAY_WINDOW_SECS),
+        Some(state.coord.cluster_replay_cache()),
+    ) {
+        Ok(_ts) => {
+            if let Some(ref key) = rate_key {
+                state.coord.auth_limiter().record_success(key);
+            }
+        }
+        Err(err @ AdminError::Unauthorized { .. }) => {
+            if let Some(ref key) = rate_key {
+                state.coord.auth_limiter().record_failure(key);
+            }
+            return Err(err);
+        }
+        Err(err) => return Err(err),
+    }
 
     let payload: ClusterSyncRequest = serde_json::from_slice(&body)
         .map_err(|err| AdminError::bad_request(format!("invalid cluster sync JSON body: {err}")))?;
@@ -1094,20 +1193,38 @@ async fn get_cluster_state(
     if headers.contains_key(CLUSTER_SIGNATURE_HEADER)
         || headers.contains_key(CLUSTER_TIMESTAMP_HEADER)
     {
+        let rate_key = peer_rate_limit_key(peer.as_ref().map(|e| &e.0));
+        if let Some(ref key) = rate_key {
+            state.coord.auth_limiter().check_allowed(key)?;
+        }
+
         let snap = state.coord.current_snapshot();
         let cluster_secret = snap.config.cluster.as_ref().and_then(|c| c.secret.as_ref());
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
-        let _ts = verify_cluster_signature(
+        match verify_cluster_signature_with_cache(
             cluster_secret,
             &headers,
             "GET",
             uri.path(),
             b"",
-            now,
-            CLUSTER_REPLAY_WINDOW_SECS,
-        )?;
+            (now, CLUSTER_REPLAY_WINDOW_SECS),
+            Some(state.coord.cluster_replay_cache()),
+        ) {
+            Ok(_ts) => {
+                if let Some(ref key) = rate_key {
+                    state.coord.auth_limiter().record_success(key);
+                }
+            }
+            Err(err @ AdminError::Unauthorized { .. }) => {
+                if let Some(ref key) = rate_key {
+                    state.coord.auth_limiter().record_failure(key);
+                }
+                return Err(err);
+            }
+            Err(err) => return Err(err),
+        }
     } else {
         let _actor = auth_check(
             &state.coord,

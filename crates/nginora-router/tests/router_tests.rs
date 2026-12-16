@@ -12,8 +12,8 @@ use nginora_router::{
     ProxyPassRewriter, ProxyScheme, RequestVarContext, ResolvedHeaderValue, RewriteOutcome,
     RouterError, ServerId, TemplateString, UriNormalizeError, VarEngine, VarId, VarRef, VarTables,
     VirtualHostEntry, VirtualHostRouter, compile_header_templates, is_valid_host, normalize_host,
-    normalize_path, normalize_request_uri, resolve_inherited_headers, sanitize_redirect_location,
-    validate_and_normalize_host,
+    normalize_path, normalize_request_uri, normalize_rewritten_path, resolve_inherited_headers,
+    sanitize_redirect_location, validate_and_normalize_host,
 };
 use proptest::prelude::*;
 
@@ -2023,4 +2023,248 @@ proptest! {
         prop_assert_eq!(eng.get(&format!("$sent_http_{key}")), val.clone());
         prop_assert_eq!(eng.get(&format!("$upstream_http_{key}")), val);
     }
+}
+
+#[test]
+fn audit_041_proxy_pass_rejects_malformed_authority_and_allows_unix_for_proxy_ssrf() -> TestResult {
+    let dyn_pp = ProxyPassRewriter::compile("http://$arg_up", LocationModifier::Prefix, "/")?;
+    let tables = VarTables::default();
+    for bad_up in [
+        "",
+        "user@evil.com",
+        "evil.com/smuggled",
+        "evil.com?q=1",
+        "evil.com#frag",
+        "evil.com\\bad",
+        "evil.com\r\nX-Inject: 1",
+        "evil.com:8080 ",
+        "unix:",
+        "unix:/tmp/bad\\sock",
+        "unix:/tmp/bad?sock",
+    ] {
+        let args = format!("up={bad_up}");
+        let ctx = RequestVarContext {
+            uri: "/api",
+            args: &args,
+            ..RequestVarContext::default()
+        };
+        let mut bag = LazyVarBag::new();
+        let mut eng = VarEngine::new(&tables, &ctx, &mut bag);
+        assert!(
+            matches!(
+                ProxyPassRewriter::rewrite(&dyn_pp, "/api", &mut eng, false),
+                Err(RouterError::InvalidProxyPass { .. })
+            ),
+            "expected dynamic upstream authority '{bad_up}' to be rejected"
+        );
+    }
+
+    // Dynamic `unix:<non-empty-path>` returns `Ok(ResolvedProxyPass)` with `is_dynamic_host = true`
+    // so `nginora-proxy`'s `upstream_peer` SSRF guard rejects it with `502 Bad Gateway`.
+    let dyn_uds_ctx = RequestVarContext {
+        uri: "/api",
+        args: "up=unix:/tmp/nginora-admin.sock",
+        ..RequestVarContext::default()
+    };
+    let mut dyn_uds_bag = LazyVarBag::new();
+    let mut dyn_uds_eng = VarEngine::new(&tables, &dyn_uds_ctx, &mut dyn_uds_bag);
+    let dyn_uds_res = ProxyPassRewriter::rewrite(&dyn_pp, "/api", &mut dyn_uds_eng, false)?;
+    assert_eq!(dyn_uds_res.authority, "unix:/tmp/nginora-admin.sock");
+    assert!(dyn_uds_res.is_dynamic_host);
+
+    let ok_ctx = RequestVarContext {
+        uri: "/api",
+        args: "up=198.51.100.5:8080",
+        ..RequestVarContext::default()
+    };
+    let mut ok_bag = LazyVarBag::new();
+    let mut ok_eng = VarEngine::new(&tables, &ok_ctx, &mut ok_bag);
+    let resolved = ProxyPassRewriter::rewrite(&dyn_pp, "/api", &mut ok_eng, false)?;
+    assert_eq!(resolved.authority, "198.51.100.5:8080");
+    assert!(resolved.is_dynamic_host);
+
+    // Static UDS `proxy_pass` remains supported when `!is_dynamic_host`.
+    let static_uds = ProxyPassRewriter::compile(
+        "http://unix:/tmp/app.sock:/api/",
+        LocationModifier::Prefix,
+        "/",
+    )?;
+    let mut uds_bag = LazyVarBag::new();
+    let mut uds_eng = VarEngine::new(&tables, &ok_ctx, &mut uds_bag);
+    let uds_res = ProxyPassRewriter::rewrite(&static_uds, "/api/v1", &mut uds_eng, false)?;
+    assert_eq!(uds_res.authority, "unix:/tmp/app.sock");
+    assert!(!uds_res.is_dynamic_host);
+    Ok(())
+}
+
+#[test]
+fn audit_043_post_rewrite_normalization_avoids_double_decode_of_percent_sequences() -> TestResult {
+    // 1. Direct `normalize_rewritten_path` preserves `%2e`/`%2f` while rejecting NUL and resolving
+    //    literal `/./` & `/../` dot-segments.
+    assert_eq!(
+        normalize_rewritten_path("/prefix/%2e%2e/etc/passwd", true)?,
+        "/prefix/%2e%2e/etc/passwd"
+    );
+    assert_eq!(
+        normalize_rewritten_path("/prefix/sub/../ok", true)?,
+        "/prefix/ok"
+    );
+    assert_eq!(
+        normalize_rewritten_path("/bad%00path", true),
+        Err(UriNormalizeError::EmbeddedNul)
+    );
+    assert_eq!(
+        normalize_rewritten_path("/bad\0path", true),
+        Err(UriNormalizeError::EmbeddedNul)
+    );
+    assert_eq!(
+        normalize_rewritten_path("/a/../../b", true),
+        Err(UriNormalizeError::PathTraversal)
+    );
+
+    // 2. Client double-encoded `%252e%252e` decoded once on ingress to `%2e%2e` must NOT traverse
+    //    out of `/prefix/` when rewritten via `rewrite ^/(.*)$ /prefix/$1 break;`.
+    let norm = normalize_request_uri("/%252e%252e/secret", true)?;
+    assert_eq!(norm.uri, "/%2e%2e/secret");
+
+    let tables = VarTables::default();
+    let ctx = RequestVarContext {
+        uri: &norm.uri,
+        ..RequestVarContext::default()
+    };
+    let mut bag = LazyVarBag::new();
+    let mut eng = VarEngine::new(&tables, &ctx, &mut bag);
+
+    let rule = CompiledRewriteRule::compile(&RewriteRule {
+        pattern: "^/(.*)$".to_owned(),
+        replacement: "/prefix/$1".to_owned(),
+        flag: RewriteFlag::Break,
+    })?;
+    let outcome = rule.evaluate(&mut eng);
+    assert_eq!(
+        outcome,
+        Some(RewriteOutcome::Break {
+            new_uri: "/prefix/%2e%2e/secret".to_owned(),
+        })
+    );
+    Ok(())
+}
+
+#[test]
+fn audit_064_router_regex_bounds_set_cookie_inherit_and_escaped_map_keys() -> TestResult {
+    // 1. Bounded single regex & aggregate RegexSet in LocationRouter / VirtualHostRouter / VarTables.
+    let huge_pat = "[a-z0-9_-]{1000}{200}".to_owned();
+    assert!(
+        LocationRouter::compile(&[LocationConfig {
+            modifier: LocationModifier::RegexCaseSensitive,
+            pattern: huge_pat.clone(),
+            ..LocationConfig::default()
+        }])
+        .is_err()
+    );
+
+    let mut locs = Vec::new();
+    for idx in 0..80 {
+        locs.push(LocationConfig {
+            modifier: LocationModifier::RegexCaseSensitive,
+            pattern: format!("^/p{idx}/[a-z0-9_]{{200}}{{10}}"),
+            ..LocationConfig::default()
+        });
+    }
+    assert!(LocationRouter::compile(&locs).is_err());
+
+    let vhost_names = vec![format!("~{huge_pat}")];
+    assert!(
+        VirtualHostRouter::compile(&[VirtualHostEntry {
+            server_id: ServerId(0),
+            server_names: &vhost_names,
+            default_server: true,
+        }])
+        .is_err()
+    );
+
+    assert!(
+        VarTables::compile(
+            &[MapConfig {
+                source: "$uri".to_owned(),
+                target: "mapped".to_owned(),
+                default_value: None,
+                hostnames: false,
+                entries: vec![(format!("~{huge_pat}"), "hit".to_owned())],
+            }],
+            &[],
+            &[],
+        )
+        .is_err()
+    );
+
+    // 2. Escaped `\~` map keys match literally rather than compiling as regexes.
+    let escaped_tables = VarTables::compile(
+        &[MapConfig {
+            source: "$uri".to_owned(),
+            target: "lit_out".to_owned(),
+            default_value: Some("miss".to_owned()),
+            hostnames: false,
+            entries: vec![(r"\~[unclosed".to_owned(), "escaped_hit".to_owned())],
+        }],
+        &[],
+        &[],
+    )?;
+    let ctx = RequestVarContext {
+        uri: "~[unclosed",
+        ..RequestVarContext::default()
+    };
+    let mut bag = LazyVarBag::new();
+    let mut eng = VarEngine::new(&escaped_tables, &ctx, &mut bag);
+    assert_eq!(eng.get("$lit_out"), "escaped_hit");
+
+    // 3. `resolve_inherited_headers` with `inherit = true` preserves multiple `Set-Cookie` headers.
+    let parent = vec![
+        HeaderDirective {
+            name: "Set-Cookie".to_owned(),
+            value: "p=1; Path=/".to_owned(),
+            always: true,
+            inherit: false,
+        },
+        HeaderDirective {
+            name: "X-Frame-Options".to_owned(),
+            value: "DENY".to_owned(),
+            always: false,
+            inherit: false,
+        },
+    ];
+    let child = vec![
+        HeaderDirective {
+            name: "Set-Cookie".to_owned(),
+            value: "c1=2; Path=/".to_owned(),
+            always: true,
+            inherit: true,
+        },
+        HeaderDirective {
+            name: "Set-Cookie".to_owned(),
+            value: "c2=3; Path=/".to_owned(),
+            always: true,
+            inherit: true,
+        },
+        HeaderDirective {
+            name: "X-Frame-Options".to_owned(),
+            value: "SAMEORIGIN".to_owned(),
+            always: false,
+            inherit: true,
+        },
+    ];
+    let merged = resolve_inherited_headers(&parent, &child);
+    let cookies: Vec<&str> = merged
+        .iter()
+        .filter(|h| h.name.eq_ignore_ascii_case("set-cookie"))
+        .map(|h| h.value.as_str())
+        .collect();
+    assert_eq!(cookies, vec!["p=1; Path=/", "c1=2; Path=/", "c2=3; Path=/"]);
+    let xfo: Vec<&str> = merged
+        .iter()
+        .filter(|h| h.name.eq_ignore_ascii_case("x-frame-options"))
+        .map(|h| h.value.as_str())
+        .collect();
+    assert_eq!(xfo, vec!["SAMEORIGIN"]);
+    Ok(())
 }

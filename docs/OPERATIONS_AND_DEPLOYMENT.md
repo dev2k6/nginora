@@ -68,7 +68,7 @@ Use the hardened unit file at [examples/deploy/nginora.service](../examples/depl
 Builds multi-arch (`linux/amd64`, `linux/arm64`) with `--features openssl-vendored` (statically linking OpenSSL so the runtime binary has zero external `libssl.so.3` dependency inside `distroless/cc-debian12:nonroot`; alternatively use `--features tls-rustls`):
 ```dockerfile
 # Stage 1: Build (statically vendored OpenSSL for distroless compatibility)
-FROM rust:1.85-bookworm AS builder
+FROM rust:1.88-bookworm AS builder
 WORKDIR /src
 RUN apt-get update && apt-get install -y --no-install-recommends \
     pkg-config perl cmake clang \

@@ -5,7 +5,11 @@
 //! (`NGN-SEC-050`).
 
 use std::fmt;
+use std::fs::File;
+use std::io::Read;
 use std::net::IpAddr;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
@@ -38,6 +42,12 @@ const REPLAY_BUCKETS_PER_SHARD: usize = 128;
 
 /// Maximum bounded spin attempts when acquiring a single `ReplayBucket` atomic guard (`NGN-SEC-050`).
 const REPLAY_BUCKET_SPIN_LIMIT: u16 = 4_096;
+
+/// Maximum `js_challenge secret_file` size (`64 KiB`).
+const MAX_CHALLENGE_SECRET_FILE_BYTES: usize = 64 * 1024;
+
+/// Minimum required length (`16` bytes / 128 bits) for HMAC secrets loaded from `secret_file`.
+const MIN_CHALLENGE_SECRET_LEN: usize = 16;
 
 // ============================================================================
 // Bounded Sharded Set-Associative Nonce Anti-Replay Cache
@@ -362,14 +372,35 @@ impl JsChallengeEngine {
                     "js_challenge secret_file must be a regular non-symlink file".to_owned(),
                 ));
             }
-            let raw = std::fs::read_to_string(secret_path).map_err(|e| {
+            #[cfg(unix)]
+            if (meta.permissions().mode() & 0o077) != 0 {
+                return Err(WafError::InvalidSecret(
+                    "js_challenge secret_file has overly permissive permissions (group/other bits must be 0, e.g. 0600)".to_owned(),
+                ));
+            }
+            if meta.len() > MAX_CHALLENGE_SECRET_FILE_BYTES as u64 {
+                return Err(WafError::InvalidSecret(format!(
+                    "js_challenge secret_file exceeds maximum size of {MAX_CHALLENGE_SECRET_FILE_BYTES} bytes"
+                )));
+            }
+            let file = File::open(secret_path).map_err(|e| {
+                WafError::InvalidSecret(format!("failed opening js_challenge secret_file: {e}"))
+            })?;
+            let mut raw = String::new();
+            let read_cap = (MAX_CHALLENGE_SECRET_FILE_BYTES as u64).saturating_add(1);
+            file.take(read_cap).read_to_string(&mut raw).map_err(|e| {
                 WafError::InvalidSecret(format!("failed reading js_challenge secret_file: {e}"))
             })?;
+            if raw.len() > MAX_CHALLENGE_SECRET_FILE_BYTES {
+                return Err(WafError::InvalidSecret(format!(
+                    "js_challenge secret_file exceeds maximum size of {MAX_CHALLENGE_SECRET_FILE_BYTES} bytes"
+                )));
+            }
             let trimmed = raw.trim();
-            if trimmed.is_empty() {
-                return Err(WafError::InvalidSecret(
-                    "js_challenge secret_file is empty".to_owned(),
-                ));
+            if trimmed.len() < MIN_CHALLENGE_SECRET_LEN {
+                return Err(WafError::InvalidSecret(format!(
+                    "js_challenge secret_file must contain at least {MIN_CHALLENGE_SECRET_LEN} bytes"
+                )));
             }
             SecretString::new(trimmed.to_owned())
         } else if let Some(shared_fallback) = fallback_secret {

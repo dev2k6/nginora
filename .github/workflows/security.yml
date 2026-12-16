@@ -132,19 +132,28 @@ jobs:
         uses: taiki-e/install-action@cargo-fuzz
 
       - name: Replay deterministic seed corpus and unit invariants (locked)
+        env:
+          FUZZ_TARGET: ${{ matrix.target }}
         run: |
-          cargo clippy --manifest-path fuzz/Cargo.toml --locked --bin "${{ matrix.target }}" --all-targets -- -D warnings
-          cargo test --manifest-path fuzz/Cargo.toml --locked --bin "${{ matrix.target }}"
-          if [ -d "fuzz/corpus/${{ matrix.target }}" ]; then
-            cargo run --manifest-path fuzz/Cargo.toml --locked --bin "${{ matrix.target }}" -- "fuzz/corpus/${{ matrix.target }}"
+          cargo clippy --manifest-path fuzz/Cargo.toml --locked --bin "${FUZZ_TARGET}" --all-targets -- -D warnings
+          cargo test --manifest-path fuzz/Cargo.toml --locked --bin "${FUZZ_TARGET}"
+          if [ -d "fuzz/corpus/${FUZZ_TARGET}" ]; then
+            cargo run --manifest-path fuzz/Cargo.toml --locked --bin "${FUZZ_TARGET}" -- "fuzz/corpus/${FUZZ_TARGET}"
           fi
 
       - name: Compute fuzzing time budget
         id: budget
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_FUZZ_SECONDS: ${{ inputs.fuzz_seconds }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ -n "${{ inputs.fuzz_seconds }}" ]; then
-            SECONDS_BUDGET="${{ inputs.fuzz_seconds }}"
-          elif [ "${{ github.event_name }}" = "schedule" ]; then
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ] && [ -n "${INPUT_FUZZ_SECONDS}" ]; then
+            if ! [[ "${INPUT_FUZZ_SECONDS}" =~ ^[0-9]+$ ]]; then
+              echo "::error::fuzz_seconds must be a non-negative integer, got: ${INPUT_FUZZ_SECONDS}"
+              exit 1
+            fi
+            SECONDS_BUDGET="${INPUT_FUZZ_SECONDS}"
+          elif [ "${EVENT_NAME}" = "schedule" ]; then
             SECONDS_BUDGET="900"
           else
             SECONDS_BUDGET="60"
@@ -152,22 +161,25 @@ jobs:
           echo "seconds=${SECONDS_BUDGET}" >> "${GITHUB_OUTPUT}"
 
       - name: Execute locked fuzzing campaign without mutating manifests
+        env:
+          FUZZ_TARGET: ${{ matrix.target }}
+          SECONDS_BUDGET: ${{ steps.budget.outputs.seconds }}
         run: |
-          mkdir -p "fuzz/corpus/${{ matrix.target }}"
+          mkdir -p "fuzz/corpus/${FUZZ_TARGET}"
           if [ -f fuzz/Cargo.lock ] && grep -q 'name = "libfuzzer-sys"' fuzz/Cargo.lock; then
             LOCKED_ARGS=()
             if cargo +nightly fuzz run --help 2>&1 | grep -q -- '--locked'; then
               LOCKED_ARGS+=(--locked)
             fi
-            cargo +nightly fuzz run "${LOCKED_ARGS[@]}" "${{ matrix.target }}" "fuzz/corpus/${{ matrix.target }}" \
+            cargo +nightly fuzz run "${LOCKED_ARGS[@]}" "${FUZZ_TARGET}" "fuzz/corpus/${FUZZ_TARGET}" \
               --features libfuzzer \
               -- \
-              -max_total_time="${{ steps.budget.outputs.seconds }}" \
+              -max_total_time="${SECONDS_BUDGET}" \
               -timeout=5 \
               -rss_limit_mb=2048
           else
-            cargo run --manifest-path fuzz/Cargo.toml --locked --release --bin "${{ matrix.target }}" \
-              -- "fuzz/corpus/${{ matrix.target }}"
+            cargo run --manifest-path fuzz/Cargo.toml --locked --release --bin "${FUZZ_TARGET}" \
+              -- --fuzz-seconds "${SECONDS_BUDGET}" "fuzz/corpus/${FUZZ_TARGET}"
           fi
           git diff --exit-code -- Cargo.toml Cargo.lock fuzz/Cargo.toml fuzz/Cargo.lock
 

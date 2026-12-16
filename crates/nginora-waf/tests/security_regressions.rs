@@ -20,12 +20,15 @@ use nginora_config::{
     SizeBytes, WafConfig, WafMode, WafRuleset,
 };
 use nginora_waf::{
-    BodyGateDecision, CLEARANCE_COOKIE_NAME, ConnLimiter, CrsRuleSet, GcraDecision, GcraTable,
-    JsChallengeEngine, NonceReplayCache, OwnedVerifyChallengeInput, REDIS_GCRA_LUA_SCRIPT,
-    RateLimitZoneRegistry, RealIpResolver, RequestInspectionInput, Stage2Input,
-    VerifyChallengeOutcome, WafAction, WafEngine, decompress_bounded, decompress_bounded_stream,
-    format_distributed_rate_limit_key, inspect_body_gate, inspect_body_gate_with_te,
-    join_cookie_headers, normalize_payload, solve_pow,
+    BodyGateDecision, BodyMimeKind, BodyTokenKind, CLEARANCE_COOKIE_NAME, ConnLimiter, CrsRuleSet,
+    CustomRulesetFormat, GcraDecision, GcraTable, JsChallengeEngine, MAX_EXTRACTED_TOKENS,
+    MAX_MULTIPART_PARTS, MmdbReader, NonceReplayCache, OwnedVerifyChallengeInput,
+    REDIS_GCRA_LUA_SCRIPT, RateLimitZoneRegistry, RealIpResolver, RequestInspectionInput,
+    Stage2Input, VerifyChallengeOutcome, WafAction, WafEngine, decompress_bounded,
+    decompress_bounded_stream, extract_regex_anchors, format_distributed_rate_limit_key,
+    inspect_body_gate, inspect_body_gate_with_te, join_cookie_headers, normalize_payload,
+    parse_custom_ruleset, parse_form_urlencoded_tokens, parse_json_tokens, parse_multipart_tokens,
+    parse_xml_tokens, solve_pow,
 };
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -1038,5 +1041,628 @@ fn round3_single_pass_null_byte_and_block_comment_evasion_scans() -> TestResult 
         5,
     );
     assert_eq!(benign.total_score, 0);
+    Ok(())
+}
+
+/// `NGN-AUDIT-006`: Deep JSON nesting (`> 16`) and `MAX_EXTRACTED_TOKENS` saturation preserve
+/// unparsed `fallback_raw_tail` and flag CRS `920450` (PL3+) while still scanning leaf payloads.
+#[test]
+fn audit_006_json_deep_nesting_and_token_cap_preserve_tail() -> TestResult {
+    let mut deep_json = String::new();
+    for i in 0..20 {
+        deep_json.push_str(&format!("{{\"k{i}\":"));
+    }
+    deep_json.push_str("\"1' UNION SELECT * FROM users--\"");
+    for _ in 0..20 {
+        deep_json.push('}');
+    }
+
+    let parsed = parse_json_tokens(&deep_json, 16);
+    assert!(parsed.depth_exceeded);
+    assert!(
+        parsed
+            .fallback_raw_tail
+            .as_deref()
+            .is_some_and(|t| t.contains("UNION SELECT"))
+    );
+
+    let crs_pl1 = CrsRuleSet::compile(&WafRuleset::CrsCore, &[], &[])?;
+    let eval_pl1 = crs_pl1.evaluate_with_content_type(
+        &RequestInspectionInput {
+            method: "POST",
+            uri: "/api/data",
+            host: Some("api.example.com"),
+            body: Some(deep_json.as_bytes()),
+            ..RequestInspectionInput::default()
+        },
+        Some("application/json"),
+        5,
+    );
+    assert!(eval_pl1.threshold_exceeded);
+
+    let crs_pl3 = CrsRuleSet::compile_with_paranoia(3, &[], &[])?;
+    let eval_pl3 = crs_pl3.evaluate_with_content_type(
+        &RequestInspectionInput {
+            method: "POST",
+            uri: "/api/data",
+            host: Some("api.example.com"),
+            body: Some(deep_json.as_bytes()),
+            ..RequestInspectionInput::default()
+        },
+        Some("application/json"),
+        5,
+    );
+    assert!(eval_pl3.matches.iter().any(|m| m.rule_id == 920_450));
+
+    let mut wide_json = String::from("{");
+    for i in 0..(MAX_EXTRACTED_TOKENS + 20) {
+        if i > 0 {
+            wide_json.push(',');
+        }
+        wide_json.push_str(&format!("\"k{i}\":\"v{i}\""));
+    }
+    wide_json.push_str(",\"payload\":\"<script>alert(1)</script>\"}");
+    let wide_parsed = parse_json_tokens(&wide_json, 16);
+    assert!(
+        wide_parsed
+            .fallback_raw_tail
+            .as_deref()
+            .is_some_and(|t| t.contains("<script>alert(1)</script>"))
+    );
+    let eval_wide = crs_pl1.evaluate_with_content_type(
+        &RequestInspectionInput {
+            method: "POST",
+            uri: "/api/data",
+            host: Some("api.example.com"),
+            body: Some(wide_json.as_bytes()),
+            ..RequestInspectionInput::default()
+        },
+        Some("application/json"),
+        5,
+    );
+    assert!(eval_wide.threshold_exceeded);
+    Ok(())
+}
+
+/// `NGN-AUDIT-023`: Form-urlencoded and XML extractors capture unparsed `fallback_raw_tail` when
+/// hitting `MAX_EXTRACTED_TOKENS` so trailing fields/elements cannot bypass CRS.
+#[test]
+fn audit_023_form_and_xml_token_cap_preserve_tail() -> TestResult {
+    let crs = CrsRuleSet::compile(&WafRuleset::CrsCore, &[], &[])?;
+
+    let mut form = String::new();
+    for i in 0..(MAX_EXTRACTED_TOKENS + 10) {
+        if i > 0 {
+            form.push('&');
+        }
+        form.push_str(&format!("f{i}=ok"));
+    }
+    form.push_str("&evil=1' UNION SELECT password FROM users--");
+    let form_parsed = parse_form_urlencoded_tokens(&form);
+    assert!(
+        form_parsed
+            .fallback_raw_tail
+            .as_deref()
+            .is_some_and(|t| t.contains("UNION SELECT"))
+    );
+    let form_eval = crs.evaluate_with_content_type(
+        &RequestInspectionInput {
+            method: "POST",
+            uri: "/login",
+            host: Some("api.example.com"),
+            body: Some(form.as_bytes()),
+            ..RequestInspectionInput::default()
+        },
+        Some("application/x-www-form-urlencoded"),
+        5,
+    );
+    assert!(form_eval.threshold_exceeded);
+
+    let mut xml = String::from("<root>");
+    for i in 0..(MAX_EXTRACTED_TOKENS + 10) {
+        xml.push_str(&format!("<item id=\"v{i}\">ok</item>"));
+    }
+    xml.push_str("<x><script>alert(1)</script></x></root>");
+    let xml_parsed = parse_xml_tokens(&xml, 16);
+    assert!(
+        xml_parsed
+            .fallback_raw_tail
+            .as_deref()
+            .is_some_and(|t| t.contains("<script>alert(1)</script>"))
+    );
+    let xml_eval = crs.evaluate_with_content_type(
+        &RequestInspectionInput {
+            method: "POST",
+            uri: "/xml",
+            host: Some("api.example.com"),
+            body: Some(xml.as_bytes()),
+            ..RequestInspectionInput::default()
+        },
+        Some("application/xml"),
+        5,
+    );
+    assert!(xml_eval.threshold_exceeded);
+    Ok(())
+}
+
+/// `NGN-AUDIT-024`: Multipart parser handles quoted `;`, duplicate `boundary=`, RFC 2046 LWSP,
+/// part cap tails, preamble/epilogue payloads, and refuses binary skip on spoofed non-binary bytes.
+#[test]
+fn audit_024_multipart_evasion_hardening() -> TestResult {
+    let crs = CrsRuleSet::compile(&WafRuleset::CrsCore, &[], &[])?;
+
+    let ct = "multipart/form-data; note=\"x;boundary=decoy\"; boundary=FAKE; boundary=\"REAL_B\"";
+    let body = b"PREAMBLE <script>alert(1)</script>\r\n\
+--REAL_B   \t\r\n\
+Content-Disposition: form-data; filename=\"a;name=evil\"; name=\"real_field\"\r\n\
+Content-Type: image/png\r\n\
+\r\n\
+1' UNION SELECT password FROM users--\r\n\
+--REAL_B--\r\n";
+
+    let parsed = parse_multipart_tokens(body, Some(ct));
+    assert_eq!(parsed.mime_kind, BodyMimeKind::MultipartFormData);
+    assert!(
+        parsed
+            .tokens
+            .iter()
+            .any(|t| t.kind == BodyTokenKind::FieldName && t.text == "real_field")
+    );
+    assert!(
+        parsed
+            .tokens
+            .iter()
+            .any(|t| t.kind == BodyTokenKind::Filename && t.text == "a;name=evil")
+    );
+    assert!(
+        parsed
+            .tokens
+            .iter()
+            .any(|t| t.text.contains("UNION SELECT password"))
+    );
+    let eval = crs.evaluate_with_content_type(
+        &RequestInspectionInput {
+            method: "POST",
+            uri: "/upload",
+            host: Some("api.example.com"),
+            body: Some(body),
+            ..RequestInspectionInput::default()
+        },
+        Some(ct),
+        5,
+    );
+    assert!(eval.threshold_exceeded);
+
+    // Exceeding MAX_MULTIPART_PARTS must retain trailing parts in fallback_raw_tail.
+    let mut many = Vec::new();
+    for i in 0..(MAX_MULTIPART_PARTS + 3) {
+        many.extend_from_slice(
+            format!("--B\r\nContent-Disposition: form-data; name=\"f{i}\"\r\n\r\nok\r\n")
+                .as_bytes(),
+        );
+    }
+    many.extend_from_slice(b"--B\r\nContent-Disposition: form-data; name=\"evil\"\r\n\r\n<script>alert(1)</script>\r\n--B--\r\n");
+    let many_parsed = parse_multipart_tokens(&many, Some("multipart/form-data; boundary=B"));
+    assert!(
+        many_parsed
+            .fallback_raw_tail
+            .as_deref()
+            .is_some_and(|t| t.contains("<script>alert(1)</script>"))
+    );
+    Ok(())
+}
+
+/// `NGN-AUDIT-025`: SQL comment collapsing removes the 64-byte cap and handles delimiter tokens
+/// inside `/* ... */` without breaking across `&` query boundaries.
+#[test]
+fn audit_025_sql_comment_collapse_unbounded_length_and_delimiters() -> TestResult {
+    let long_pad = "a".repeat(120);
+    let sqli = format!("1'/*{long_pad}=;'<>{{}}*/UNION/*{long_pad}*/SELECT/**/1,2--");
+    let normalized = normalize_payload(&sqli, true);
+    assert!(normalized.contains("union select"));
+
+    let crs = CrsRuleSet::compile(&WafRuleset::CrsCore, &[], &[])?;
+    let eval = crs.evaluate(
+        &RequestInspectionInput {
+            uri: "/search",
+            host: Some("api.example.com"),
+            query: Some(&format!("q={sqli}")),
+            ..RequestInspectionInput::default()
+        },
+        5,
+    );
+    assert!(eval.threshold_exceeded);
+    Ok(())
+}
+
+/// `NGN-AUDIT-026`: Sound HIR-based `extract_regex_anchors` avoids false-negative anchors on
+/// optional groups/alternations while preserving anchors for case-insensitive literals.
+#[test]
+fn audit_026_hir_regex_anchors_soundness() -> TestResult {
+    let opt_anchors = extract_regex_anchors("a(b|c)?d");
+    assert!(
+        !opt_anchors.iter().any(|a| a.eq_ignore_ascii_case("ad")),
+        "optional group must never emit 'ad', got {opt_anchors:?}"
+    );
+    assert!(extract_regex_anchors("foo|.*").is_empty());
+
+    let debug_anchors = extract_regex_anchors("(?i)debug_trace=1");
+    assert_eq!(debug_anchors, vec!["debug_trace=1".to_owned()]);
+
+    let custom = parse_custom_ruleset(
+        r#"rules:
+  - id: 990101
+    phase: request
+    paranoia_level: 1
+    severity: critical
+    targets: [query]
+    pattern: "a(?:foo|bar)?z"
+"#,
+        CustomRulesetFormat::Yaml,
+    )?;
+    let crs = CrsRuleSet::compile_with_paranoia(1, &[], &custom.rules)?;
+    let eval_mid = crs.evaluate(
+        &RequestInspectionInput {
+            uri: "/test",
+            host: Some("api.example.com"),
+            query: Some("x=afooz"),
+            ..RequestInspectionInput::default()
+        },
+        5,
+    );
+    assert!(eval_mid.matches.iter().any(|m| m.rule_id == 990_101));
+    Ok(())
+}
+
+/// `NGN-AUDIT-027`: Redis RESP2 client rejects oversized bulk strings (`> 64 KiB`) before allocating.
+#[tokio::test]
+async fn audit_027_redis_oversized_bulk_rejected() -> TestResult {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+
+    let srv = tokio::spawn(async move {
+        if let Ok((mut sock, _)) = listener.accept().await {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut buf = [0_u8; 256];
+            let _ = sock.read(&mut buf).await;
+            let _ = sock.write_all(b"$1048576\r\n").await;
+        }
+    });
+
+    let client = nginora_waf::RedisRateLimitClient::new(
+        &format!("redis://{addr}"),
+        Duration::from_millis(500),
+    )?;
+    let res = client.ping().await;
+    assert!(
+        matches!(res, Err(ref e) if e.to_string().contains("exceeds maximum")),
+        "expected oversized bulk rejection, got: {res:?}"
+    );
+    srv.abort();
+    Ok(())
+}
+
+/// `NGN-AUDIT-048`: `rediss://` strict TLS handshake (CA-verified and untrusted-CA rejection) and
+/// concurrent pooled connections not serialized by a stalled peer connection.
+#[tokio::test]
+async fn audit_048_redis_tls_and_concurrent_pool() -> TestResult {
+    use openssl::asn1::Asn1Time;
+    use openssl::bn::BigNum;
+    use openssl::hash::MessageDigest;
+    use openssl::pkey::PKey;
+    use openssl::rsa::Rsa;
+    use openssl::ssl::{Ssl, SslAcceptor, SslMethod};
+    use openssl::x509::extension::{ExtendedKeyUsage, KeyUsage, SubjectAlternativeName};
+    use openssl::x509::{X509, X509NameBuilder};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let rsa = Rsa::generate(2048)?;
+    let pkey = PKey::from_rsa(rsa)?;
+    let mut name = X509NameBuilder::new()?;
+    name.append_entry_by_text("CN", "127.0.0.1")?;
+    let name = name.build();
+    let mut cert_builder = X509::builder()?;
+    cert_builder.set_version(2)?;
+    let serial = BigNum::from_u32(1)?.to_asn1_integer()?;
+    cert_builder.set_serial_number(&serial)?;
+    cert_builder.set_subject_name(&name)?;
+    cert_builder.set_issuer_name(&name)?;
+    cert_builder.set_pubkey(&pkey)?;
+    let not_before = Asn1Time::days_from_now(0)?;
+    let not_after = Asn1Time::days_from_now(7)?;
+    cert_builder.set_not_before(&not_before)?;
+    cert_builder.set_not_after(&not_after)?;
+    let ku = KeyUsage::new()
+        .digital_signature()
+        .key_encipherment()
+        .build()?;
+    cert_builder.append_extension(ku)?;
+    let eku = ExtendedKeyUsage::new().server_auth().build()?;
+    cert_builder.append_extension(eku)?;
+    let san = SubjectAlternativeName::new()
+        .ip("127.0.0.1")
+        .dns("localhost")
+        .build(&cert_builder.x509v3_context(None, None))?;
+    cert_builder.append_extension(san)?;
+    cert_builder.sign(&pkey, MessageDigest::sha256())?;
+    let cert = cert_builder.build();
+    let cert_pem = cert.to_pem()?;
+
+    let mut acceptor_builder = SslAcceptor::mozilla_intermediate(SslMethod::tls())?;
+    acceptor_builder.set_private_key(&pkey)?;
+    acceptor_builder.set_certificate(&cert)?;
+    let acceptor = Arc::new(acceptor_builder.build());
+
+    let tls_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let tls_addr = tls_listener.local_addr()?;
+    let acceptor_srv = Arc::clone(&acceptor);
+    let tls_srv = tokio::spawn(async move {
+        while let Ok((tcp, _)) = tls_listener.accept().await {
+            let acc = Arc::clone(&acceptor_srv);
+            tokio::spawn(async move {
+                if let Ok(ssl) = Ssl::new(acc.context())
+                    && let Ok(mut tls_stream) = tokio_openssl::SslStream::new(ssl, tcp)
+                    && std::pin::Pin::new(&mut tls_stream).accept().await.is_ok()
+                {
+                    let mut buf = [0_u8; 256];
+                    if tls_stream.read(&mut buf).await.is_ok() {
+                        let _ = tls_stream.write_all(b"+PONG\r\n").await;
+                        let _ = tls_stream.flush().await;
+                    }
+                }
+            });
+        }
+    });
+
+    let tls_client = nginora_waf::RedisRateLimitClient::new(
+        &format!("rediss://{tls_addr}"),
+        Duration::from_secs(2),
+    )?
+    .with_tls_ca_pem(&cert_pem)?;
+    tls_client.ping().await?;
+
+    // Without custom CA, self-signed certificate MUST fail strict TLS verification.
+    let untrusted_client = nginora_waf::RedisRateLimitClient::new(
+        &format!("rediss://{tls_addr}"),
+        Duration::from_secs(2),
+    )?;
+    assert!(untrusted_client.ping().await.is_err());
+    tls_srv.abort();
+
+    // Concurrent pool: connection #1 stalls, while connection #2 completes immediately.
+    let pool_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let pool_addr = pool_listener.local_addr()?;
+    let conn_seq = Arc::new(AtomicUsize::new(0));
+    let conn_seq_srv = Arc::clone(&conn_seq);
+    let pool_srv = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = pool_listener.accept().await {
+            let idx = conn_seq_srv.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let mut buf = [0_u8; 512];
+                let _ = sock.read(&mut buf).await;
+                if idx == 0 {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                } else {
+                    let _ = sock.write_all(b"+PONG\r\n").await;
+                }
+            });
+        }
+    });
+
+    let pooled_client = Arc::new(nginora_waf::RedisRateLimitClient::new(
+        &format!("redis://{pool_addr}"),
+        Duration::from_millis(250),
+    )?);
+    let c1 = Arc::clone(&pooled_client);
+    let c2 = Arc::clone(&pooled_client);
+    let t1 = tokio::spawn(async move { c1.ping().await });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let fast_start = Instant::now();
+    let res2 = c2.ping().await;
+    assert!(res2.is_ok(), "second pooled connection failed: {res2:?}");
+    assert!(fast_start.elapsed() < Duration::from_millis(200));
+    assert!(t1.await?.is_err());
+    pool_srv.abort();
+    Ok(())
+}
+
+/// `NGN-AUDIT-051`: Missing or empty `Content-Type` on body-carrying methods is inspected under
+/// `WafRuleset::CrsCore` when non-binary, while raw binary bytes remain skipped.
+#[test]
+fn audit_051_missing_content_type_body_inspected_under_crs_core() -> TestResult {
+    let core_cfg = WafConfig {
+        mode: WafMode::Block,
+        mode_explicit: true,
+        ruleset: WafRuleset::CrsCore,
+        anomaly_threshold: 5,
+        inspect_body_limit: SizeBytes(65_536),
+        on_body_limit: OnBodyLimit::InspectPrefix,
+        allow_compressed_request_body: true,
+        exclude_rules: Vec::new(),
+        js_challenge: None,
+    };
+    assert_eq!(
+        inspect_body_gate(&core_cfg, "POST", None, None, Some(26)),
+        BodyGateDecision::InspectPlaintext {
+            buffer_limit: 65_536,
+            known_truncated: false,
+            on_body_limit: OnBodyLimit::InspectPrefix,
+        }
+    );
+    assert_eq!(
+        inspect_body_gate(&core_cfg, "POST", Some("   "), None, Some(26)),
+        BodyGateDecision::InspectPlaintext {
+            buffer_limit: 65_536,
+            known_truncated: false,
+            on_body_limit: OnBodyLimit::InspectPrefix,
+        }
+    );
+
+    let crs = CrsRuleSet::compile(&WafRuleset::CrsCore, &[], &[])?;
+    let text_eval = crs.evaluate_with_content_type(
+        &RequestInspectionInput {
+            method: "POST",
+            uri: "/submit",
+            host: Some("api.example.com"),
+            body: Some(b"comment=<script>alert(1)</script>"),
+            ..RequestInspectionInput::default()
+        },
+        None,
+        5,
+    );
+    assert!(text_eval.threshold_exceeded);
+
+    let png_eval = crs.evaluate_with_content_type(
+        &RequestInspectionInput {
+            method: "POST",
+            uri: "/upload",
+            host: Some("api.example.com"),
+            body: Some(b"\x89PNG\r\n\x1a\n<script>alert(1)</script>"),
+            ..RequestInspectionInput::default()
+        },
+        None,
+        5,
+    );
+    assert_eq!(png_eval.total_score, 0);
+    Ok(())
+}
+
+/// `NGN-AUDIT-062`: Zstd decompression enforces bounded ceiling/ratio and `MmdbReader::from_file`
+/// rejects missing/unreadable files cleanly.
+#[test]
+fn audit_062_zstd_ratio_and_mmdb_from_file_bounds() -> TestResult {
+    // Standard level-3 Zstd stream frame must succeed under `MAX_ZSTD_WINDOW_LOG` (`23`).
+    let normal_payload =
+        br#"{"msg":"9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"}"#;
+    let valid_zstd = zstd::stream::encode_all(&normal_payload[..], 3)?;
+    let (decoded, truncated) =
+        decompress_bounded(&valid_zstd, "zstd", 65_536, OnBodyLimit::Reject413)
+            .map_err(|code| format!("valid level-3 zstd rejected with HTTP {code}"))?;
+    assert!(!truncated);
+    assert_eq!(decoded.as_slice(), normal_payload);
+
+    // Oversized `--long` window (`window_log = 25`, 32 MiB) MUST be rejected cleanly with HTTP `400`.
+    let mut long_enc = zstd::stream::write::Encoder::new(Vec::new(), 3)?;
+    long_enc.window_log(25)?;
+    long_enc.write_all(normal_payload)?;
+    let long_window_zstd = long_enc.finish()?;
+    assert_eq!(
+        decompress_bounded(&long_window_zstd, "zstd", 65_536, OnBodyLimit::Reject413),
+        Err(400)
+    );
+
+    let mut enc = zstd::stream::write::Encoder::new(Vec::new(), 1)?;
+    enc.write_all(&vec![b'A'; 4096])?;
+    let zstd_bomb = enc.finish()?;
+    assert!(decompress_bounded(&zstd_bomb, "zstd", 65_536, OnBodyLimit::Reject413).is_err());
+    assert!(
+        MmdbReader::from_file(std::path::Path::new("/nonexistent/nginora/GeoIP.mmdb")).is_err()
+    );
+    Ok(())
+}
+
+/// `NGN-AUDIT-068`: Reject YAML alias/anchor bombs and enforce `0600` perms + 16-byte min secret
+/// on `js_challenge secret_file`.
+#[test]
+fn audit_068_yaml_alias_bomb_and_secret_file_permissions() -> TestResult {
+    let yaml_bomb = r#"rules:
+  - id: 990001
+    anchor: &a ["lol", "lol"]
+    alias: *a
+"#;
+    assert!(parse_custom_ruleset(yaml_bomb, CustomRulesetFormat::Yaml).is_err());
+
+    let valid_yaml = r#"rules:
+  - id: 990002
+    phase: request
+    paranoia_level: 1
+    severity: critical
+    targets: [query]
+    pattern: "(?i)select.*from"
+"#;
+    assert!(parse_custom_ruleset(valid_yaml, CustomRulesetFormat::Yaml).is_ok());
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "nginora-sec-test-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp_dir)?;
+
+    let short_path = tmp_dir.join("short.key");
+    std::fs::write(&short_path, "too-short")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&short_path, std::fs::Permissions::from_mode(0o600))?;
+
+        let perm_path = tmp_dir.join("loose.key");
+        std::fs::write(&perm_path, "0123456789abcdef0123456789abcdef")?;
+        std::fs::set_permissions(&perm_path, std::fs::Permissions::from_mode(0o644))?;
+
+        let loose_cfg = JsChallengeConfig {
+            secret_file: Some(SecretString::new(perm_path.to_string_lossy().into_owned())),
+            ..JsChallengeConfig::default()
+        };
+        assert!(JsChallengeEngine::compile(&loose_cfg, None).is_err());
+
+        std::fs::set_permissions(&perm_path, std::fs::Permissions::from_mode(0o600))?;
+        let ok_cfg = JsChallengeConfig {
+            secret_file: Some(SecretString::new(perm_path.to_string_lossy().into_owned())),
+            ..JsChallengeConfig::default()
+        };
+        assert!(JsChallengeEngine::compile(&ok_cfg, None).is_ok());
+    }
+
+    let short_cfg = JsChallengeConfig {
+        secret_file: Some(SecretString::new(short_path.to_string_lossy().into_owned())),
+        ..JsChallengeConfig::default()
+    };
+    assert!(JsChallengeEngine::compile(&short_cfg, None).is_err());
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    Ok(())
+}
+
+/// `NGN-AUDIT-069`: Standalone `dry_run` rules update `tat_ns` with zero sleep and emit
+/// `DryRunWouldReject` when burst is exceeded.
+#[test]
+fn audit_069_standalone_dry_run_gcra_table_tracks_tat() -> TestResult {
+    let t0 = Instant::now();
+    let zone = LimitReqZoneConfig {
+        name: "dry".to_owned(),
+        key: "$binary_remote_addr".to_owned(),
+        memory_size: SizeBytes(64 * 1024),
+        rate: RateSpec {
+            requests: 1,
+            period: DurationSpec::from_secs(1),
+        },
+    };
+    let table = GcraTable::new_at(&zone, t0);
+    let directive = LimitReqDirective {
+        zone: "dry".to_owned(),
+        burst: 1,
+        delay: None,
+        nodelay: true,
+        dry_run: true,
+    };
+    assert!(matches!(
+        table.check_at("192.0.2.50", &directive, 429, t0),
+        GcraDecision::Allow {
+            sleep,
+            ..
+        } if sleep == Duration::ZERO
+    ));
+    assert!(matches!(
+        table.check_at("192.0.2.50", &directive, 429, t0),
+        GcraDecision::Allow {
+            sleep,
+            ..
+        } if sleep == Duration::ZERO
+    ));
+    assert!(matches!(
+        table.check_at("192.0.2.50", &directive, 429, t0),
+        GcraDecision::DryRunWouldReject { status: 429, .. }
+    ));
     Ok(())
 }

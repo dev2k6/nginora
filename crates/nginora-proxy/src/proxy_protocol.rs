@@ -447,6 +447,7 @@ fn attach_proxy_digest(
     stream: &mut L4Stream,
     pp_meta: Option<ProxyProtocolClientMeta>,
     fingerprint: Option<TlsFingerprint>,
+    exclusive_acme_tls_alpn: bool,
 ) {
     let existing_pp = stream.get_proxy_digest().and_then(|pd| {
         let ud = pd.user_data.as_deref()?;
@@ -457,7 +458,7 @@ fn attach_proxy_digest(
 
     let effective_pp = pp_meta.or(existing_pp);
     let tls_fingerprint = fingerprint.map(Arc::new);
-    if effective_pp.is_none() && tls_fingerprint.is_none() {
+    if effective_pp.is_none() && tls_fingerprint.is_none() && !exclusive_acme_tls_alpn {
         return;
     }
 
@@ -465,12 +466,107 @@ fn attach_proxy_digest(
         let combined = PreTlsConnectionMeta {
             proxy_protocol: effective_pp,
             tls_fingerprint,
+            exclusive_acme_tls_alpn,
         };
         stream.set_proxy_digest(ProxyDigest::new(
             Box::new(placeholder),
             Some(Box::new(combined)),
         ));
     }
+}
+
+/// Inspects the `ClientHello` ALPN extension (`0x0010`) and returns `true` iff the client offered
+/// `acme-tls/1` as its single exclusive ALPN protocol (RFC 8737 §3).
+fn extract_client_hello_exclusive_acme_alpn(msg: &[u8]) -> bool {
+    let Some(hdr_type) = msg.first().copied() else {
+        return false;
+    };
+    if hdr_type != 0x01 || msg.len() < 4 {
+        return false;
+    }
+    let body = match msg.get(4..) {
+        Some(b) => b,
+        None => return false,
+    };
+    // legacy_version (2) + random (32)
+    let Some(mut rest) = body.get(34..) else {
+        return false;
+    };
+    // legacy_session_id (1-byte length prefix)
+    let Some(&sid_len) = rest.first() else {
+        return false;
+    };
+    let Some(after_sid) = rest.get(1 + usize::from(sid_len)..) else {
+        return false;
+    };
+    rest = after_sid;
+    // cipher_suites (2-byte length prefix)
+    let Some(cs_hdr) = rest.get(..2) else {
+        return false;
+    };
+    let [cs_hi, cs_lo] = *cs_hdr else {
+        return false;
+    };
+    let cs_len = usize::from(u16::from_be_bytes([cs_hi, cs_lo]));
+    let Some(after_cs) = rest.get(2 + cs_len..) else {
+        return false;
+    };
+    rest = after_cs;
+    // legacy_compression_methods (1-byte length prefix)
+    let Some(&comp_len) = rest.first() else {
+        return false;
+    };
+    let Some(after_comp) = rest.get(1 + usize::from(comp_len)..) else {
+        return false;
+    };
+    // extensions (2-byte length prefix)
+    let Some(ext_hdr) = after_comp.get(..2) else {
+        return false;
+    };
+    let [ext_hi, ext_lo] = *ext_hdr else {
+        return false;
+    };
+    let ext_len = usize::from(u16::from_be_bytes([ext_hi, ext_lo]));
+    let Some(mut exts) = after_comp.get(2..2 + ext_len) else {
+        return false;
+    };
+
+    while exts.len() >= 4 {
+        let Some(hdr) = exts.get(..4) else {
+            return false;
+        };
+        let [t_hi, t_lo, d_hi, d_lo] = *hdr else {
+            return false;
+        };
+        let ext_type = u16::from_be_bytes([t_hi, t_lo]);
+        let data_len = usize::from(u16::from_be_bytes([d_hi, d_lo]));
+        let Some(data) = exts.get(4..4 + data_len) else {
+            return false;
+        };
+        exts = exts.get(4 + data_len..).unwrap_or(&[]);
+        if ext_type == 0x0010 {
+            let Some(list_hdr) = data.get(..2) else {
+                return false;
+            };
+            let [l_hi, l_lo] = *list_hdr else {
+                return false;
+            };
+            let list_len = usize::from(u16::from_be_bytes([l_hi, l_lo]));
+            let Some(mut list) = data.get(2..2 + list_len) else {
+                return false;
+            };
+            let Some(&first_len) = list.first() else {
+                return false;
+            };
+            let proto_len = usize::from(first_len);
+            let Some(proto) = list.get(1..1 + proto_len) else {
+                return false;
+            };
+            list = list.get(1 + proto_len..).unwrap_or(&[]);
+            return list.is_empty() && proto == b"acme-tls/1";
+        }
+    }
+    false
 }
 
 /// Reads and strips a mandatory PROXY protocol v1/v2 header from a cleartext L4 stream, rewinding
@@ -516,7 +612,7 @@ pub async fn consume_proxy_protocol_l4(
     {
         stream.rewind(rest);
     }
-    attach_proxy_digest(stream, meta, None);
+    attach_proxy_digest(stream, meta, None, false);
     Ok(meta)
 }
 
@@ -527,6 +623,8 @@ pub struct PreTlsConnectionHook {
     /// When `true`, fail-closed require and strip a valid PROXY protocol v1/v2 header before
     /// inspecting `ClientHello` and handing the stream to TLS.
     pub expect_proxy_protocol: bool,
+    /// Optional header read timeout (`client_header_timeout`) bounding slowloris pre-TLS reads.
+    pub read_timeout: Option<std::time::Duration>,
 }
 
 #[async_trait::async_trait]
@@ -535,61 +633,92 @@ impl PreTlsProcess for PreTlsConnectionHook {
         let mut buf = Vec::with_capacity(2048);
 
         let (payload_start, pp_meta) = if self.expect_proxy_protocol {
-            loop {
-                match scan_proxy_protocol(&buf) {
-                    ProxyProtocolScan::Complete { header_len, meta } => break (header_len, meta),
-                    ProxyProtocolScan::Invalid(msg) => {
-                        return Err(Error::explain(
-                            ErrorType::Custom("InvalidProxyProtocol"),
-                            msg,
-                        ));
+            let pp_read_fut = async {
+                loop {
+                    match scan_proxy_protocol(&buf) {
+                        ProxyProtocolScan::Complete { header_len, meta } => {
+                            return Ok((header_len, meta));
+                        }
+                        ProxyProtocolScan::Invalid(msg) => {
+                            return Err(Error::explain(
+                                ErrorType::Custom("InvalidProxyProtocol"),
+                                msg,
+                            ));
+                        }
+                        ProxyProtocolScan::NeedMore => {}
                     }
-                    ProxyProtocolScan::NeedMore => {}
-                }
 
-                buf.reserve(512);
-                match stream.read_buf(&mut buf).await {
-                    Ok(0) => {
-                        return Err(Error::explain(
-                            ErrorType::Custom("InvalidProxyProtocol"),
-                            "EOF before complete PROXY protocol header",
-                        ));
+                    buf.reserve(512);
+                    match stream.read_buf(&mut buf).await {
+                        Ok(0) => {
+                            return Err(Error::explain(
+                                ErrorType::Custom("InvalidProxyProtocol"),
+                                "EOF before complete PROXY protocol header",
+                            ));
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            return Err(Error::because(
+                                ErrorType::ReadError,
+                                "failed to read PROXY protocol header",
+                                err,
+                            ));
+                        }
                     }
-                    Ok(_) => {}
-                    Err(err) => {
-                        return Err(Error::because(
-                            ErrorType::ReadError,
-                            "failed to read PROXY protocol header",
-                            err,
+                }
+            };
+            if let Some(timeout_dur) = self.read_timeout.filter(|d| !d.is_zero()) {
+                match tokio::time::timeout(timeout_dur, pp_read_fut).await {
+                    Ok(res) => res?,
+                    Err(_) => {
+                        return Err(Error::explain(
+                            ErrorType::ReadTimedout,
+                            "timed out reading PROXY protocol header",
                         ));
                     }
                 }
+            } else {
+                pp_read_fut.await?
             }
         } else {
             (0, None)
         };
 
-        let fingerprint = loop {
-            let tls_slice = buf.get(payload_start..).unwrap_or(&[]);
-            match scan_client_hello_cow(tls_slice) {
-                ClientHelloScanRef::Complete(msg) => {
-                    break parse_client_hello(&msg)
-                        .ok()
-                        .map(|hello| TlsFingerprint::compute(&hello, 't'));
+        let hello_read_fut = async {
+            loop {
+                let tls_slice = buf.get(payload_start..).unwrap_or(&[]);
+                match scan_client_hello_cow(tls_slice) {
+                    ClientHelloScanRef::Complete(msg) => {
+                        let exclusive_acme = extract_client_hello_exclusive_acme_alpn(&msg);
+                        let fp = parse_client_hello(&msg)
+                            .ok()
+                            .map(|hello| TlsFingerprint::compute(&hello, 't'));
+                        return (fp, exclusive_acme);
+                    }
+                    ClientHelloScanRef::Invalid => return (None, false),
+                    ClientHelloScanRef::NeedMore
+                        if tls_slice.len() > MAX_CLIENT_HELLO_BYTES + 1024 =>
+                    {
+                        return (None, false);
+                    }
+                    ClientHelloScanRef::NeedMore => {}
                 }
-                ClientHelloScanRef::Invalid => break None,
-                ClientHelloScanRef::NeedMore if tls_slice.len() > MAX_CLIENT_HELLO_BYTES + 1024 => {
-                    break None;
-                }
-                ClientHelloScanRef::NeedMore => {}
-            }
 
-            buf.reserve(4096);
-            match stream.read_buf(&mut buf).await {
-                Ok(0) | Err(_) => break None,
-                Ok(_) => {}
+                buf.reserve(4096);
+                match stream.read_buf(&mut buf).await {
+                    Ok(0) | Err(_) => return (None, false),
+                    Ok(_) => {}
+                }
             }
         };
+        let (fingerprint, exclusive_acme_tls_alpn) =
+            if let Some(timeout_dur) = self.read_timeout.filter(|d| !d.is_zero()) {
+                tokio::time::timeout(timeout_dur, hello_read_fut)
+                    .await
+                    .unwrap_or((None, false))
+            } else {
+                hello_read_fut.await
+            };
 
         if let Some(rest) = buf.get(payload_start..)
             && !rest.is_empty()
@@ -597,7 +726,7 @@ impl PreTlsProcess for PreTlsConnectionHook {
             stream.rewind(rest);
         }
 
-        attach_proxy_digest(stream, pp_meta, fingerprint);
+        attach_proxy_digest(stream, pp_meta, fingerprint, exclusive_acme_tls_alpn);
         Ok(())
     }
 }

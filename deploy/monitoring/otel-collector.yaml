@@ -60,7 +60,7 @@ processors:
 
 exporters:
   otlphttp/traces:
-    endpoint: "http://tempo.monitoring.svc.cluster.local:4318"
+    endpoint: "https://tempo.monitoring.svc.cluster.local:4318"
     compression: gzip
     headers:
       X-Scope-OrgID: nginora
@@ -75,7 +75,7 @@ exporters:
       queue_size: 5000
 
   prometheusremotewrite:
-    endpoint: "http://prometheus.monitoring.svc.cluster.local:9090/api/v1/write"
+    endpoint: "https://prometheus.monitoring.svc.cluster.local:9090/api/v1/write"
     resource_to_telemetry_conversion:
       enabled: true
 

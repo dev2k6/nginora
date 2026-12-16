@@ -2955,6 +2955,13 @@ impl ConfigDiff {
         if old.main.pid != new.main.pid {
             tier2_reasons.push("pid file path changed".to_owned());
         }
+        if old.main.grace_period_seconds != new.main.grace_period_seconds {
+            tier2_reasons.push("main.grace_period_seconds changed".to_owned());
+        }
+        if old.main.graceful_shutdown_timeout_seconds != new.main.graceful_shutdown_timeout_seconds
+        {
+            tier2_reasons.push("main.graceful_shutdown_timeout_seconds changed".to_owned());
+        }
 
         let old_listeners = collect_listener_set(old);
         let new_listeners = collect_listener_set(new);
@@ -2971,18 +2978,43 @@ impl ConfigDiff {
             tier2_reasons.push("stream listener socket bindings changed".to_owned());
         }
 
+        if old.http.http2_max_concurrent_streams != new.http.http2_max_concurrent_streams {
+            tier2_reasons.push("http.http2_max_concurrent_streams changed".to_owned());
+        }
+        if old.http.large_client_header_buffers != new.http.large_client_header_buffers {
+            tier2_reasons.push("http.large_client_header_buffers changed".to_owned());
+        }
+        if collect_server_http_socket_overrides(old) != collect_server_http_socket_overrides(new) {
+            tier2_reasons.push(
+                "server large_client_header_buffers, http2_max_concurrent_streams, or ssl.prefer_server_ciphers changed"
+                    .to_owned(),
+            );
+        }
+        if old.http.keepalive_timeout != new.http.keepalive_timeout
+            || old.http.keepalive_requests != new.http.keepalive_requests
+        {
+            tier2_reasons.push("http keepalive_timeout or keepalive_requests changed".to_owned());
+        }
+
         if admin_api_bind_changed(old.admin_api.as_ref(), new.admin_api.as_ref()) {
             tier2_reasons.push("admin_api listener or TLS binding changed".to_owned());
         }
-        if old.metrics.as_ref().map(|m| m.listen.as_str())
-            != new.metrics.as_ref().map(|m| m.listen.as_str())
+        if let (Some(o), Some(n)) = (&old.admin_api, &new.admin_api)
+            && (o.audit_log != n.audit_log || o.overlay_state_file != n.overlay_state_file)
         {
-            tier2_reasons.push("metrics listener binding changed".to_owned());
+            tier2_reasons.push("admin_api audit_log or overlay_state_file changed".to_owned());
         }
-        if old.tracing.as_ref().map(|t| t.otlp_endpoint.as_str())
-            != new.tracing.as_ref().map(|t| t.otlp_endpoint.as_str())
-        {
-            tier2_reasons.push("tracing exporter endpoint changed".to_owned());
+        if old.acme.is_some() != new.acme.is_some() {
+            tier2_reasons.push("acme subsystem enabled or disabled".to_owned());
+        }
+        if old.cluster.is_some() != new.cluster.is_some() {
+            tier2_reasons.push("cluster subsystem enabled or disabled".to_owned());
+        }
+        if old.metrics != new.metrics {
+            tier2_reasons.push("metrics listener or path changed".to_owned());
+        }
+        if old.tracing != new.tracing {
+            tier2_reasons.push("tracing configuration changed".to_owned());
         }
 
         let mut changed_upstreams = Vec::new();
@@ -3017,6 +3049,7 @@ impl ConfigDiff {
 struct ListenerSocketKey {
     addr: String,
     ssl: bool,
+    http2: bool,
     proxy_protocol: bool,
     reuseport: bool,
     backlog: Option<i32>,
@@ -3035,6 +3068,7 @@ fn collect_listener_set(cfg: &NginoraConfig) -> BTreeSet<ListenerSocketKey> {
             set.insert(ListenerSocketKey {
                 addr: listen.addr.clone(),
                 ssl: listen.ssl,
+                http2: listen.http2,
                 proxy_protocol: listen.proxy_protocol,
                 reuseport: listen.reuseport,
                 backlog: listen.backlog,
@@ -3044,6 +3078,40 @@ fn collect_listener_set(cfg: &NginoraConfig) -> BTreeSet<ListenerSocketKey> {
                 sndbuf: listen.sndbuf,
                 fastopen: listen.fastopen,
                 quic: listen.quic,
+            });
+        }
+    }
+    set
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct ServerHttpSocketOverride {
+    listens: Vec<String>,
+    server_names: Vec<String>,
+    large_client_header_buffers: Option<(usize, SizeBytes)>,
+    http2_max_concurrent_streams: Option<u32>,
+    prefer_server_ciphers: bool,
+}
+
+fn collect_server_http_socket_overrides(cfg: &NginoraConfig) -> BTreeSet<ServerHttpSocketOverride> {
+    let mut set = BTreeSet::new();
+    for server in &cfg.http.servers {
+        if server.large_client_header_buffers.is_some()
+            || server.http2_max_concurrent_streams.is_some()
+            || server.ssl.prefer_server_ciphers
+        {
+            let mut listens: Vec<String> = server.listens.iter().map(|l| l.addr.clone()).collect();
+            listens.sort();
+            let mut server_names = server.server_names.clone();
+            server_names.sort();
+            set.insert(ServerHttpSocketOverride {
+                listens,
+                server_names,
+                large_client_header_buffers: server
+                    .large_client_header_buffers
+                    .map(|b| (b.count, b.size)),
+                http2_max_concurrent_streams: server.http2_max_concurrent_streams,
+                prefer_server_ciphers: server.ssl.prefer_server_ciphers,
             });
         }
     }

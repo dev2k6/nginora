@@ -30,13 +30,16 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 #[cfg(unix)]
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{Mutex as AsyncMutex, Notify, OwnedSemaphorePermit, Semaphore};
 use tracing::{debug, warn};
 
 use crate::proxy_protocol::{
     PP_V2_HEADER_LEN, PP_V2_MAX_PAYLOAD_LEN, PP_V2_SIG, ProxyProtocolScan, scan_proxy_protocol,
 };
-use crate::upstream::{ActiveConnGuard, PeerSelectInput, UpstreamPool, parse_peer_socket_addr};
+use crate::upstream::{
+    ActiveConnGuard, PeerSelectInput, UpstreamPool, canonicalize_ssrf_ip, check_ssrf_cidrs,
+    parse_peer_socket_addr,
+};
 
 /// Default `proxy_connect_timeout` for L4 stream upstreams.
 const DEFAULT_STREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
@@ -185,6 +188,10 @@ pub struct CompiledStreamSnapshot {
     pub max_connections: usize,
     /// Maximum concurrent UDP NAT sessions per listener.
     pub max_udp_sessions: usize,
+    /// SSRF CIDR blocklist enforced on dynamic `$var`/SNI `proxy_pass` targets (`NGN-AUDIT-003`).
+    pub upstream_deny_cidrs: Vec<IpNet>,
+    /// Trusted peer CIDRs permitted to inject inbound UDP HAProxy PROXY protocol headers (`NGN-AUDIT-019`).
+    pub trusted_proxy_cidrs: Vec<IpNet>,
 }
 
 impl Default for CompiledStreamSnapshot {
@@ -205,6 +212,8 @@ impl CompiledStreamSnapshot {
             var_sni_maps: AHashMap::new(),
             max_connections: DEFAULT_STREAM_MAX_CONNECTIONS,
             max_udp_sessions: DEFAULT_STREAM_MAX_UDP_SESSIONS,
+            upstream_deny_cidrs: nginora_config::default_upstream_deny_cidrs(),
+            trusted_proxy_cidrs: Vec::new(),
         }
     }
 
@@ -269,14 +278,62 @@ impl CompiledStreamSnapshot {
             var_sni_maps,
             max_connections: DEFAULT_STREAM_MAX_CONNECTIONS,
             max_udp_sessions: DEFAULT_STREAM_MAX_UDP_SESSIONS,
+            upstream_deny_cidrs: nginora_config::default_upstream_deny_cidrs(),
+            trusted_proxy_cidrs: Vec::new(),
         }
+    }
+
+    /// Overrides the SSRF deny CIDRs enforced on dynamic stream `proxy_pass` targets (`NGN-AUDIT-003`).
+    #[must_use]
+    pub fn with_upstream_deny_cidrs(mut self, cidrs: Vec<IpNet>) -> Self {
+        self.upstream_deny_cidrs = cidrs;
+        self
+    }
+
+    /// Configures trusted peer CIDRs allowed to supply inbound UDP PROXY protocol headers (`NGN-AUDIT-019`).
+    #[must_use]
+    pub fn with_trusted_proxy_cidrs(mut self, cidrs: Vec<IpNet>) -> Self {
+        self.trusted_proxy_cidrs = cidrs;
+        self
+    }
+
+    /// Resolves the active [`CompiledStreamServer`] for an immutable `(listen_addr, is_udp)` binding,
+    /// preserving listener identity even when `servers` are reordered on Tier-1 reload (`NGN-AUDIT-047`).
+    #[must_use]
+    pub fn find_server_for_listener(
+        &self,
+        listen_addr: &str,
+        is_udp: bool,
+        fallback_idx: usize,
+    ) -> Option<&CompiledStreamServer> {
+        let mut matched: Vec<&CompiledStreamServer> = self
+            .servers
+            .iter()
+            .filter(|s| {
+                s.listens
+                    .iter()
+                    .any(|l| l.udp == is_udp && l.addr == listen_addr)
+            })
+            .collect();
+        if matched.len() == 1 {
+            return matched.pop();
+        }
+        if let Some(fb) = self.servers.get(fallback_idx)
+            && fb
+                .listens
+                .iter()
+                .any(|l| l.udp == is_udp && l.addr == listen_addr)
+        {
+            return Some(fb);
+        }
+        matched.into_iter().next()
     }
 
     /// Registers an exact SNI -> upstream/address route (for `ssl_preread` routing).
     #[must_use]
     pub fn with_sni_route(mut self, sni: impl Into<String>, target: impl Into<String>) -> Self {
         let norm = normalize_sni_hostname(&sni.into());
-        if !norm.is_empty() {
+        if is_valid_sni_hostname(&norm) {
             self.sni_routes.insert(norm, target.into());
         }
         self
@@ -304,42 +361,61 @@ impl CompiledStreamSnapshot {
         sni: Option<&str>,
         client_ip: IpAddr,
     ) -> Option<String> {
+        self.resolve_target_with_origin(proxy_pass, sni, client_ip)
+            .map(|(target, _)| target)
+    }
+
+    fn resolve_target_with_origin(
+        &self,
+        proxy_pass: &str,
+        sni: Option<&str>,
+        client_ip: IpAddr,
+    ) -> Option<(String, bool)> {
         let trimmed = proxy_pass.trim();
         if trimmed.is_empty() {
             return None;
         }
+
+        let valid_sni = sni.and_then(|raw| {
+            let norm = normalize_sni_hostname(raw);
+            is_valid_sni_hostname(&norm).then_some(norm)
+        });
 
         if let Some(var_name) = trimmed.strip_prefix('$')
             && !var_name.contains(':')
             && !var_name.contains('$')
         {
             if var_name == "ssl_preread_server_name" {
-                if let Some(host) = sni {
+                if let Some(ref host) = valid_sni {
                     if let Some(mapped) = self.sni_routes.get(host) {
-                        return Some(mapped.clone());
+                        return Some((mapped.clone(), true));
                     }
-                    return Some(host.to_owned());
+                    return Some((host.clone(), true));
                 }
                 return None;
             }
             if let Some((exact, default_val)) = self.var_sni_maps.get(var_name) {
-                if let Some(host) = sni
+                if let Some(ref host) = valid_sni
                     && let Some(mapped) = exact.get(host)
                 {
-                    return Some(mapped.clone());
+                    return Some((mapped.clone(), true));
                 }
-                return default_val.clone();
+                return default_val.clone().map(|v| (v, true));
             }
-            if let Some(host) = sni
+            if let Some(ref host) = valid_sni
                 && let Some(mapped) = self.sni_routes.get(host)
             {
-                return Some(mapped.clone());
+                return Some((mapped.clone(), true));
             }
             return None;
         }
 
         if trimmed.contains('$') {
-            let sni_val = sni.unwrap_or("");
+            if trimmed.contains("$ssl_preread_server_name") && sni.is_some() && valid_sni.is_none()
+            {
+                return None;
+            }
+            let sni_val = valid_sni.as_deref().unwrap_or("");
             let ip_val = client_ip.to_string();
             let expanded = trimmed
                 .replace("$ssl_preread_server_name", sni_val)
@@ -347,15 +423,28 @@ impl CompiledStreamSnapshot {
             if expanded.is_empty() || expanded.starts_with(':') {
                 return None;
             }
-            return Some(expanded);
+            return Some((expanded, true));
         }
 
-        Some(trimmed.to_owned())
+        Some((trimmed.to_owned(), false))
     }
 }
 
 fn normalize_sni_hostname(raw: &str) -> String {
     raw.trim().trim_end_matches('.').to_ascii_lowercase()
+}
+
+fn is_valid_sni_hostname(host: &str) -> bool {
+    if host.is_empty() || host.len() > 253 {
+        return false;
+    }
+    host.split('.').all(|lbl| {
+        !lbl.is_empty()
+            && lbl.len() <= 63
+            && lbl.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            && !lbl.starts_with('-')
+            && !lbl.ends_with('-')
+    })
 }
 
 /// Result of scanning leading TLS bytes for `ClientHello` SNI (`ssl_preread`).
@@ -449,9 +538,10 @@ fn parse_sni_from_client_hello(msg: &[u8]) -> Option<Option<String>> {
                 if name_type == 0x00 {
                     let host = std::str::from_utf8(name_bytes).ok()?;
                     let norm = normalize_sni_hostname(host);
-                    if !norm.is_empty() {
+                    if is_valid_sni_hostname(&norm) {
                         return Some(Some(norm));
                     }
+                    return None;
                 }
             }
             return Some(None);
@@ -579,6 +669,7 @@ pub struct StreamProxyService {
     snapshot: Arc<ArcSwap<CompiledStreamSnapshot>>,
     prebound: Vec<BoundListener>,
     conn_semaphore: Arc<Semaphore>,
+    udp_session_semaphore: Arc<Semaphore>,
 }
 
 impl std::fmt::Debug for StreamProxyService {
@@ -594,12 +685,15 @@ impl StreamProxyService {
     /// Creates a new [`StreamProxyService`] backed by an atomic [`ArcSwap<CompiledStreamSnapshot>`].
     #[must_use]
     pub fn new(snapshot: Arc<ArcSwap<CompiledStreamSnapshot>>) -> Self {
-        let max_conns = snapshot.load().max_connections.max(1);
+        let loaded = snapshot.load();
+        let max_conns = loaded.max_connections.max(1);
+        let max_udp = loaded.max_udp_sessions.max(1);
         Self {
             name: "Nginora Stream L4".to_owned(),
             snapshot,
             prebound: Vec::new(),
             conn_semaphore: Arc::new(Semaphore::new(max_conns)),
+            udp_session_semaphore: Arc::new(Semaphore::new(max_udp)),
         }
     }
 
@@ -745,6 +839,7 @@ impl Service for StreamProxyService {
         for listener in listeners {
             let snap = Arc::clone(&self.snapshot);
             let sem = Arc::clone(&self.conn_semaphore);
+            let udp_sem = Arc::clone(&self.udp_session_semaphore);
             let sd = shutdown.clone();
             let handle = match listener {
                 BoundListener::Tcp {
@@ -770,7 +865,7 @@ impl Service for StreamProxyService {
                     socket,
                     local_addr,
                 } => tokio::spawn(run_udp_listener(
-                    server_idx, listen, socket, local_addr, snap, sem, sd,
+                    server_idx, listen, socket, local_addr, snap, udp_sem, sd,
                 )),
             };
             handles.push(handle);
@@ -925,7 +1020,7 @@ async fn handle_stream_io<S>(
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send,
 {
-    let Some(srv) = snapshot.servers.get(server_idx) else {
+    let Some(srv) = snapshot.find_server_for_listener(&listen.addr, listen.udp, server_idx) else {
         return;
     };
 
@@ -973,7 +1068,8 @@ async fn handle_stream_io<S>(
     let Some(proxy_pass) = srv.proxy_pass.as_deref() else {
         return;
     };
-    let Some(target) = snapshot.resolve_target(proxy_pass, sni.as_deref(), effective_peer.ip())
+    let Some((target, is_dynamic)) =
+        snapshot.resolve_target_with_origin(proxy_pass, sni.as_deref(), effective_peer.ip())
     else {
         debug!(peer = %effective_peer, sni = ?sni, "stream proxy_pass target resolved to empty");
         return;
@@ -982,6 +1078,7 @@ async fn handle_stream_io<S>(
     let connected = connect_stream_upstream(
         &snapshot,
         &target,
+        is_dynamic,
         effective_peer.ip(),
         sni.as_deref(),
         srv.proxy_connect_timeout,
@@ -1180,6 +1277,7 @@ fn build_hash_key_bytes(lb: &LbAlgorithm, client_ip: IpAddr, sni: Option<&str>) 
 async fn connect_stream_upstream(
     snapshot: &CompiledStreamSnapshot,
     target: &str,
+    is_dynamic: bool,
     client_ip: IpAddr,
     sni: Option<&str>,
     connect_timeout: Duration,
@@ -1205,6 +1303,8 @@ async fn connect_stream_upstream(
             match connect_pingora_socket_addr(
                 peer.socket_addr.as_ref(),
                 &peer.addr_str,
+                false,
+                &[],
                 connect_timeout,
             )
             .await
@@ -1227,18 +1327,37 @@ async fn connect_stream_upstream(
         }));
     }
 
+    if is_dynamic && target.trim().starts_with("unix:") {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "dynamic proxy_pass to unix domain socket is forbidden",
+        ));
+    }
     let (parsed, _) = parse_peer_socket_addr(target);
-    let io_stream = connect_pingora_socket_addr(parsed.as_ref(), target, connect_timeout).await?;
+    let io_stream = connect_pingora_socket_addr(
+        parsed.as_ref(),
+        target,
+        is_dynamic,
+        &snapshot.upstream_deny_cidrs,
+        connect_timeout,
+    )
+    .await?;
     Ok((io_stream, None))
 }
 
 async fn connect_pingora_socket_addr(
     addr: Option<&PingoraSocketAddr>,
     raw_addr: &str,
+    is_dynamic: bool,
+    deny_cidrs: &[IpNet],
     connect_timeout: Duration,
 ) -> io::Result<UpstreamIo> {
     match addr {
         Some(PingoraSocketAddr::Inet(sa)) => {
+            if is_dynamic {
+                check_ssrf_cidrs(raw_addr, canonicalize_ssrf_ip(sa.ip()), deny_cidrs)
+                    .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e.to_string()))?;
+            }
             let stream = tokio::time::timeout(connect_timeout, TcpStream::connect(*sa))
                 .await
                 .map_err(|_| {
@@ -1249,6 +1368,12 @@ async fn connect_pingora_socket_addr(
         }
         #[cfg(unix)]
         Some(PingoraSocketAddr::Unix(unix_path)) => {
+            if is_dynamic {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "dynamic proxy_pass to unix domain socket is forbidden",
+                ));
+            }
             let path = unix_path.as_pathname().ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidInput, "unnamed unix socket")
             })?;
@@ -1265,18 +1390,24 @@ async fn connect_pingora_socket_addr(
             "unix domain sockets are unsupported on this platform",
         )),
         None => {
-            let mut resolved =
+            let resolved: Vec<SocketAddr> =
                 tokio::time::timeout(connect_timeout, tokio::net::lookup_host(raw_addr))
                     .await
-                    .map_err(|_| {
-                        io::Error::new(io::ErrorKind::TimedOut, "upstream DNS timeout")
-                    })??;
-            let first = resolved.next().ok_or_else(|| {
-                io::Error::new(
+                    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "upstream DNS timeout"))??
+                    .collect();
+            let Some(&first) = resolved.first() else {
+                return Err(io::Error::new(
                     io::ErrorKind::AddrNotAvailable,
                     format!("upstream address '{raw_addr}' resolved to no addresses"),
-                )
-            })?;
+                ));
+            };
+            if is_dynamic {
+                for sa in &resolved {
+                    check_ssrf_cidrs(raw_addr, canonicalize_ssrf_ip(sa.ip()), deny_cidrs).map_err(
+                        |e| io::Error::new(io::ErrorKind::PermissionDenied, e.to_string()),
+                    )?;
+                }
+            }
             let stream = tokio::time::timeout(connect_timeout, TcpStream::connect(first))
                 .await
                 .map_err(|_| {
@@ -1389,9 +1520,23 @@ async fn relay_bidirectional_with_idle_timeout<C, U>(
     }
 }
 
+static NEXT_UDP_SESSION_ID: AtomicU64 = AtomicU64::new(1);
+
+fn is_trusted_udp_proxy_peer(peer_ip: IpAddr, trusted_cidrs: &[IpNet]) -> bool {
+    let canon = canonicalize_ssrf_ip(peer_ip);
+    if canon.is_loopback() {
+        return true;
+    }
+    trusted_cidrs
+        .iter()
+        .any(|net| net.contains(&canon) || net.contains(&peer_ip))
+}
+
 struct UdpNatEntry {
+    session_id: u64,
     upstream_socket: Arc<UdpSocket>,
     last_active_ms: Arc<AtomicU64>,
+    abort_notify: Arc<Notify>,
     _conn_guard: Option<ActiveConnGuard>,
     _permit: OwnedSemaphorePermit,
 }
@@ -1406,19 +1551,19 @@ async fn run_udp_listener(
     mut shutdown: ShutdownWatch,
 ) {
     let origin = Instant::now();
-    let nat_table: Arc<AsyncMutex<AHashMap<SocketAddr, UdpNatEntry>>> =
+    let nat_table: Arc<AsyncMutex<AHashMap<(SocketAddr, SocketAddr), UdpNatEntry>>> =
         Arc::new(AsyncMutex::new(AHashMap::new()));
 
     let initial_snap = snapshot.load_full();
     let initial_timeout = initial_snap
-        .servers
-        .get(server_idx)
+        .find_server_for_listener(&listen.addr, true, server_idx)
         .map_or(DEFAULT_STREAM_PROXY_TIMEOUT, |s| s.proxy_timeout);
     let reaper_interval =
         (initial_timeout / 4).clamp(MIN_UDP_REAPER_INTERVAL, MAX_UDP_REAPER_INTERVAL);
 
     let reaper_table = Arc::clone(&nat_table);
     let reaper_snap = Arc::clone(&snapshot);
+    let reaper_listen_addr = listen.addr.clone();
     let mut reaper_sd = shutdown.clone();
     let reaper_handle = tokio::spawn(async move {
         let mut ticker = tokio::time::interval(reaper_interval);
@@ -1428,8 +1573,7 @@ async fn run_udp_listener(
                 _ = ticker.tick() => {
                     let snap = reaper_snap.load_full();
                     let timeout_ms = snap
-                        .servers
-                        .get(server_idx)
+                        .find_server_for_listener(&reaper_listen_addr, true, server_idx)
                         .map_or(DEFAULT_STREAM_PROXY_TIMEOUT, |s| s.proxy_timeout)
                         .as_millis();
                     let timeout_ms = u64::try_from(timeout_ms).unwrap_or(u64::MAX).max(1);
@@ -1437,7 +1581,11 @@ async fn run_udp_listener(
                     let mut guard = reaper_table.lock().await;
                     guard.retain(|_, entry| {
                         let last = entry.last_active_ms.load(Ordering::Relaxed);
-                        now.saturating_sub(last) < timeout_ms
+                        let keep = now.saturating_sub(last) < timeout_ms;
+                        if !keep {
+                            entry.abort_notify.notify_one();
+                        }
+                        keep
                     });
                 }
             }
@@ -1452,7 +1600,7 @@ async fn run_udp_listener(
         tokio::select! {
             _ = shutdown.changed() => break,
             recv_res = listener_sock.recv_from(&mut recv_buf) => {
-                let (len, mut client_addr) = match recv_res {
+                let (len, socket_peer_addr) = match recv_res {
                     Ok(pair) => pair,
                     Err(err) => {
                         warn!(listener = %local_addr, error = %err, "stream UDP recv_from failed");
@@ -1463,8 +1611,20 @@ async fn run_udp_listener(
                 let Some(mut payload) = recv_buf.get(..len) else {
                     continue;
                 };
+                let socket_peer_ip = socket_peer_addr.ip();
+                let mut client_addr = socket_peer_addr;
+
+                let snap = snapshot.load_full();
+                let Some(srv) = snap.find_server_for_listener(&listen.addr, true, server_idx)
+                else {
+                    continue;
+                };
 
                 if listen.proxy_protocol {
+                    if !is_trusted_udp_proxy_peer(socket_peer_ip, &snap.trusted_proxy_cidrs) {
+                        debug!(peer = %socket_peer_ip, "untrusted UDP PROXY protocol peer rejected");
+                        continue;
+                    }
                     match scan_proxy_protocol(payload) {
                         ProxyProtocolScan::Complete { header_len, meta } => {
                             if let Some(pp) = meta {
@@ -1478,17 +1638,14 @@ async fn run_udp_listener(
                     }
                 }
 
-                let snap = snapshot.load_full();
-                let Some(srv) = snap.servers.get(server_idx) else {
-                    continue;
-                };
                 if !is_client_ip_allowed(&srv.access_rules, client_addr.ip()) {
                     continue;
                 }
 
+                let nat_key = (socket_peer_addr, client_addr);
                 let existing_sock = {
                     let guard = nat_table.lock().await;
-                    guard.get(&client_addr).map(|e| {
+                    guard.get(&nat_key).map(|e| {
                         e.last_active_ms.store(monotonic_ms(origin), Ordering::Relaxed);
                         Arc::clone(&e.upstream_socket)
                     })
@@ -1502,7 +1659,9 @@ async fn run_udp_listener(
                 let Some(proxy_pass) = srv.proxy_pass.as_deref() else {
                     continue;
                 };
-                let Some(target) = snap.resolve_target(proxy_pass, None, client_addr.ip()) else {
+                let Some((target, is_dynamic)) =
+                    snap.resolve_target_with_origin(proxy_pass, None, client_addr.ip())
+                else {
                     continue;
                 };
 
@@ -1510,7 +1669,7 @@ async fn run_udp_listener(
                     continue;
                 };
 
-                let (up_addr, conn_guard) = match resolve_udp_target(&snap, &target, client_addr.ip()).await {
+                let (up_addr, conn_guard) = match resolve_udp_target(&snap, &target, is_dynamic, client_addr.ip()).await {
                     Ok(pair) => pair,
                     Err(err) => {
                         debug!(target = %target, error = %err, "failed resolving UDP upstream target");
@@ -1530,28 +1689,33 @@ async fn run_udp_listener(
                 }
                 let up_sock = Arc::new(up_sock);
                 let last_active_ms = Arc::new(AtomicU64::new(monotonic_ms(origin)));
+                let abort_notify = Arc::new(Notify::new());
+                let session_id = NEXT_UDP_SESSION_ID.fetch_add(1, Ordering::Relaxed);
 
                 {
                     let mut guard = nat_table.lock().await;
-                    if guard.len() >= snap.max_udp_sessions {
-                        // Evict the oldest session to enforce bounded NAT table capacity.
-                        if let Some(oldest_key) = guard
+                    if guard.len() >= snap.max_udp_sessions
+                        && let Some(oldest_key) = guard
                             .iter()
                             .min_by_key(|(_, v)| v.last_active_ms.load(Ordering::Relaxed))
                             .map(|(k, _)| *k)
-                        {
-                            guard.remove(&oldest_key);
-                        }
+                        && let Some(evicted) = guard.remove(&oldest_key)
+                    {
+                        evicted.abort_notify.notify_one();
                     }
-                    guard.insert(
-                        client_addr,
+                    if let Some(replaced) = guard.insert(
+                        nat_key,
                         UdpNatEntry {
+                            session_id,
                             upstream_socket: Arc::clone(&up_sock),
                             last_active_ms: Arc::clone(&last_active_ms),
+                            abort_notify: Arc::clone(&abort_notify),
                             _conn_guard: conn_guard,
                             _permit: permit,
                         },
-                    );
+                    ) {
+                        replaced.abort_notify.notify_one();
+                    }
                 }
 
                 let _ = up_sock.send(payload).await;
@@ -1560,6 +1724,7 @@ async fn run_udp_listener(
                 let relay_up = Arc::clone(&up_sock);
                 let relay_table = Arc::clone(&nat_table);
                 let relay_last = Arc::clone(&last_active_ms);
+                let relay_abort = Arc::clone(&abort_notify);
                 let idle_timeout = srv.proxy_timeout;
                 let mut relay_sd = shutdown.clone();
                 tokio::spawn(async move {
@@ -1567,12 +1732,13 @@ async fn run_udp_listener(
                     loop {
                         tokio::select! {
                             _ = relay_sd.changed() => break,
+                            _ = relay_abort.notified() => break,
                             res = tokio::time::timeout(idle_timeout, relay_up.recv(&mut reply_buf)) => {
                                 match res {
                                     Ok(Ok(n)) => {
                                         relay_last.store(monotonic_ms(origin), Ordering::Relaxed);
                                         if let Some(slice) = reply_buf.get(..n)
-                                            && relay_listener.send_to(slice, client_addr).await.is_err()
+                                            && relay_listener.send_to(slice, socket_peer_addr).await.is_err()
                                         {
                                             break;
                                         }
@@ -1583,19 +1749,27 @@ async fn run_udp_listener(
                         }
                     }
                     let mut guard = relay_table.lock().await;
-                    guard.remove(&client_addr);
+                    if guard.get(&nat_key).is_some_and(|e| e.session_id == session_id) {
+                        guard.remove(&nat_key);
+                    }
                 });
             }
         }
     }
 
-    nat_table.lock().await.clear();
+    {
+        let mut guard = nat_table.lock().await;
+        for (_, entry) in guard.drain() {
+            entry.abort_notify.notify_one();
+        }
+    }
     let _ = reaper_handle.await;
 }
 
 async fn resolve_udp_target(
     snapshot: &CompiledStreamSnapshot,
     target: &str,
+    is_dynamic: bool,
     client_ip: IpAddr,
 ) -> io::Result<(SocketAddr, Option<ActiveConnGuard>)> {
     if let Some(pool) = snapshot.upstreams.get(target) {
@@ -1616,17 +1790,42 @@ async fn resolve_udp_target(
         ));
     }
 
+    if is_dynamic && target.trim().starts_with("unix:") {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "dynamic UDP proxy_pass to unix socket is forbidden",
+        ));
+    }
+
     if let Ok(sa) = target.parse::<SocketAddr>() {
+        if is_dynamic {
+            check_ssrf_cidrs(
+                target,
+                canonicalize_ssrf_ip(sa.ip()),
+                &snapshot.upstream_deny_cidrs,
+            )
+            .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e.to_string()))?;
+        }
         return Ok((sa, None));
     }
 
-    let mut resolved = tokio::net::lookup_host(target).await?;
-    let first = resolved.next().ok_or_else(|| {
-        io::Error::new(
+    let resolved: Vec<SocketAddr> = tokio::net::lookup_host(target).await?.collect();
+    let Some(&first) = resolved.first() else {
+        return Err(io::Error::new(
             io::ErrorKind::AddrNotAvailable,
             format!("UDP target '{target}' resolved to no addresses"),
-        )
-    })?;
+        ));
+    };
+    if is_dynamic {
+        for sa in &resolved {
+            check_ssrf_cidrs(
+                target,
+                canonicalize_ssrf_ip(sa.ip()),
+                &snapshot.upstream_deny_cidrs,
+            )
+            .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e.to_string()))?;
+        }
+    }
     Ok((first, None))
 }
 

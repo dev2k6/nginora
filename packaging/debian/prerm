@@ -7,7 +7,7 @@ case "$1" in
             if systemctl is-active --quiet nginora.service; then
                 systemctl stop nginora.service || true
             fi
-        elif [ -f /run/nginora/nginora.pid ]; then
+        elif [ ! -L /run/nginora/nginora.pid ] && [ -f /run/nginora/nginora.pid ]; then
             /usr/bin/nginora -s quit || true
         fi
         ;;

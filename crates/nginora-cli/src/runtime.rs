@@ -376,16 +376,17 @@ impl RuntimeHooks for ProxyAdminRuntimeHooks {
                 &effective_config.http.maps,
                 Some(overlay),
                 epoch,
-            );
+            )
+            .with_upstream_deny_cidrs(effective_config.http.upstream_deny_cidrs.clone());
             stream_sw.store(Arc::new(next_stream));
         }
 
         if let Some(ref h3_store) = self.http3_cert_store {
-            match Http3CertStore::from_nginora_config(&effective_config) {
-                Ok(next_h3) => h3_store.store(Arc::new(next_h3)),
-                Err(err) => {
-                    tracing::warn!(error = %err, "failed to reload HTTP/3 QUIC cert store on Tier-1 reload");
-                }
+            let current_h3 = h3_store.load_full();
+            if let Err(err) =
+                current_h3.reload_from_nginora_config(&effective_config, Some(&self.prefix))
+            {
+                tracing::warn!(error = %err, "failed to reload HTTP/3 QUIC cert store on Tier-1 reload");
             }
         }
 
@@ -838,8 +839,43 @@ struct PostBootstrapInitSlots {
     acme_renew_rx: Option<mpsc::Receiver<String>>,
 }
 
-/// Post-bootstrap Pingora [`BackgroundService`] executing strictly AFTER `Server::run` has
-/// completed pre-Tokio `daemonize()` and privileged listener socket inheritance/binding.
+/// Pre-listener Pingora [`BackgroundService`] executing immediately after Pingora's
+/// `BootstrapService` (which adopts any inherited Tier-2 upgrade FDs) and strictly BEFORE
+/// `ReadyAwareListeningService`, `StreamProxyService`, or `Http3Service` begins accepting traffic.
+struct BootstrapPrivilegeService {
+    config: NginoraConfig,
+    prefix: PathBuf,
+    sd_notify: SdNotify,
+}
+
+#[async_trait]
+impl BackgroundService for BootstrapPrivilegeService {
+    async fn start_with_ready_notifier(
+        &self,
+        _shutdown: ShutdownWatch,
+        notifier: ServiceReadyNotifier,
+    ) {
+        // CRITICAL (`NGN-SEC-012`, `NGN-SEC-014`, `NGN-AUDIT-032`): Complete POSIX privilege drop
+        // strictly BEFORE any HTTP, Stream, or HTTP/3 listener begins accepting connections!
+        match enforce_privilege_drop_or_abort(&self.config, &self.prefix) {
+            Ok(outcome) => {
+                tracing::debug!(?outcome, "verified pre-listener process privilege state");
+            }
+            Err(err) => {
+                tracing::error!(
+                    error = %err,
+                    "FATAL: pre-listener privilege drop failed; refusing to start listeners with elevated privileges"
+                );
+                let _ = self.sd_notify.notify_stopping();
+                std::process::exit(1);
+            }
+        }
+        notifier.notify_ready();
+    }
+}
+
+/// Post-bootstrap Pingora [`BackgroundService`] executing strictly AFTER `BootstrapPrivilegeService`
+/// and listener startup to activate Control Plane, Telemetry, PID files, and `sd_notify(READY=1)`.
 struct PostBootstrapLifecycleService {
     config: NginoraConfig,
     prefix: PathBuf,
@@ -1339,7 +1375,7 @@ fn parse_stats_from_prometheus(text: &str) -> ParsedPromStats {
     out
 }
 
-fn resolve_h3_loopback_addr(cfg: &NginoraConfig) -> SocketAddr {
+fn resolve_h3_loopback_addr(cfg: &NginoraConfig) -> (SocketAddr, bool) {
     let normalize_bind = |addr: SocketAddr| -> SocketAddr {
         match addr {
             SocketAddr::V4(v4) if v4.ip().is_unspecified() => {
@@ -1351,7 +1387,7 @@ fn resolve_h3_loopback_addr(cfg: &NginoraConfig) -> SocketAddr {
             other => other,
         }
     };
-    let mut fallback: Option<SocketAddr> = None;
+    let mut fallback: Option<(SocketAddr, bool)> = None;
     for srv in &cfg.http.servers {
         for l in &srv.listens {
             if l.quic || l.addr.starts_with("unix:") {
@@ -1360,15 +1396,15 @@ fn resolve_h3_loopback_addr(cfg: &NginoraConfig) -> SocketAddr {
             if let Ok(sock) = l.addr.parse::<SocketAddr>() {
                 let norm = normalize_bind(sock);
                 if !l.ssl {
-                    return norm;
+                    return (norm, false);
                 }
                 if fallback.is_none() {
-                    fallback = Some(norm);
+                    fallback = Some((norm, true));
                 }
             }
         }
     }
-    fallback.unwrap_or_else(|| SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 80))
+    fallback.unwrap_or_else(|| (SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 80), false))
 }
 
 fn collect_quic_listen_addrs(cfg: &NginoraConfig) -> Result<Vec<SocketAddr>, CliError> {
@@ -1471,7 +1507,8 @@ pub fn run_server_process(cli: &Cli) -> Result<(), CliError> {
                 &validated.config.http.maps,
                 Some(&initial_overlay),
                 1,
-            ),
+            )
+            .with_upstream_deny_cidrs(validated.config.http.upstream_deny_cidrs.clone()),
         )))
     } else {
         None
@@ -1479,7 +1516,9 @@ pub fn run_server_process(cli: &Cli) -> Result<(), CliError> {
 
     let quic_addrs = collect_quic_listen_addrs(&validated.config)?;
     let http3_cert_store_sw = if !quic_addrs.is_empty() {
-        let store = Http3CertStore::from_nginora_config(&validated.config)
+        let store = Http3CertStore::new();
+        store
+            .reload_from_nginora_config(&validated.config, Some(&cli.prefix))
             .map_err(|e| CliError::Validation(format!("failed to load HTTP/3 certs: {e}")))?;
         Some(Arc::new(ArcSwap::from_pointee(store)))
     } else {
@@ -1554,6 +1593,16 @@ pub fn run_server_process(cli: &Cli) -> Result<(), CliError> {
 
     let mut server = Server::new_with_opt_and_conf(Some(pingora_opt), pingora_conf);
     let bootstrap_handle = server.bootstrap_as_a_service();
+    let priv_drop_svc = background_service(
+        "Nginora Bootstrap Privilege Drop",
+        BootstrapPrivilegeService {
+            config: validated.config.clone(),
+            prefix: cli.prefix.clone(),
+            sd_notify: sd_notify.clone(),
+        },
+    );
+    let priv_drop_handle = server.add_service(priv_drop_svc);
+    priv_drop_handle.add_dependency(&bootstrap_handle);
 
     let attached_services = engine
         .attach_to_pingora_server(&mut server)
@@ -1563,23 +1612,23 @@ pub fn run_server_process(cli: &Cli) -> Result<(), CliError> {
         .iter()
         .chain(attached_services.background_handles.iter())
     {
-        handle.add_dependency(&bootstrap_handle);
+        handle.add_dependency(&priv_drop_handle);
     }
 
     let mut extra_listener_handles = Vec::new();
     if let Some(ss) = stream_snapshot_sw {
         let stream_svc = StreamProxyService::new(ss);
         let stream_handle = server.add_service(stream_svc);
-        stream_handle.add_dependency(&bootstrap_handle);
+        stream_handle.add_dependency(&priv_drop_handle);
         extra_listener_handles.push(stream_handle);
     }
     if let Some(h3_cs) = http3_cert_store_sw {
-        let h3_backend = Arc::new(LoopbackHttp1Backend::new(resolve_h3_loopback_addr(
-            &validated.config,
-        )));
+        let (h3_loopback_addr, h3_loopback_tls) = resolve_h3_loopback_addr(&validated.config);
+        let h3_backend =
+            Arc::new(LoopbackHttp1Backend::new(h3_loopback_addr).with_tls(h3_loopback_tls));
         let h3_svc = Http3Service::new(quic_addrs, h3_cs, h3_backend);
         let h3_handle = server.add_service(h3_svc);
-        h3_handle.add_dependency(&bootstrap_handle);
+        h3_handle.add_dependency(&priv_drop_handle);
         extra_listener_handles.push(h3_handle);
     }
 
@@ -1610,7 +1659,7 @@ pub fn run_server_process(cli: &Cli) -> Result<(), CliError> {
         },
     );
     let lifecycle_handle = server.add_service(lifecycle_svc);
-    lifecycle_handle.add_dependency(&bootstrap_handle);
+    lifecycle_handle.add_dependency(&priv_drop_handle);
     lifecycle_handle.add_dependencies(&attached_services.listener_handles);
     lifecycle_handle.add_dependencies(&extra_listener_handles);
 

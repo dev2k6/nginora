@@ -35,8 +35,18 @@ pub use location::{
 pub use path::{
     NormalizedUri, SplitRequestTarget, UriNormalizeError, encode_uri_path_bytes_into,
     encode_uri_path_into, encode_uri_query_param_bytes_into, is_already_clean, normalize_path,
-    normalize_request_uri, sanitize_uri_query_bytes_into, split_request_target,
+    normalize_request_uri, normalize_rewritten_path, sanitize_uri_query_bytes_into,
+    split_request_target,
 };
+
+/// Maximum compiled NFA bytecode size per regular expression (`1 MiB`, `NGN-AUDIT-064`).
+pub(crate) const MAX_REGEX_SIZE_LIMIT: usize = 1024 * 1024;
+/// Maximum compiled lazy DFA cache size per regular expression (`1 MiB`, `NGN-AUDIT-064`).
+pub(crate) const MAX_REGEX_DFA_SIZE_LIMIT: usize = 1024 * 1024;
+/// Maximum aggregate compiled NFA size for a `RegexSet` (`4 MiB`, `NGN-AUDIT-064`).
+pub(crate) const MAX_REGEX_SET_SIZE_LIMIT: usize = 4 * 1024 * 1024;
+/// Maximum aggregate lazy DFA cache size for a `RegexSet` (`2 MiB`, `NGN-AUDIT-064`).
+pub(crate) const MAX_REGEX_SET_DFA_SIZE_LIMIT: usize = 2 * 1024 * 1024;
 pub use proxy_pass::{
     CompiledDynamicUri, CompiledProxyPass, ProxyPassRewriter, ProxyScheme, ResolvedProxyPass,
 };
@@ -786,7 +796,11 @@ pub fn resolve_inherited_headers(
     }
     let mut merged = parent.to_vec();
     for c in child {
-        if let Some(existing) = merged
+        // Multi-valued `Set-Cookie` headers must append rather than overwrite prior cookies when
+        // `inherit` is enabled (`NGN-AUDIT-064`).
+        if c.name.eq_ignore_ascii_case("set-cookie") {
+            merged.push(c.clone());
+        } else if let Some(existing) = merged
             .iter_mut()
             .find(|p| p.name.eq_ignore_ascii_case(&c.name))
         {
