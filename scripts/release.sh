@@ -17,6 +17,7 @@ VERSION_TAG=""
 BUILD_HOST=""
 ARCH_MODE="auto"
 PUBLISH=0
+PUBLISH_ONLY=0
 REMOTE_SRC_DIR="/opt/nginora-src"
 GITHUB_REPO="dev2k6/nginora"
 
@@ -45,6 +46,7 @@ Options:
                         Default: all when cross-toolchain is available, else native host arch
   --build-host <host>   SSH host for Linux compilation (default: local on Linux, else zylno on macOS)
   --publish             Authenticate if needed and publish/upload dist/<version_tag>/* to GitHub Releases
+  --publish-only        Verify existing dist/<version_tag>/SHA256SUMS, generate notes, and publish without rebuilding
   -h, --help            Show this help message
 EOF
 }
@@ -86,6 +88,11 @@ parse_args() {
                 ;;
             --publish)
                 PUBLISH=1
+                shift
+                ;;
+            --publish-only)
+                PUBLISH=1
+                PUBLISH_ONLY=1
                 shift
                 ;;
             -h|--help)
@@ -734,7 +741,7 @@ curl -fsSL https://nginora.com/install.sh | sh -s -- --no-systemd
 
 - **React 19 SSR Admin Control Plane (`/dashboard`)**: Rewritten self-contained SRE control plane UI built with React 19, Vite, and Tailwind CSS v4—pre-rendered and embedded with zero runtime Node.js dependencies, strict `script-src 'self'` CSP isolation, memory-only Bearer token lifecycle, `AuthFailureLimiter` `429` backoff handling, and live telemetry/upstream/WAF/cache/ACME management.
 - **Comprehensive Security Hardening (`NGN-AUDIT-001`..`075`)**: Remediated all 75 security audit findings across proxy request smuggling/body buffering, router/FastCGI path canonicalization, WAF CRS & Redis RESP2 rate limiting, ACME SSRF/DNS pinning, Admin RBAC/mTLS/`SecretString` rehydration, telemetry control-char escaping, and CLI/packaging privilege boundaries.
-- **Nginx & Apache HTTP Compatibility + Wave 2 Capabilities**: Full support for `satisfy any | all;`, async `limit_rate` / `limit_rate_after`, `valid_referers` / `$invalid_referer`, pure-Rust `ssi*`, opt-in `.htaccess` + `allow_override` (unconditional `.ht*` `403`), hardened WebDAV `dav_methods`, `add_trailer`, L4 `stream {}`, HTTP/3 QUIC, L1+L2 disk caching, native edge auth (`auth_basic*`/`auth_jwt*`/`auth_apikey*`/`auth_hmac*`), and `wasm_filter`.
+- **Nginx & Apache HTTP Compatibility + Wave 2 Capabilities**: Full support for `satisfy any | all;`, async `limit_rate` / `limit_rate_after`, `valid_referers` / `$invalid_referer`, pure-Rust `ssi*`, opt-in `.htaccess` + `allow_override` (unconditional `.ht*` `403`), hardened WebDAV `dav_methods`, `add_trailer`, L4 `stream {{}}`, HTTP/3 QUIC, L1+L2 disk caching, native edge auth (`auth_basic*`/`auth_jwt*`/`auth_apikey*`/`auth_hmac*`), and `wasm_filter`.
 - **100% `#![forbid(unsafe_code)]` Rust Workspace**: 11 acyclic crates (Rust `1.88+`, Edition `2024`) with zero-panic hot-path lints (`unwrap_used`, `expect_used`, `panic`, `indexing_slicing` denied).
 - **Drop-In Nginx `.conf` Shell**: 5-tier `server_name`, 5-tier hybrid `location` + `matchit` parameterized routes, all 16 `proxy_pass` URI rewrite rules, and `miette` caret diagnostics (`nginora -t --strict`, `nginora audit`).
 - **Dual-Tier Zero-Downtime Reload**: Sub-millisecond lock-free `ArcSwap` Tier-1 soft reloads + Pingora `SCM_RIGHTS` FD-handoff Tier-2 binary upgrades (`nginora -s upgrade`) with `BootstrapService` -> `ReadyAwareListeningService` ordering and wire-level PROXY protocol v1/v2 + JA3/JA4 fingerprinting.
@@ -806,7 +813,19 @@ main() {
         build_local=0
     fi
 
-    if [ "$build_local" -eq 1 ]; then
+    if [ "$PUBLISH_ONLY" -eq 1 ]; then
+        local bundle_dir="${REPO_ROOT}/dist/${VERSION_TAG}"
+        [ -f "${bundle_dir}/SHA256SUMS" ] || die "Missing ${bundle_dir}/SHA256SUMS for --publish-only"
+        log "Verifying existing release bundle in ${bundle_dir}..."
+        (
+            cd "${bundle_dir}"
+            if command -v sha256sum >/dev/null 2>&1; then
+                sha256sum -c SHA256SUMS
+            else
+                shasum -a 256 -c SHA256SUMS
+            fi
+        )
+    elif [ "$build_local" -eq 1 ]; then
         build_local_linux
     else
         build_remote_ssh "$BUILD_HOST"
