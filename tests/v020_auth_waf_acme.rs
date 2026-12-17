@@ -87,16 +87,22 @@ impl ShutdownSignalWatch for TestShutdownWatch {
     }
 }
 
+static LIVE_PROXY_LOCK: std::sync::OnceLock<Arc<AsyncMutex<()>>> = std::sync::OnceLock::new();
+
 struct LiveProxyHandle {
     listen_addr: SocketAddr,
     engine: Arc<ProxyRuntimeEngine>,
     shutdown: Arc<Notify>,
     thread: Option<std::thread::JoinHandle<()>>,
     _tempdir: TempDir,
+    _lock_guard: tokio::sync::OwnedMutexGuard<()>,
 }
 
 impl LiveProxyHandle {
     async fn start_from_conf(conf: &str, listen_addr: SocketAddr) -> Result<Self, BoxError> {
+        let lock_guard = Arc::clone(LIVE_PROXY_LOCK.get_or_init(|| Arc::new(AsyncMutex::new(()))))
+            .lock_owned()
+            .await;
         let compiled = compile_from_str(conf)
             .map_err(|diags| format!("compile_from_str failed: {diags:?}"))?;
         let tempdir = TempDir::new()?;
@@ -108,6 +114,9 @@ impl LiveProxyHandle {
             telemetry,
             Http01ChallengeMap::default(),
         )?);
+        engine
+            .compiler
+            .reload_certificates_with_prefix_sync(&compiled.config, None)?;
 
         let srv_conf = ServerConf {
             threads: 1,
@@ -158,6 +167,7 @@ impl LiveProxyHandle {
                     shutdown,
                     thread: Some(thread),
                     _tempdir: tempdir,
+                    _lock_guard: lock_guard,
                 });
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -2828,6 +2838,288 @@ http {{
         ))
     );
     assert_eq!(builds.get(2), Some(&(AcmeChallenge::TlsAlpn01, None, None)));
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn sse_realtime_streaming_across_h1_h2_and_all_waf_modes() -> TestResult {
+    use openssl::asn1::Asn1Time;
+    use openssl::bn::BigNum;
+    use openssl::x509::extension::SubjectAlternativeName;
+    use openssl::x509::{X509, X509NameBuilder};
+
+    // 1. Generate ephemeral localhost TLS cert for HTTPS + HTTP/2 Pingora listener.
+    let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1)?;
+    let ec_key = EcKey::generate(&group)?;
+    let pkey = PKey::from_ec_key(ec_key)?;
+    let mut name_b = X509NameBuilder::new()?;
+    name_b.append_entry_by_text("CN", "localhost")?;
+    let name = name_b.build();
+
+    let mut cert_b = X509::builder()?;
+    cert_b.set_version(2)?;
+    let serial = BigNum::from_u32(777)?.to_asn1_integer()?;
+    cert_b.set_serial_number(&serial)?;
+    cert_b.set_subject_name(&name)?;
+    cert_b.set_issuer_name(&name)?;
+    cert_b.set_pubkey(&pkey)?;
+    let not_before = Asn1Time::days_from_now(0)?;
+    let not_after = Asn1Time::days_from_now(7)?;
+    cert_b.set_not_before(&not_before)?;
+    cert_b.set_not_after(&not_after)?;
+    let san = SubjectAlternativeName::new()
+        .dns("localhost")
+        .ip("127.0.0.1")
+        .build(&cert_b.x509v3_context(None, None))?;
+    cert_b.append_extension(san)?;
+    cert_b.sign(&pkey, MessageDigest::sha256())?;
+    let cert_pem = cert_b.build().to_pem()?;
+    let key_pem = pkey.private_key_to_pem_pkcs8()?;
+
+    let cert_dir = TempDir::new()?;
+    let cert_path = cert_dir.path().join("sse.crt");
+    let key_path = cert_dir.path().join("sse.key");
+    std::fs::write(&cert_path, &cert_pem)?;
+    std::fs::write(&key_path, &key_pem)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600))?;
+    }
+
+    // 2. Barrier-synchronized SSE upstream: holds event #2 ONLY until the client proves it
+    //    already received event #1 (proving zero buffering / zero 8KiB prefix hold!).
+    let up_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let up_addr = up_listener.local_addr()?;
+    let gate = Arc::new(Notify::new());
+    let gate_srv = Arc::clone(&gate);
+    let _up_task = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = up_listener.accept().await {
+            let gate_conn = Arc::clone(&gate_srv);
+            tokio::spawn(async move {
+                let _ = sock.set_nodelay(true);
+                let mut buf = [0_u8; 2048];
+                let Ok(n) = sock.read(&mut buf).await else {
+                    return;
+                };
+                let req_str = String::from_utf8_lossy(buf.get(..n).unwrap_or(&[]));
+                let first_line = req_str.lines().next().unwrap_or("");
+                let target = first_line.split_whitespace().nth(1).unwrap_or("/");
+
+                if target.contains("mode=cl") {
+                    let c1 = b"data: cl-1\n\n";
+                    let c2 = b"data: cl-2\n\n\n\n";
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n",
+                        c1.len() + c2.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    let _ = sock.write_all(c1).await;
+                    let _ = sock.flush().await;
+                    let _ =
+                        tokio::time::timeout(Duration::from_secs(4), gate_conn.notified()).await;
+                    let _ = sock.write_all(c2).await;
+                    let _ = sock.flush().await;
+                } else if target.contains("mode=leak") {
+                    let _ = sock
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n",
+                        )
+                        .await;
+                    let c1 = b"data: safe-1\n\n";
+                    let _ = sock
+                        .write_all(format!("{:x}\r\n", c1.len()).as_bytes())
+                        .await;
+                    let _ = sock.write_all(c1).await;
+                    let _ = sock.write_all(b"\r\n").await;
+                    let _ = sock.flush().await;
+                    let _ =
+                        tokio::time::timeout(Duration::from_secs(4), gate_conn.notified()).await;
+                    let leak = b"data: -----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAK\n\n";
+                    let _ = sock
+                        .write_all(format!("{:x}\r\n", leak.len()).as_bytes())
+                        .await;
+                    let _ = sock.write_all(leak).await;
+                    let _ = sock.write_all(b"\r\n0\r\n\r\n").await;
+                    let _ = sock.flush().await;
+                } else {
+                    let _ = sock
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: public, max-age=60\r\nTransfer-Encoding: chunked\r\n\r\n",
+                        )
+                        .await;
+                    let c1 = b"data: tick-1\n\n";
+                    let _ = sock
+                        .write_all(format!("{:x}\r\n", c1.len()).as_bytes())
+                        .await;
+                    let _ = sock.write_all(c1).await;
+                    let _ = sock.write_all(b"\r\n").await;
+                    let _ = sock.flush().await;
+                    let _ =
+                        tokio::time::timeout(Duration::from_secs(4), gate_conn.notified()).await;
+                    let c2 = b"data: tick-2\n\n";
+                    let _ = sock
+                        .write_all(format!("{:x}\r\n", c2.len()).as_bytes())
+                        .await;
+                    let _ = sock.write_all(c2).await;
+                    let _ = sock.write_all(b"\r\n0\r\n\r\n").await;
+                    let _ = sock.flush().await;
+                }
+            });
+        }
+    });
+
+    // 3. Boot Nginora HTTPS + HTTP/2 Pingora listener with `proxy_cache` + all 3 WAF modes.
+    let tls_addr = allocate_ephemeral_loopback_addr()?;
+    let conf = format!(
+        r#"
+        events {{}}
+        http {{
+            cache_zone sse_cache {{
+                memory_size 16m;
+            }}
+            server {{
+                listen {tls_addr} ssl http2 default_server;
+                server_name localhost;
+                ssl_certificate "{cert}";
+                ssl_certificate_key "{key}";
+
+                location /sse-off {{
+                    waf_mode off;
+                    proxy_cache sse_cache;
+                    proxy_cache_valid 200 10m;
+                    proxy_pass http://{up_addr};
+                }}
+                location /sse-detect {{
+                    waf_mode detect_only;
+                    proxy_cache sse_cache;
+                    proxy_cache_valid 200 10m;
+                    proxy_pass http://{up_addr};
+                }}
+                location /sse-block {{
+                    waf_mode block;
+                    proxy_cache sse_cache;
+                    proxy_cache_valid 200 10m;
+                    proxy_pass http://{up_addr};
+                }}
+            }}
+        }}
+        "#,
+        cert = cert_path.display(),
+        key = key_path.display(),
+    );
+    let _proxy = RunningNginoraProcess::start(
+        &ensure_nginora_binary()?,
+        "sse-realtime-h1-h2",
+        &conf,
+        tls_addr,
+        &BTreeMap::new(),
+    )
+    .await?;
+
+    let h1_client = reqwest::Client::builder()
+        .no_proxy()
+        .danger_accept_invalid_certs(true)
+        .http1_only()
+        .timeout(Duration::from_secs(6))
+        .build()?;
+    let h2_client = reqwest::Client::builder()
+        .no_proxy()
+        .danger_accept_invalid_certs(true)
+        .timeout(Duration::from_secs(6))
+        .build()?;
+
+    // Verify immediate streaming (event #1 arrives BEFORE barrier releases event #2!)
+    // across BOTH HTTP/1.1 TLS and HTTP/2 TLS, for BOTH chunked & Content-Length SSE upstreams,
+    // and across ALL 3 WAF modes (`off`, `detect_only`, `block`).
+    for (proto_name, client, expected_ver) in [
+        ("http1.1", &h1_client, reqwest::Version::HTTP_11),
+        ("http2", &h2_client, reqwest::Version::HTTP_2),
+    ] {
+        for path in ["/sse-off", "/sse-detect", "/sse-block"] {
+            for (mode_qs, ev1, ev2) in [
+                ("mode=chunked", "data: tick-1\n\n", "data: tick-2\n\n"),
+                ("mode=cl", "data: cl-1\n\n", "data: cl-2\n\n"),
+            ] {
+                let url = format!("https://localhost:{}{path}?{mode_qs}", tls_addr.port());
+                let mut resp = client.get(&url).send().await?;
+                assert_eq!(resp.status(), reqwest::StatusCode::OK);
+                assert_eq!(
+                    resp.version(),
+                    expected_ver,
+                    "protocol mismatch on {proto_name} {path}"
+                );
+
+                // Read until `ev1` arrives BEFORE releasing `gate`!
+                let mut first_buf = String::new();
+                while !first_buf.contains(ev1) {
+                    let chunk = tokio::time::timeout(Duration::from_secs(2), resp.chunk())
+                        .await
+                        .map_err(|_| {
+                            format!("SSE event #1 stalled on {proto_name} {path}?{mode_qs}")
+                        })??
+                        .ok_or_else(|| {
+                            format!("unexpected EOF before event #1 on {proto_name} {path}")
+                        })?;
+                    first_buf.push_str(&String::from_utf8_lossy(&chunk));
+                }
+
+                // Only NOW wake upstream to transmit event #2!
+                gate.notify_one();
+
+                let mut full_buf = first_buf;
+                while let Some(chunk) =
+                    tokio::time::timeout(Duration::from_secs(2), resp.chunk()).await??
+                {
+                    full_buf.push_str(&String::from_utf8_lossy(&chunk));
+                }
+                assert!(
+                    full_buf.contains(ev2),
+                    "missing event #2 on {proto_name} {path}?{mode_qs}: got {full_buf:?}"
+                );
+            }
+        }
+    }
+
+    // Verify mid-stream PEM leakage in `waf_mode block;` still aborts before leaking the secret!
+    for (proto_name, client) in [("http1.1", &h1_client), ("http2", &h2_client)] {
+        let url = format!("https://localhost:{}/sse-block?mode=leak", tls_addr.port());
+        let mut resp = client.get(&url).send().await?;
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+
+        let mut received = Vec::new();
+        loop {
+            let chunk = tokio::time::timeout(Duration::from_secs(2), resp.chunk())
+                .await
+                .map_err(|_| format!("timed out waiting for safe-1 on {proto_name}"))?;
+            match chunk {
+                Ok(Some(c)) => {
+                    received.extend_from_slice(&c);
+                    if received
+                        .windows(b"data: safe-1\n\n".len())
+                        .any(|w| w == b"data: safe-1\n\n")
+                    {
+                        break;
+                    }
+                }
+                Ok(None) => return Err(format!("EOF before safe-1 on {proto_name}").into()),
+                Err(e) => {
+                    return Err(format!("stream error before safe-1 on {proto_name}: {e}").into());
+                }
+            }
+        }
+
+        gate.notify_one();
+        while let Ok(Some(c)) = tokio::time::timeout(Duration::from_secs(2), resp.chunk()).await? {
+            received.extend_from_slice(&c);
+        }
+        let received_str = String::from_utf8_lossy(&received);
+        assert!(
+            !received_str.contains("PRIVATE KEY"),
+            "leaked PEM private key reached {proto_name} client: {received_str:?}"
+        );
+    }
 
     Ok(())
 }

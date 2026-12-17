@@ -26,6 +26,8 @@ use pingora_core::protocols::l4::socket::SocketAddr as PingoraSocketAddr;
 use pingora_core::server::ListenFds;
 use pingora_core::server::ShutdownWatch;
 use pingora_core::services::Service;
+use regex::{Regex, RegexBuilder};
+use smallvec::SmallVec;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 #[cfg(unix)]
@@ -171,6 +173,177 @@ impl CompiledStreamServer {
     }
 }
 
+/// Compiled target value inside a L4 `stream { map ... }` table.
+#[derive(Debug, Clone)]
+pub struct StreamMapTarget {
+    /// Raw target expression (`"127.0.0.1:18456"`, `"$ssl_preread_server_name:443"`, `"$1.internal:8443"`).
+    pub template: String,
+    /// `true` if `template` interpolates any `$` runtime variable (`NGN-AUDIT-003` SSRF check required);
+    /// `false` when the operator wrote a static literal address/upstream name.
+    pub has_vars: bool,
+}
+
+impl StreamMapTarget {
+    fn from_raw(raw: &str) -> Self {
+        Self {
+            has_vars: nginora_config::units::contains_unescaped_var(raw),
+            template: raw.to_owned(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CompiledStreamMapRegex {
+    regex: Regex,
+    target: StreamMapTarget,
+}
+
+/// Compiled `map $source $target { ... }` evaluator for L4 `stream {}` routing.
+#[derive(Debug, Clone)]
+pub struct CompiledStreamMap {
+    source: String,
+    hostnames: bool,
+    exact: AHashMap<String, StreamMapTarget>,
+    leading_wildcards: Box<[(String, StreamMapTarget)]>,
+    trailing_wildcards: Box<[(String, StreamMapTarget)]>,
+    regex_entries: Box<[CompiledStreamMapRegex]>,
+    default_target: Option<StreamMapTarget>,
+}
+
+impl CompiledStreamMap {
+    fn compile(cfg: &MapConfig) -> Self {
+        let hostnames = cfg.hostnames || cfg.source.trim() == "$ssl_preread_server_name";
+        let mut exact = AHashMap::new();
+        let mut leading = Vec::new();
+        let mut trailing = Vec::new();
+        let mut regex_entries = Vec::new();
+
+        for (raw_pat, raw_val) in &cfg.entries {
+            let target = StreamMapTarget::from_raw(raw_val);
+            if let Some(escaped_literal) = raw_pat.strip_prefix('\\') {
+                let key = if hostnames {
+                    normalize_sni_hostname(escaped_literal)
+                } else {
+                    escaped_literal.to_ascii_lowercase()
+                };
+                exact.insert(key, target);
+            } else if let Some(pat) = raw_pat.strip_prefix("~*") {
+                match RegexBuilder::new(pat)
+                    .case_insensitive(true)
+                    .size_limit(1 << 20)
+                    .dfa_size_limit(1 << 20)
+                    .build()
+                {
+                    Ok(regex) => regex_entries.push(CompiledStreamMapRegex { regex, target }),
+                    Err(err) => {
+                        warn!(pattern = pat, error = %err, "ignoring invalid stream map ~* regex")
+                    }
+                }
+            } else if let Some(pat) = raw_pat.strip_prefix('~') {
+                match RegexBuilder::new(pat)
+                    .size_limit(1 << 20)
+                    .dfa_size_limit(1 << 20)
+                    .build()
+                {
+                    Ok(regex) => regex_entries.push(CompiledStreamMapRegex { regex, target }),
+                    Err(err) => {
+                        warn!(pattern = pat, error = %err, "ignoring invalid stream map ~ regex")
+                    }
+                }
+            } else if cfg.hostnames {
+                let lower = raw_pat.trim().trim_end_matches('.').to_ascii_lowercase();
+                if let Some(suffix) = lower.strip_prefix("*.") {
+                    if !suffix.is_empty() {
+                        leading.push((format!(".{suffix}"), target));
+                    }
+                } else if let Some(domain) = lower.strip_prefix('.') {
+                    if !domain.is_empty() {
+                        exact.insert(domain.to_owned(), target.clone());
+                        leading.push((format!(".{domain}"), target));
+                    }
+                } else if let Some(prefix) = lower.strip_suffix(".*") {
+                    if !prefix.is_empty() {
+                        trailing.push((format!("{prefix}."), target));
+                    }
+                } else if !lower.is_empty() {
+                    exact.insert(lower, target);
+                }
+            } else {
+                let key = if hostnames {
+                    normalize_sni_hostname(raw_pat)
+                } else {
+                    raw_pat.to_ascii_lowercase()
+                };
+                if !key.is_empty() || !cfg.entries.is_empty() {
+                    exact.insert(key, target);
+                }
+            }
+        }
+
+        // Longest wildcard first per Nginx `map` `hostnames;` precedence.
+        leading.sort_by_key(|(pat, _)| std::cmp::Reverse(pat.len()));
+        trailing.sort_by_key(|(pat, _)| std::cmp::Reverse(pat.len()));
+
+        let default_target = cfg.default_value.as_deref().map(StreamMapTarget::from_raw);
+        Self {
+            source: cfg.source.clone(),
+            hostnames,
+            exact,
+            leading_wildcards: leading.into_boxed_slice(),
+            trailing_wildcards: trailing.into_boxed_slice(),
+            regex_entries: regex_entries.into_boxed_slice(),
+            default_target,
+        }
+    }
+
+    fn lookup<'a>(
+        &'a self,
+        input: &str,
+    ) -> Option<(&'a StreamMapTarget, Option<SmallVec<[String; 4]>>)> {
+        let lower = input.to_ascii_lowercase();
+        let norm_key = if self.hostnames {
+            lower.trim().trim_end_matches('.')
+        } else {
+            lower.as_str()
+        };
+
+        if let Some(val) = self.exact.get(norm_key) {
+            return Some((val, None));
+        }
+
+        if self.hostnames {
+            for (suffix, val) in &self.leading_wildcards {
+                if norm_key.ends_with(suffix.as_str()) && norm_key.len() > suffix.len() {
+                    return Some((val, None));
+                }
+            }
+            for (prefix, val) in &self.trailing_wildcards {
+                if norm_key.starts_with(prefix.as_str()) && norm_key.len() > prefix.len() {
+                    return Some((val, None));
+                }
+            }
+        }
+
+        for entry in &self.regex_entries {
+            if let Some(caps) = entry.regex.captures(input) {
+                if entry.target.has_vars && caps.len() > 1 {
+                    let mut extracted = SmallVec::new();
+                    for idx in 1..caps.len().min(10) {
+                        let val = caps
+                            .get(idx)
+                            .map_or_else(String::new, |m| m.as_str().to_owned());
+                        extracted.push(val);
+                    }
+                    return Some((&entry.target, Some(extracted)));
+                }
+                return Some((&entry.target, None));
+            }
+        }
+
+        self.default_target.as_ref().map(|t| (t, None))
+    }
+}
+
 /// Immutable compiled L4 `stream {}` snapshot swapped atomically via `ArcSwap` for Tier-1 hot-reload.
 #[derive(Debug, Clone)]
 pub struct CompiledStreamSnapshot {
@@ -184,6 +357,8 @@ pub struct CompiledStreamSnapshot {
     pub sni_routes: AHashMap<String, String>,
     /// Variable map tables (`$var_name` -> `(sni -> target, default)`).
     pub var_sni_maps: AHashMap<String, (AHashMap<String, String>, Option<String>)>,
+    /// Full compiled L4 `map` tables supporting exact, `hostnames;` wildcards, `~`/`~*` regexes, and `default`.
+    pub var_maps: AHashMap<String, CompiledStreamMap>,
     /// Maximum concurrent L4 connections allowed by the connection semaphore.
     pub max_connections: usize,
     /// Maximum concurrent UDP NAT sessions per listener.
@@ -210,6 +385,7 @@ impl CompiledStreamSnapshot {
             servers: Vec::new(),
             sni_routes: AHashMap::new(),
             var_sni_maps: AHashMap::new(),
+            var_maps: AHashMap::new(),
             max_connections: DEFAULT_STREAM_MAX_CONNECTIONS,
             max_udp_sessions: DEFAULT_STREAM_MAX_UDP_SESSIONS,
             upstream_deny_cidrs: nginora_config::default_upstream_deny_cidrs(),
@@ -224,7 +400,8 @@ impl CompiledStreamSnapshot {
     }
 
     /// Compiles a [`CompiledStreamSnapshot`] from `StreamConfig`, optional `MapConfig`s
-    /// (supporting `map $ssl_preread_server_name $backend { ... }`), and an optional overlay.
+    /// (supporting `map $ssl_preread_server_name $backend { ... }` in `stream {}` or `http {}`),
+    /// and an optional overlay.
     #[must_use]
     pub fn compile_with_maps(
         cfg: &StreamConfig,
@@ -255,9 +432,18 @@ impl CompiledStreamSnapshot {
 
         let mut sni_routes = AHashMap::new();
         let mut var_sni_maps = AHashMap::new();
-        for m in maps {
+        let mut var_maps = AHashMap::new();
+
+        // Compile `stream { map ... }` blocks first, then any fallback `http { map ... }` definitions.
+        for m in cfg.maps.iter().chain(maps.iter()) {
+            let target_var = m.target.trim().trim_start_matches('$').to_owned();
+            if target_var.is_empty() || var_maps.contains_key(&target_var) {
+                continue;
+            }
+            let compiled_map = CompiledStreamMap::compile(m);
+            var_maps.insert(target_var.clone(), compiled_map);
+
             if m.source.trim() == "$ssl_preread_server_name" {
-                let target_var = m.target.trim().trim_start_matches('$').to_owned();
                 let mut exact = AHashMap::new();
                 for (k, v) in &m.entries {
                     let norm = normalize_sni_hostname(k);
@@ -276,6 +462,7 @@ impl CompiledStreamSnapshot {
             servers,
             sni_routes,
             var_sni_maps,
+            var_maps,
             max_connections: DEFAULT_STREAM_MAX_CONNECTIONS,
             max_udp_sessions: DEFAULT_STREAM_MAX_UDP_SESSIONS,
             upstream_deny_cidrs: nginora_config::default_upstream_deny_cidrs(),
@@ -376,10 +563,16 @@ impl CompiledStreamSnapshot {
             return None;
         }
 
-        let valid_sni = sni.and_then(|raw| {
-            let norm = normalize_sni_hostname(raw);
-            is_valid_sni_hostname(&norm).then_some(norm)
-        });
+        let invalid_sni = sni.is_some()
+            && sni.is_none_or(|raw| !is_valid_sni_hostname(&normalize_sni_hostname(raw)));
+        let valid_sni = if invalid_sni {
+            None
+        } else {
+            sni.and_then(|raw| {
+                let norm = normalize_sni_hostname(raw);
+                is_valid_sni_hostname(&norm).then_some(norm)
+            })
+        };
 
         if let Some(var_name) = trimmed.strip_prefix('$')
             && !var_name.contains(':')
@@ -394,13 +587,26 @@ impl CompiledStreamSnapshot {
                 }
                 return None;
             }
+            if let Some((resolved, is_dyn)) =
+                self.eval_stream_map(var_name, valid_sni.as_deref(), invalid_sni, client_ip, 0)
+            {
+                let res_trimmed = resolved.trim();
+                if res_trimmed.is_empty() || res_trimmed.starts_with(':') {
+                    return None;
+                }
+                return Some((res_trimmed.to_owned(), is_dyn));
+            }
             if let Some((exact, default_val)) = self.var_sni_maps.get(var_name) {
                 if let Some(ref host) = valid_sni
                     && let Some(mapped) = exact.get(host)
                 {
-                    return Some((mapped.clone(), true));
+                    let has_vars = nginora_config::units::contains_unescaped_var(mapped);
+                    return Some((mapped.clone(), has_vars));
                 }
-                return default_val.clone().map(|v| (v, true));
+                return default_val.clone().map(|v| {
+                    let has_vars = nginora_config::units::contains_unescaped_var(&v);
+                    (v, has_vars)
+                });
             }
             if let Some(ref host) = valid_sni
                 && let Some(mapped) = self.sni_routes.get(host)
@@ -411,22 +617,163 @@ impl CompiledStreamSnapshot {
         }
 
         if trimmed.contains('$') {
-            if trimmed.contains("$ssl_preread_server_name") && sni.is_some() && valid_sni.is_none()
-            {
+            let expanded = self.expand_stream_template(
+                trimmed,
+                valid_sni.as_deref(),
+                invalid_sni,
+                client_ip,
+                None,
+                0,
+            )?;
+            let exp_trimmed = expanded.trim();
+            if exp_trimmed.is_empty() || exp_trimmed.starts_with(':') {
                 return None;
             }
-            let sni_val = valid_sni.as_deref().unwrap_or("");
-            let ip_val = client_ip.to_string();
-            let expanded = trimmed
-                .replace("$ssl_preread_server_name", sni_val)
-                .replace("$remote_addr", &ip_val);
-            if expanded.is_empty() || expanded.starts_with(':') {
-                return None;
-            }
-            return Some((expanded, true));
+            return Some((exp_trimmed.to_owned(), true));
         }
 
         Some((trimmed.to_owned(), false))
+    }
+
+    fn eval_stream_map(
+        &self,
+        var_name: &str,
+        valid_sni: Option<&str>,
+        invalid_sni: bool,
+        client_ip: IpAddr,
+        depth: u8,
+    ) -> Option<(String, bool)> {
+        if depth >= 8 {
+            return None;
+        }
+        let map = self.var_maps.get(var_name)?;
+        let src_val = if map.source.contains('$') {
+            self.expand_stream_template(
+                &map.source,
+                valid_sni,
+                false,
+                client_ip,
+                None,
+                depth.saturating_add(1),
+            )
+            .unwrap_or_default()
+        } else {
+            map.source.clone()
+        };
+
+        let (target, captures) = map.lookup(&src_val)?;
+        if !target.has_vars {
+            return Some((target.template.clone(), false));
+        }
+        let expanded = self.expand_stream_template(
+            &target.template,
+            valid_sni,
+            invalid_sni,
+            client_ip,
+            captures.as_deref(),
+            depth.saturating_add(1),
+        )?;
+        Some((expanded, true))
+    }
+
+    fn expand_stream_template(
+        &self,
+        tpl: &str,
+        valid_sni: Option<&str>,
+        invalid_sni: bool,
+        client_ip: IpAddr,
+        captures: Option<&[String]>,
+        depth: u8,
+    ) -> Option<String> {
+        let mut out = String::with_capacity(tpl.len());
+        let bytes = tpl.as_bytes();
+        let mut i = 0;
+
+        while let Some(&b) = bytes.get(i) {
+            if b == b'\\' && bytes.get(i + 1) == Some(&b'$') {
+                out.push('$');
+                i += 2;
+                continue;
+            }
+            if b != b'$' {
+                let ch = tpl.get(i..)?.chars().next()?;
+                out.push(ch);
+                i += ch.len_utf8();
+                continue;
+            }
+
+            let after_dollar = i + 1;
+            let (var_name, next_i) = if bytes.get(after_dollar) == Some(&b'{') {
+                let start = after_dollar + 1;
+                let mut end = start;
+                while let Some(&c) = bytes.get(end) {
+                    if c == b'}' {
+                        break;
+                    }
+                    end += 1;
+                }
+                if bytes.get(end) == Some(&b'}') {
+                    (tpl.get(start..end).unwrap_or(""), end + 1)
+                } else {
+                    ("", after_dollar)
+                }
+            } else if let Some(&digit) = bytes.get(after_dollar)
+                && digit.is_ascii_digit()
+            {
+                (
+                    tpl.get(after_dollar..after_dollar + 1).unwrap_or(""),
+                    after_dollar + 1,
+                )
+            } else {
+                let start = after_dollar;
+                let mut end = start;
+                while let Some(&c) = bytes.get(end) {
+                    if c.is_ascii_alphanumeric() || c == b'_' {
+                        end += 1;
+                    } else {
+                        break;
+                    }
+                }
+                (tpl.get(start..end).unwrap_or(""), end)
+            };
+
+            if var_name.is_empty() {
+                out.push('$');
+                i = after_dollar;
+                continue;
+            }
+
+            match var_name {
+                "ssl_preread_server_name" => {
+                    if invalid_sni {
+                        return None;
+                    }
+                    out.push_str(valid_sni.unwrap_or(""));
+                }
+                "remote_addr" => out.push_str(&client_ip.to_string()),
+                d if d.len() == 1 && d.as_bytes().first().is_some_and(u8::is_ascii_digit) => {
+                    if let Ok(idx) = d.parse::<usize>()
+                        && idx >= 1
+                        && let Some(cap) = captures.and_then(|c| c.get(idx - 1))
+                    {
+                        if invalid_sni {
+                            return None;
+                        }
+                        out.push_str(cap);
+                    }
+                }
+                other => {
+                    if let Some((val, _)) =
+                        self.eval_stream_map(other, valid_sni, invalid_sni, client_ip, depth)
+                    {
+                        out.push_str(&val);
+                    }
+                }
+            }
+            i = next_i;
+        }
+
+        Some(out)
     }
 }
 
@@ -1835,7 +2182,11 @@ pub fn compile_stream_snapshot_from_upstreams(
     upstreams: BTreeMap<String, nginora_config::UpstreamConfig>,
     servers: Vec<StreamServerConfig>,
 ) -> CompiledStreamSnapshot {
-    let cfg = StreamConfig { upstreams, servers };
+    let cfg = StreamConfig {
+        upstreams,
+        maps: Vec::new(),
+        servers,
+    };
     CompiledStreamSnapshot::compile(&cfg, None)
 }
 
@@ -2022,6 +2373,7 @@ mod tests {
         let snap = Arc::new(ArcSwap::from_pointee(CompiledStreamSnapshot::compile(
             &StreamConfig {
                 upstreams: BTreeMap::new(),
+                maps: Vec::new(),
                 servers,
             },
             None,
@@ -2333,6 +2685,64 @@ mod tests {
                 header_len: v2.len(),
                 meta: Some(crate::proxy::ProxyProtocolClientMeta { client_addr: src }),
             }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn stream_map_wildcards_regex_and_static_vs_dynamic_ssrf_origin() -> TestResult {
+        let map_cfg = MapConfig {
+            source: "$ssl_preread_server_name".to_owned(),
+            target: "tls_backend".to_owned(),
+            hostnames: true,
+            default_value: Some("127.0.0.1:18459".to_owned()),
+            entries: vec![
+                ("news.test".to_owned(), "127.0.0.1:18456".to_owned()),
+                (".api.news.test".to_owned(), "127.0.0.1:18457".to_owned()),
+                ("*.edge.news.test".to_owned(), "127.0.0.1:18458".to_owned()),
+                (
+                    "~*^shard-([0-9]+)\\.dyn\\.test$".to_owned(),
+                    "$1.internal:8443".to_owned(),
+                ),
+            ],
+        };
+
+        let snap = CompiledStreamSnapshot::compile(
+            &StreamConfig {
+                upstreams: BTreeMap::new(),
+                maps: vec![map_cfg],
+                servers: Vec::new(),
+            },
+            None,
+        );
+        let lo: IpAddr = "127.0.0.1".parse()?;
+
+        // Static operator literal -> is_dynamic MUST be false (loopback literal allowed).
+        assert_eq!(
+            snap.resolve_target_with_origin("$tls_backend", Some("NEWS.TEST."), lo),
+            Some(("127.0.0.1:18456".to_owned(), false))
+        );
+        assert_eq!(
+            snap.resolve_target_with_origin("$tls_backend", Some("api.news.test"), lo),
+            Some(("127.0.0.1:18457".to_owned(), false))
+        );
+        assert_eq!(
+            snap.resolve_target_with_origin("$tls_backend", Some("v2.api.news.test"), lo),
+            Some(("127.0.0.1:18457".to_owned(), false))
+        );
+        assert_eq!(
+            snap.resolve_target_with_origin("$tls_backend", Some("cdn.edge.news.test"), lo),
+            Some(("127.0.0.1:18458".to_owned(), false))
+        );
+        assert_eq!(
+            snap.resolve_target_with_origin("$tls_backend", Some("unknown.example"), lo),
+            Some(("127.0.0.1:18459".to_owned(), false))
+        );
+
+        // Variable-interpolated regex capture target -> is_dynamic MUST be true (SSRF guard enforced).
+        assert_eq!(
+            snap.resolve_target_with_origin("$tls_backend", Some("shard-42.dyn.test"), lo),
+            Some(("42.internal:8443".to_owned(), true))
         );
         Ok(())
     }

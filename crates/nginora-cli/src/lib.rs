@@ -39,9 +39,9 @@ pub use lifecycle::{
     check_privilege_id_invariants, ensure_secure_runtime_parent_dir,
     ensure_secure_upgrade_sock_parent_dir, is_currently_root, posix_signal_for_action,
     prepare_runtime_dirs_before_drop, process_is_alive, read_pid_file, resolve_prefix_path,
-    resolve_privilege_target, send_posix_signal, validate_privileged_user_policy,
-    validate_runtime_security_paths, verify_or_drop_privileges, verify_post_drop_privilege_state,
-    write_pid_file_atomic,
+    resolve_privilege_target, resolve_startup_binary_path, send_posix_signal,
+    strip_deleted_exe_suffix, validate_privileged_user_policy, validate_runtime_security_paths,
+    verify_or_drop_privileges, verify_post_drop_privilege_state, write_pid_file_atomic,
 };
 pub use runtime::{
     ProxyAdminHooksInit, ProxyAdminRuntimeHooks, enforce_privilege_drop_or_abort,

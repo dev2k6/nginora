@@ -598,7 +598,7 @@ dependencies = [
 
 [[package]]
 name = "nginora-ast"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "miette",
  "serde",
@@ -607,7 +607,7 @@ dependencies = [
 
 [[package]]
 name = "nginora-config"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "getrandom 0.3.4",
  "glob",
@@ -625,7 +625,7 @@ dependencies = [
 
 [[package]]
 name = "nginora-fastcgi"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "bytes",
  "nginora-config",
@@ -651,7 +651,7 @@ dependencies = [
 
 [[package]]
 name = "nginora-router"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "ahash",
  "bytes",
@@ -666,7 +666,7 @@ dependencies = [
 
 [[package]]
 name = "nginora-waf"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "ahash",
  "aho-corasick",

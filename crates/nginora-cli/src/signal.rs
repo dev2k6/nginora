@@ -34,7 +34,7 @@ use crate::diagnostics::{
 use crate::lifecycle::{
     LifecycleError, OverlayHandoff, RollbackRingBuffer, SdNotify, apply_global_directives,
     is_unix_socket_ready, process_is_alive, read_pid_file_allowing_self, resolve_prefix_path,
-    validate_runtime_security_paths, verify_daemon_pid_transition,
+    strip_deleted_exe_suffix, validate_runtime_security_paths, verify_daemon_pid_transition,
 };
 
 /// POSIX and synthetic lifecycle events handled by [`SignalOrchestrator`] and
@@ -864,13 +864,7 @@ impl SignalOrchestrator {
             remove_stale_upgrade_sock_no_follow(&upgrade_sock_path);
         }
 
-        let exe = match &self.options.binary_path {
-            Some(p) => p.clone(),
-            None => std::env::current_exe().map_err(|err| ReloadError::UpgradeFailed {
-                code: DiagnosticCode::E0402,
-                reason: format!("failed to resolve current executable path: {err}"),
-            })?,
-        };
+        let exe = resolve_upgrade_executable(self.options.binary_path.as_deref())?;
 
         let mut cmd = ProcessCommand::new(&exe);
         cmd.args(self.build_tier2_upgrade_args())
@@ -1169,6 +1163,30 @@ impl SignalOrchestrator {
             }
         }
     }
+}
+
+pub(crate) fn resolve_upgrade_executable(
+    binary_path: Option<&Path>,
+) -> Result<PathBuf, ReloadError> {
+    if let Some(configured) = binary_path {
+        let clean = strip_deleted_exe_suffix(configured);
+        if clean.exists() {
+            return Ok(clean);
+        }
+        if let Ok(cur) = std::env::current_exe() {
+            let cur_clean = strip_deleted_exe_suffix(&cur);
+            if cur_clean.exists() {
+                return Ok(cur_clean);
+            }
+        }
+        return Ok(clean);
+    }
+
+    let exe = std::env::current_exe().map_err(|err| ReloadError::UpgradeFailed {
+        code: DiagnosticCode::E0402,
+        reason: format!("failed to resolve current executable path: {err}"),
+    })?;
+    Ok(strip_deleted_exe_suffix(&exe))
 }
 
 fn map_admin_error_to_reload(err: AdminError) -> ReloadError {
@@ -1650,6 +1668,24 @@ mod tests {
         ));
         assert!(!handoff3.load(Ordering::Acquire));
 
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_upgrade_executable_strips_deleted_suffix_when_target_exists() -> TestResult {
+        let dir = TempDir::new()?;
+        let live_bin = dir.path().join("nginora");
+        fs::write(&live_bin, b"#!/bin/sh\n")?;
+        let deleted_view = PathBuf::from(format!("{} (deleted)", live_bin.display()));
+        let resolved = resolve_upgrade_executable(Some(&deleted_view))?;
+        assert_eq!(resolved, live_bin);
+
+        let resolved_current = resolve_upgrade_executable(None)?;
+        assert!(
+            !resolved_current.to_string_lossy().ends_with(" (deleted)"),
+            "resolved executable must not retain procfs deleted suffix: {}",
+            resolved_current.display()
+        );
         Ok(())
     }
 }

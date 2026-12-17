@@ -1,12 +1,12 @@
-# Nginora v0.1.4 Implementation & Nginx Compatibility Report
+# Nginora v0.1.5 Implementation & Nginx Compatibility Report
 
-> **Verification Baseline**: Audited directly against the security-hardened 11-crate Rust workspace (`v0.1.4` feature baseline, Rust Edition 2024, MSRV `1.88`, Pingora `>= 0.9.1`, **75/75 white-box security findings `NGN-SEC-001`..`075` & `NGN-AUDIT-001`..`075` remediated**) with full `P0`/`P1`/`P2`/`P3` implementation coverage across L4 `stream {}`, HTTP/3 QUIC, L1+L2 disk caching, native edge auth (`auth_basic*`, `auth_jwt*`, `auth_apikey*`, `auth_hmac*`), `satisfy`, `limit_rate*`, `valid_referers`/`$invalid_referer`, `ssi*`, opt-in `.htaccess`/`allow_override`, WebDAV `dav_*`, `add_trailer`, `wasm_filter`, GeoIP `.mmdb`, Redis RESP2 GCRA, AWS Route53 SigV4 ACME, `syslog:` / reopenable `error_log` / OTLP gRPC `:4317`, `nginora top`, React 19 `/dashboard`, and `cluster {}` sync.
+> **Verification Baseline**: Audited directly against the security-hardened 11-crate Rust workspace (`v0.1.5` feature baseline, Rust Edition 2024, MSRV `1.88`, Pingora `>= 0.9.1`, **75/75 white-box security findings `NGN-SEC-001`..`075` & `NGN-AUDIT-001`..`075` remediated**) with full `P0`/`P1`/`P2`/`P3` implementation coverage across L4 `stream {}` (including `stream { map ... }`), HTTP/3 QUIC, zero-hold HTTP/1.1 & HTTP/2 SSE streaming across all WAF modes, L1+L2 disk caching, native edge auth (`auth_basic*`, `auth_jwt*`, `auth_apikey*`, `auth_hmac*`), `satisfy`, `limit_rate*`, `valid_referers`/`$invalid_referer`, `ssi*`, opt-in `.htaccess`/`allow_override`, WebDAV `dav_*`, `add_trailer`, `wasm_filter`, GeoIP `.mmdb`, Redis RESP2 GCRA, AWS Route53 SigV4 ACME, `syslog:` / reopenable `error_log` / OTLP gRPC `:4317`, `nginora top`, React 19 `/dashboard`, and `cluster {}` sync.
 
 ---
 
 ## 1. Executive Summary
 
-| Verification Dimension | Target / Spec | Verified `v0.1.4` Status | Source of Truth |
+| Verification Dimension | Target / Spec | Verified `v0.1.5` Status | Source of Truth |
 | :--- | :---: | :---: | :--- |
 | Workspace Crates (Acyclic Layers 0–5) | 11 crates (+ root workspace) | **11 / 11 Implemented & Verified** | `crates/nginora-*/src/**` |
 | White-Box Security Remediations (`NGN-SEC-001`..`075`) | 75 | **75 / 75 Remediated & Regression-Tested** | All 11 crates + `tests/*` |
@@ -34,12 +34,12 @@ Status legend:
 
 ### 2.1 Core Nginx Directives by Context
 
-| Context | Directives | Spec Tier | `v0.1.4` Status | Implementation Notes |
+| Context | Directives | Spec Tier | `v0.1.5` Status | Implementation Notes |
 | :--- | :--- | :-: | :-: | :--- |
 | `main` | `worker_processes`, `user`, `pid`, `error_log`, `include`, `daemon` | Tier 1 | **Implemented** | Pre-Tokio `ServerConf::daemon` + Tier-2 `SIGUSR2` double-fork grandchild PID handoff, fail-closed pre-serve POSIX privilege drop, `error_log` file (`0640` `O_NOFOLLOW`) / `stderr` / `stdout` / `off` / `syslog:server=...` + `SIGUSR1` atomic FD reopen (`ArcSwap`), sorted glob `include` |
 | `main` | `worker_rlimit_nofile`, `pcre_jit`, `timer_resolution`, `working_directory`, `env`, `thread_pool`, `lock_file`, `master_process`, `worker_priority`, `worker_cpu_affinity`, `worker_shutdown_timeout`, `ssl_engine` | Tier 3 | **Compat No-Op** | Emits `NGN-I0301`; Tokio/Pingora manages OS runtime resources |
 | `main` | `load_module`, `mail`, `*_by_lua_*`, `perl*` | Unsupported | **Unsupported (`NGN-E0199`)** | Rejected fail-closed with native Nginora / `wasm_filter` migration guidance |
-| `main` | `stream {}` (`listen [udp] [proxy_protocol] [ssl_preread] [reuseport] [ssl]`, `upstream {}`, `server {}`, `proxy_pass`, `proxy_protocol`, `ssl_preread`, `proxy_connect_timeout`, `proxy_timeout`, `allow`/`deny`, `ssl_*`) | Tier 1/2 | **Implemented** | L4 TCP/UDP `StreamProxyService` with TLS `ClientHello` SNI peeking (`$ssl_preread_server_name`), inbound/outbound PROXY protocol v1/v2, CIDR ACLs, and UDP NAT sessions |
+| `main` | `stream {}` (`listen [udp] [proxy_protocol] [ssl_preread] [reuseport] [ssl]`, `map {}`, `upstream {}`, `server {}`, `proxy_pass`, `proxy_protocol`, `ssl_preread`, `proxy_connect_timeout`, `proxy_timeout`, `allow`/`deny`, `ssl_*`) | Tier 1/2 | **Implemented** | L4 TCP/UDP `StreamProxyService` with TLS `ClientHello` SNI peeking (`$ssl_preread_server_name`), L4 `map` (`hostnames;`, regexes, `default`), inbound/outbound PROXY protocol v1/v2, CIDR ACLs, and UDP NAT sessions |
 | `events` | `worker_connections` | Tier 1 | **Implemented** | Maps to downstream connection budget |
 | `events` | `use`, `multi_accept`, `accept_mutex`, `accept_mutex_delay`, `worker_aio_requests`, `debug_connection` | Tier 3 | **Compat No-Op** | Emits `NGN-I0301`; Tokio epoll/kqueue handles natively |
 | `http` | `default_type`, `types {}`, `charset` | Tier 1 | **Implemented** | Defaults to `text/plain` with C Nginx `ngx_http_core_default_types` (`html`/`htm`/`shtml`/`gif`/`jpg`) parity |
@@ -75,7 +75,7 @@ Status legend:
 
 ### 2.2 Nginora First-Class Extensions
 
-| Context | Extension Block / Directive | `v0.1.4` Status | Verified By |
+| Context | Extension Block / Directive | `v0.1.5` Status | Verified By |
 | :--- | :--- | :-: | :--- |
 | `main` | `upgrade_sock`, `grace_period_seconds`, `graceful_shutdown_timeout_seconds`, `auto_upgrade_on_listener_change`, `shutdown_on_sigterm` | **Implemented** | `nginora-cli`, `tests/reload_zero_drop.rs` |
 | `main` | `admin_api {}` (`listen`, `ssl_*`, `allow_api_config_push`, `overlay_state_file`, `audit_log`, `rollback_history_size`, `bearer_token`) | **Implemented** | `nginora-admin`, `tests/admin_api_integration.rs` |

@@ -642,6 +642,14 @@ pub struct NginoraCtx {
     pub outbound_waf_buffer: Option<BytesMut>,
     /// Held-back outbound response chunks buffered while initial `8 KiB` outbound WAF runs (`NGN-AUDIT-014`).
     pub pending_outbound_body: BytesMut,
+    /// Rolling total response bytes fed into streaming outbound WAF inspection for `unbuffered_stream`.
+    pub outbound_waf_stream_bytes: usize,
+    /// Accumulated distinct rule score across rolling streaming outbound WAF chunks.
+    pub outbound_waf_score: u32,
+    /// Whether response headers have already been evaluated by rolling outbound WAF inspection.
+    pub outbound_waf_headers_checked: bool,
+    /// Distinct CRS rule IDs already triggered during rolling streaming outbound WAF inspection.
+    pub outbound_waf_matched_rules: SmallVec<[u32; 4]>,
     /// Whether outbound WAF response inspection has already executed.
     pub outbound_waf_checked: bool,
     /// Active `events { worker_connections }` concurrency permit held until request completion.
@@ -2409,6 +2417,10 @@ impl ProxyHttp for NginoraProxy {
             response_sub_filter: None,
             outbound_waf_buffer: None,
             pending_outbound_body: BytesMut::new(),
+            outbound_waf_stream_bytes: 0,
+            outbound_waf_score: 0,
+            outbound_waf_headers_checked: false,
+            outbound_waf_matched_rules: SmallVec::new(),
             outbound_waf_checked: false,
             worker_conn_permit: None,
             worker_conn_rejected: false,
@@ -4514,8 +4526,15 @@ impl ProxyHttp for NginoraProxy {
             return Ok(());
         }
         // NGN-SEC-003 & NGN-AUDIT-020: Bypass shared cache on `Authorization`, `auth_apikey`,
-        // `auth_hmac` credentials, or truthy `proxy_cache_bypass`!
-        if ctx.cache_status == CacheStatus::Bypass
+        // `auth_hmac` credentials, explicit SSE requests, or truthy `proxy_cache_bypass`!
+        let accept_sse_only = session
+            .req_header()
+            .headers
+            .get(header::ACCEPT)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("text/event-stream"));
+        if accept_sse_only
+            || ctx.cache_status == CacheStatus::Bypass
             || request_has_sensitive_auth_header(
                 session.req_header(),
                 Some(route_ext),
@@ -4624,7 +4643,8 @@ impl ProxyHttp for NginoraProxy {
         // NGN-SEC-003: Enforce RFC 9111 shared-cache safety (`Set-Cookie`, `Vary: *`,
         // `Cache-Control: private|no-store|no-cache|max-age=0|s-maxage=0`, `Pragma: no-cache`,
         // expired `Expires`) AND `proxy_no_cache`!
-        if ctx.request_no_cache || !is_rfc9111_response_cacheable(resp) {
+        // Never cache unbuffered streams (SSE / `X-Accel-Buffering: no`) or non-cacheable RFC 9111 responses.
+        if ctx.unbuffered_stream || ctx.request_no_cache || !is_rfc9111_response_cacheable(resp) {
             return Ok(pingora_cache::RespCacheable::Uncacheable(
                 pingora_cache::NoCacheReason::OriginNotCache,
             ));
@@ -5270,24 +5290,24 @@ impl ProxyHttp for NginoraProxy {
 
         ctx.upstream_resp_headers = collect_response_headers(upstream_response);
 
-        if let Some(r_ext) = route_ext {
-            if upstream_response
-                .headers
-                .get("x-accel-buffering")
-                .and_then(|v| v.to_str().ok())
-                .is_some_and(|v| v.trim().eq_ignore_ascii_case("no"))
-            {
-                ctx.unbuffered_stream = true;
-            }
-            if upstream_response
+        let is_x_accel_no = has_x_accel_no_buffering(&upstream_response.headers);
+        let is_sse_resp = is_sse_content_type(
+            upstream_response
                 .headers
                 .get(header::CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok())
-                .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("text/event-stream"))
-            {
-                ctx.unbuffered_stream = true;
+                .and_then(|v| v.to_str().ok()),
+        );
+        if is_x_accel_no || is_sse_resp {
+            ctx.unbuffered_stream = true;
+            let is_head_req = session.req_header().method == http::Method::HEAD;
+            if !is_head_req && status >= 200 && status != 204 && status != 304 {
+                // Force chunked/unbuffered framing instead of fixed `Content-Length` so Pingora's
+                // HTTP/1.1 `L4Stream` `BufWriter` flushes every SSE chunk immediately.
+                upstream_response.remove_header(&header::CONTENT_LENGTH);
             }
+        }
 
+        if let Some(r_ext) = route_ext {
             for hidden in r_ext.hide_headers.iter() {
                 if !r_ext.pass_headers.contains(hidden) {
                     upstream_response.remove_header(hidden);
@@ -5615,10 +5635,33 @@ impl ProxyHttp for NginoraProxy {
             .and_then(|v| v.to_str().ok())
             .map(str::to_owned);
 
+        let is_streaming_sse_or_no_buf = is_sse_content_type(resp_ct.as_deref())
+            || has_x_accel_no_buffering(&upstream_response.headers);
+        if is_streaming_sse_or_no_buf {
+            ctx.unbuffered_stream = true;
+            if !ctx.intercepted_error_active
+                && !is_head_req
+                && resp_status >= 200
+                && resp_status != 204
+                && resp_status != 304
+            {
+                upstream_response.remove_header(&header::CONTENT_LENGTH);
+                if upstream_response
+                    .headers
+                    .get(header::TRANSFER_ENCODING)
+                    .is_none()
+                {
+                    upstream_response.set_version(http::Version::HTTP_11);
+                    let _ = upstream_response.insert_header(header::TRANSFER_ENCODING, "chunked");
+                }
+            }
+        }
+
         let eff_ssi = route_ext_opt
             .map(|r| &r.ssi)
             .or_else(|| srv_ext_opt.map(|s| &s.ssi));
-        if !ctx.intercepted_error_active
+        if !ctx.unbuffered_stream
+            && !ctx.intercepted_error_active
             && resp_status != 101
             && !is_head_req
             && upstream_response
@@ -5693,6 +5736,12 @@ impl ProxyHttp for NginoraProxy {
             let effective_mode = ctx.waf_mode_override.unwrap_or(waf_pol.config.mode);
             if effective_mode != WafMode::Off && is_inspectable_response_ct(resp_ct.as_deref()) {
                 ctx.outbound_waf_buffer = Some(BytesMut::new());
+                ctx.outbound_waf_checked = false;
+                ctx.outbound_waf_stream_bytes = 0;
+                ctx.outbound_waf_score = 0;
+                ctx.outbound_waf_headers_checked = false;
+                ctx.outbound_waf_matched_rules.clear();
+                ctx.pending_outbound_body.clear();
             }
         }
 
@@ -5742,137 +5791,212 @@ impl ProxyHttp for NginoraProxy {
         }
 
         // Outbound WAF response body inspection (`950xxx` SQL/stack-trace/PEM leak detection, `NGN-AUDIT-014`).
-        // Hold `*body = None` until `>= 8 KiB` or `end_of_stream` so zero uninspected bytes leak downstream.
-        if !ctx.outbound_waf_checked
-            && let Some(ref mut waf_buf) = ctx.outbound_waf_buffer
-            && let Some(ref snap) = ctx.snapshot
+        // - Buffered streams (`!ctx.unbuffered_stream`): hold `*body = None` until `>= 8 KiB` or `end_of_stream`.
+        // - Unbuffered streams (`ctx.unbuffered_stream`, e.g. SSE / `X-Accel-Buffering: no`): inspect a rolling
+        //   `<= 8 KiB` window per chunk immediately with ZERO hold, flushing clean chunks right away and aborting
+        //   on any sensitive-data leak (`502`) before emitting the offending chunk.
+        if !ctx.outbound_waf_checked && ctx.outbound_waf_buffer.is_some() && ctx.snapshot.is_some()
         {
-            if let Some(chunk) = body.take() {
-                let avail = 64_usize.saturating_mul(1024).saturating_sub(waf_buf.len());
-                if avail > 0 {
-                    let take = chunk.len().min(avail);
-                    if let Some(slice) = chunk.get(..take) {
-                        waf_buf.extend_from_slice(slice);
-                    }
-                }
-                ctx.pending_outbound_body.extend_from_slice(&chunk);
-            }
-            if !end_of_stream && waf_buf.len() < 8192 {
-                *body = None;
-                return Ok(None);
-            }
-            ctx.outbound_waf_checked = true;
-            let route_idx = ctx
-                .matched_server
-                .and_then(|sid| snap.server_ext(sid))
-                .and_then(|s| ctx.matched_location.and_then(|lid| s.route(lid)))
-                .map(|r| r.waf_location_index);
-            let waf_pol = snap
-                .waf
-                .policy_for(ctx.matched_server.map_or(0, |s| s.0 as usize), route_idx);
-            let status = session
-                .response_written()
-                .map_or(200, |r| r.status.as_u16());
-            let ct = ctx
-                .sent_resp_headers
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
-                .map(|(_, v)| v.as_str());
-            let ce = ctx
-                .sent_resp_headers
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case("content-encoding"))
-                .map(|(_, v)| v.trim().to_ascii_lowercase());
-            let hdr_refs: SmallVec<[(&str, &str); 16]> = ctx
-                .sent_resp_headers
-                .iter()
-                .map(|(k, v)| (k.as_str(), v.as_str()))
-                .collect();
+            let unbuffered = ctx.unbuffered_stream;
+            let mut should_eval = !unbuffered;
+            let mut clear_waf_buf = false;
 
-            let strict_block =
-                !matches!(
-                    ctx.waf_mode_override,
-                    Some(WafMode::Off) | Some(WafMode::DetectOnly)
-                ) && !matches!(waf_pol.config.mode, WafMode::Off | WafMode::DetectOnly);
-
-            let inspect_cow: Cow<'_, [u8]> = if let Some(ref enc) = ce
-                && !enc.is_empty()
-                && enc != "identity"
-            {
-                match decompress_bounded_stream(
-                    waf_buf,
-                    enc,
-                    64 * 1024,
-                    OnBodyLimit::InspectPrefix,
-                    !end_of_stream,
-                ) {
-                    Ok((dec, _)) => Cow::Owned(dec),
-                    Err(_) => {
-                        if strict_block {
-                            ctx.waf_action = WafAction::Block;
-                            ctx.response_sub_filter = None;
-                            ctx.stream_compressor = None;
-                            ctx.outbound_waf_buffer = None;
-                            ctx.pending_outbound_body.clear();
-                            *body = None;
-                            return Err(Error::explain(
-                                ErrorType::HTTPStatus(502),
-                                "outbound WAF rejected compressed response payload",
-                            ));
+            if let Some(ref mut waf_buf) = ctx.outbound_waf_buffer {
+                if unbuffered {
+                    let incoming_bytes = body.as_deref().unwrap_or(&[]);
+                    let mut appended = false;
+                    if !incoming_bytes.is_empty() && ctx.outbound_waf_stream_bytes < 64 * 1024 {
+                        let remaining = (64_usize.saturating_mul(1024))
+                            .saturating_sub(ctx.outbound_waf_stream_bytes);
+                        let take = incoming_bytes.len().min(remaining);
+                        if let Some(slice) = incoming_bytes.get(..take)
+                            && !slice.is_empty()
+                        {
+                            if slice.len() >= 8192 {
+                                waf_buf.clear();
+                                if let Some(tail) = slice.get(slice.len() - 8192..) {
+                                    waf_buf.extend_from_slice(tail);
+                                }
+                            } else {
+                                let overflow = waf_buf
+                                    .len()
+                                    .saturating_add(slice.len())
+                                    .saturating_sub(8192);
+                                if overflow > 0 {
+                                    let drop_n = overflow.min(waf_buf.len());
+                                    let _ = waf_buf.split_to(drop_n);
+                                }
+                                waf_buf.extend_from_slice(slice);
+                            }
+                            ctx.outbound_waf_stream_bytes =
+                                ctx.outbound_waf_stream_bytes.saturating_add(take);
+                            appended = true;
                         }
-                        Cow::Borrowed(waf_buf.as_ref())
                     }
+                    should_eval = appended || !ctx.outbound_waf_headers_checked;
+                    if end_of_stream || ctx.outbound_waf_stream_bytes >= 64 * 1024 {
+                        ctx.outbound_waf_checked = true;
+                        clear_waf_buf = true;
+                    }
+                } else {
+                    if let Some(chunk) = body.take() {
+                        let avail = 64_usize.saturating_mul(1024).saturating_sub(waf_buf.len());
+                        if avail > 0 {
+                            let take = chunk.len().min(avail);
+                            if let Some(slice) = chunk.get(..take) {
+                                waf_buf.extend_from_slice(slice);
+                            }
+                        }
+                        ctx.pending_outbound_body.extend_from_slice(&chunk);
+                    }
+                    if !end_of_stream && waf_buf.len() < 8192 {
+                        *body = None;
+                        return Ok(None);
+                    }
+                    ctx.outbound_waf_checked = true;
+                    clear_waf_buf = true;
                 }
-            } else {
-                Cow::Borrowed(waf_buf.as_ref())
-            };
+            }
 
-            let outcome = snap.waf.evaluate_response(
-                waf_pol,
-                &ResponseInspectionInput {
-                    status,
-                    content_type: ct,
-                    headers: &hdr_refs,
-                    body: Some(inspect_cow.as_ref()),
-                    body_truncated: !end_of_stream,
-                },
-            );
-            ctx.waf_score = ctx.waf_score.saturating_add(outcome.crs.total_score);
-            ctx.waf_score_str = StackAscii::from_display(ctx.waf_score);
-            for m in &outcome.crs.matches {
-                let id_str = m.rule_id.to_string();
-                let cat_str = format!("{:?}", m.category).to_ascii_lowercase();
-                let act_str = match outcome.action {
-                    WafAction::Block => "block",
-                    WafAction::DetectOnly => "detect_only",
-                    _ => "allow",
+            if should_eval && let Some(snap) = ctx.snapshot.clone() {
+                let route_idx = ctx
+                    .matched_server
+                    .and_then(|sid| snap.server_ext(sid))
+                    .and_then(|s| ctx.matched_location.and_then(|lid| s.route(lid)))
+                    .map(|r| r.waf_location_index);
+                let waf_pol = snap
+                    .waf
+                    .policy_for(ctx.matched_server.map_or(0, |s| s.0 as usize), route_idx);
+                let strict_block =
+                    !matches!(
+                        ctx.waf_mode_override,
+                        Some(WafMode::Off) | Some(WafMode::DetectOnly)
+                    ) && !matches!(waf_pol.config.mode, WafMode::Off | WafMode::DetectOnly);
+                let status = session
+                    .response_written()
+                    .map_or(200, |r| r.status.as_u16());
+                let include_headers = !unbuffered || !ctx.outbound_waf_headers_checked;
+                ctx.outbound_waf_headers_checked = true;
+
+                let eval_res: Result<_, &'static str> = {
+                    let Some(waf_buf) = ctx.outbound_waf_buffer.as_ref() else {
+                        return Ok(None);
+                    };
+                    let ct = ctx
+                        .sent_resp_headers
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+                        .map(|(_, v)| v.as_str());
+                    let ce = ctx
+                        .sent_resp_headers
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("content-encoding"))
+                        .map(|(_, v)| v.trim().to_ascii_lowercase());
+                    let hdr_refs: SmallVec<[(&str, &str); 16]> = if include_headers {
+                        ctx.sent_resp_headers
+                            .iter()
+                            .map(|(k, v)| (k.as_str(), v.as_str()))
+                            .collect()
+                    } else {
+                        SmallVec::new()
+                    };
+
+                    let mut decomp_failed = false;
+                    let inspect_cow: Cow<'_, [u8]> = if let Some(ref enc) = ce
+                        && !enc.is_empty()
+                        && enc != "identity"
+                    {
+                        match decompress_bounded_stream(
+                            waf_buf,
+                            enc,
+                            64 * 1024,
+                            OnBodyLimit::InspectPrefix,
+                            !end_of_stream,
+                        ) {
+                            Ok((dec, _)) => Cow::Owned(dec),
+                            Err(_) => {
+                                if strict_block {
+                                    decomp_failed = true;
+                                }
+                                Cow::Borrowed(waf_buf.as_ref())
+                            }
+                        }
+                    } else {
+                        Cow::Borrowed(waf_buf.as_ref())
+                    };
+
+                    if decomp_failed {
+                        Err("outbound WAF rejected compressed response payload")
+                    } else {
+                        let inspect_body = if unbuffered {
+                            (!inspect_cow.is_empty()).then_some(inspect_cow.as_ref())
+                        } else {
+                            Some(inspect_cow.as_ref())
+                        };
+                        Ok(snap.waf.evaluate_response(
+                            waf_pol,
+                            &ResponseInspectionInput {
+                                status,
+                                content_type: ct,
+                                headers: &hdr_refs,
+                                body: inspect_body,
+                                body_truncated: !end_of_stream,
+                            },
+                        ))
+                    }
                 };
-                self.telemetry
-                    .metrics
-                    .record_waf_event(act_str, &id_str, &cat_str);
+
+                let outcome = match eval_res {
+                    Ok(o) => o,
+                    Err(msg) => return abort_outbound_waf_stream(ctx, body, msg),
+                };
+
+                for m in &outcome.crs.matches {
+                    if unbuffered {
+                        if ctx.outbound_waf_matched_rules.contains(&m.rule_id) {
+                            continue;
+                        }
+                        ctx.outbound_waf_matched_rules.push(m.rule_id);
+                        ctx.outbound_waf_score = ctx.outbound_waf_score.saturating_add(m.score);
+                    }
+                    ctx.waf_score = ctx.waf_score.saturating_add(m.score);
+                    ctx.waf_score_str = StackAscii::from_display(ctx.waf_score);
+                    let id_str = m.rule_id.to_string();
+                    let cat_str = format!("{:?}", m.category).to_ascii_lowercase();
+                    let act_str = match outcome.action {
+                        WafAction::Block if strict_block => "block",
+                        WafAction::Block | WafAction::DetectOnly => "detect_only",
+                        _ => "allow",
+                    };
+                    self.telemetry
+                        .metrics
+                        .record_waf_event(act_str, &id_str, &cat_str);
+                }
+
+                let rolling_threshold_hit = unbuffered
+                    && !ctx.outbound_waf_matched_rules.is_empty()
+                    && ctx.outbound_waf_score >= waf_pol.config.anomaly_threshold;
+                if outcome.action == WafAction::Block || rolling_threshold_hit {
+                    if strict_block {
+                        return abort_outbound_waf_stream(
+                            ctx,
+                            body,
+                            "outbound WAF blocked sensitive response content",
+                        );
+                    }
+                    ctx.waf_action = WafAction::DetectOnly;
+                } else if outcome.action == WafAction::DetectOnly {
+                    ctx.waf_action = WafAction::DetectOnly;
+                }
             }
-            if outcome.action == WafAction::Block
-                && !matches!(
-                    ctx.waf_mode_override,
-                    Some(WafMode::Off) | Some(WafMode::DetectOnly)
-                )
-            {
-                ctx.waf_action = WafAction::Block;
-                ctx.response_sub_filter = None;
-                ctx.stream_compressor = None;
+
+            if clear_waf_buf {
                 ctx.outbound_waf_buffer = None;
-                ctx.pending_outbound_body.clear();
-                *body = None;
-                return Err(Error::explain(
-                    ErrorType::HTTPStatus(502),
-                    "outbound WAF blocked sensitive response content",
-                ));
-            } else if outcome.action == WafAction::DetectOnly {
-                ctx.waf_action = WafAction::DetectOnly;
             }
-            ctx.outbound_waf_buffer = None;
-            *body = (!ctx.pending_outbound_body.is_empty())
-                .then(|| ctx.pending_outbound_body.split().freeze());
+            if !unbuffered {
+                *body = (!ctx.pending_outbound_body.is_empty())
+                    .then(|| ctx.pending_outbound_body.split().freeze());
+            }
         }
 
         // Evaluate in-memory SSI (`ssi on;`) on eligible uncompressed proxied responses.
@@ -8615,6 +8739,34 @@ fn apply_mutated_response_headers(resp: &mut ResponseHeader, next: &[(String, St
             let _ = resp.append_header(hn, hv);
         }
     }
+}
+
+fn abort_outbound_waf_stream(
+    ctx: &mut NginoraCtx,
+    body: &mut Option<Bytes>,
+    reason: &'static str,
+) -> PingoraResult<Option<Duration>> {
+    ctx.waf_action = WafAction::Block;
+    ctx.response_sub_filter = None;
+    ctx.stream_compressor = None;
+    ctx.outbound_waf_buffer = None;
+    ctx.outbound_waf_checked = true;
+    ctx.pending_outbound_body.clear();
+    *body = None;
+    Err(Error::explain(ErrorType::HTTPStatus(502), reason))
+}
+
+fn is_sse_content_type(ct: Option<&str>) -> bool {
+    ct.and_then(|raw| raw.split(';').next())
+        .map(str::trim)
+        .is_some_and(|mime| mime.eq_ignore_ascii_case("text/event-stream"))
+}
+
+fn has_x_accel_no_buffering(headers: &http::HeaderMap) -> bool {
+    headers
+        .get("x-accel-buffering")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("no"))
 }
 
 fn is_inspectable_response_ct(ct: Option<&str>) -> bool {

@@ -1128,3 +1128,151 @@ http {{
     up_slow.shutdown().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn tier2_upgrade_succeeds_after_atomic_binary_replacement() -> Result<(), ConformanceError> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let nginora_bin = ensure_nginora_binary()?;
+    let up = RunningMockUpstream::spawn(
+        "atomic-upgrade".to_owned(),
+        MockUpstreamSpec {
+            protocol: UpstreamProtocol::Http1,
+            mode: UpstreamMode::StaticStatus,
+            status: Some(200),
+            body: Some("atomic-upgrade-ok".to_owned()),
+            delay_ms: None,
+            ..MockUpstreamSpec::default()
+        },
+    )
+    .await?;
+
+    let bin_stage = tempfile::TempDir::new()?;
+    let bin_dir = bin_stage.path().join("bin");
+    tokio::fs::create_dir_all(&bin_dir).await?;
+    let live_bin = bin_dir.join("nginora");
+    tokio::fs::copy(&nginora_bin, &live_bin).await?;
+    std::fs::set_permissions(&live_bin, std::fs::Permissions::from_mode(0o755))?;
+
+    let listen_addr = allocate_ephemeral_loopback_addr()?;
+    let upgrade_sock = bin_stage.path().join("upgrade.sock");
+    let conf = format!(
+        r#"worker_processes 1;
+daemon off;
+error_log stderr info;
+grace_period_seconds 1;
+graceful_shutdown_timeout_seconds 3;
+upgrade_sock {upgrade_sock};
+
+events {{ worker_connections 128; }}
+
+http {{
+    upstream app {{ server {upstream}; }}
+    server {{
+        listen {listen_addr} reuseport default_server;
+        server_name localhost;
+        location / {{
+            proxy_pass http://app;
+        }}
+    }}
+}}
+"#,
+        upgrade_sock = upgrade_sock.display(),
+        upstream = up.addr,
+    );
+
+    let mut proc = RunningNginoraProcess::start(
+        &live_bin,
+        "tier2-atomic-binary-replace",
+        &conf,
+        listen_addr,
+        &BTreeMap::new(),
+    )
+    .await?;
+    let old_pid = proc.pid();
+
+    // Atomically replace the running binary while old_pid holds its unlinked inode open
+    // (on Linux this turns `/proc/<old_pid>/exe` into `".../bin/nginora (deleted)"`).
+    let staged_new_bin = bin_dir.join("nginora.new");
+    tokio::fs::copy(&nginora_bin, &staged_new_bin).await?;
+    std::fs::set_permissions(&staged_new_bin, std::fs::Permissions::from_mode(0o755))?;
+    tokio::fs::rename(&staged_new_bin, &live_bin).await?;
+
+    send_posix_signal(old_pid, "USR2").await?;
+
+    let drain_deadline = Instant::now() + Duration::from_secs(12);
+    let mut old_exited = false;
+    while Instant::now() < drain_deadline {
+        if proc.try_wait()?.is_some() {
+            old_exited = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    if !old_exited {
+        return Err(ConformanceError::AssertionFailed {
+            suite: "reload_zero_drop".to_owned(),
+            case_id: "tier2-atomic-replace-old-exit".to_owned(),
+            detail: format!("predecessor PID {old_pid} did not exit within 12s after SIGUSR2"),
+        });
+    }
+
+    let pid_deadline = Instant::now() + Duration::from_secs(5);
+    let mut new_pid = old_pid;
+    while Instant::now() < pid_deadline {
+        if let Ok(new_pid_txt) = tokio::fs::read_to_string(&proc.pid_path).await
+            && let Ok(parsed) = new_pid_txt.trim().parse::<u32>()
+            && parsed != old_pid
+        {
+            new_pid = parsed;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    if new_pid == old_pid {
+        let stderr_log = tokio::fs::read_to_string(proc.tempdir.path().join("nginora-stderr.log"))
+            .await
+            .unwrap_or_default();
+        return Err(ConformanceError::AssertionFailed {
+            suite: "reload_zero_drop".to_owned(),
+            case_id: "tier2-atomic-replace-new-pid".to_owned(),
+            detail: format!(
+                "expected new successor PID != {old_pid}, got {new_pid}; stderr:\n{stderr_log}"
+            ),
+        });
+    }
+
+    let post_resp = send_raw_http1(
+        listen_addr,
+        &CaseRequest {
+            method: "GET".to_owned(),
+            host: Some("localhost".to_owned()),
+            raw_uri: "/post-upgrade".to_owned(),
+            http_version: None,
+            client_ip: None,
+            headers: BTreeMap::new(),
+            body: None,
+            tls_sni: None,
+        },
+        Duration::from_secs(3),
+    )
+    .await?;
+    if post_resp.status != 200 || post_resp.body_text() != "atomic-upgrade-ok" {
+        let _ = send_posix_signal(new_pid, "TERM").await;
+        return Err(ConformanceError::AssertionFailed {
+            suite: "reload_zero_drop".to_owned(),
+            case_id: "tier2-atomic-replace-traffic".to_owned(),
+            detail: format!(
+                "expected 200 atomic-upgrade-ok after upgrade, got status={} body={:?}",
+                post_resp.status,
+                post_resp.body_text()
+            ),
+        });
+    }
+
+    let _ = send_posix_signal(new_pid, "TERM").await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    drop(proc);
+    up.shutdown().await;
+    Ok(())
+}

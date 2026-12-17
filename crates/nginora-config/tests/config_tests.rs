@@ -2819,3 +2819,79 @@ fn audit_064_065_regex_bounds_map_escape_overlay_validation_and_trailer_blocklis
     );
     Ok(())
 }
+
+#[test]
+fn stream_map_directive_validation_and_namespace_isolation() -> TestResult {
+    // 1. `stream { map ... }` with `hostnames;`, regexes, and `default` compiles cleanly AND
+    //    reusing the same `$backend` variable name across `http {}` and `stream {}` is allowed.
+    let valid_conf = r#"
+    http {
+        map $host $backend {
+            default http_pool;
+        }
+        server {
+            listen 127.0.0.1:18080;
+            return 200 "$backend";
+        }
+    }
+    stream {
+        map $ssl_preread_server_name $backend {
+            hostnames;
+            news.test 127.0.0.1:18456;
+            .api.news.test 127.0.0.1:18457;
+            ~^v([0-9]+)\.news\.test$ 127.0.0.1:18458;
+            default 127.0.0.1:18459;
+        }
+        server {
+            listen 127.0.0.1:18443 ssl_preread;
+            proxy_pass $backend;
+        }
+    }
+    "#;
+    let out = compile_from_str(valid_conf).map_err(|d| format!("compile failed: {d:?}"))?;
+    let stream_cfg = out.config.stream.as_ref().ok_or("missing stream config")?;
+    assert_eq!(stream_cfg.maps.len(), 1);
+    let m = stream_cfg.maps.first().ok_or("missing stream map")?;
+    assert_eq!(m.target, "backend");
+    assert!(m.hostnames);
+    assert_eq!(m.default_value.as_deref(), Some("127.0.0.1:18459"));
+
+    // 2. Duplicate target variable within `stream {}` fails with NGN-E0103.
+    let dup_conf = r#"
+    stream {
+        map $ssl_preread_server_name $tls_be { default 127.0.0.1:18456; }
+        map $remote_addr $tls_be { default 127.0.0.1:18457; }
+        server { listen 127.0.0.1:18443 ssl_preread; proxy_pass $tls_be; }
+    }
+    "#;
+    let dup_err = compile_from_str(dup_conf)
+        .err()
+        .ok_or("expected duplicate stream map error")?;
+    assert!(dup_err.iter().any(|d| d.code == DiagnosticCode::E0103));
+
+    // 3. Circular stream map dependency fails with NGN-E0135.
+    let cyc_conf = r#"
+    stream {
+        map $b $a { default $b; }
+        map $a $b { default $a; }
+        server { listen 127.0.0.1:18443; proxy_pass $a; }
+    }
+    "#;
+    let cyc_err = compile_from_str(cyc_conf)
+        .err()
+        .ok_or("expected cyclic stream map error")?;
+    assert!(cyc_err.iter().any(|d| d.code == DiagnosticCode::E0135));
+
+    // 4. Invalid regex inside `stream { map ... }` fails with NGN-E0103.
+    let bad_rx_conf = r#"
+    stream {
+        map $ssl_preread_server_name $tls_be {
+            ~^[unclosed 127.0.0.1:18456;
+        }
+        server { listen 127.0.0.1:18443 ssl_preread; proxy_pass $tls_be; }
+    }
+    "#;
+    assert!(compile_from_str(bad_rx_conf).is_err());
+
+    Ok(())
+}

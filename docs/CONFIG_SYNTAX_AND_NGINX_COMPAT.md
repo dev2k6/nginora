@@ -89,6 +89,7 @@ main
 ├── tracing {}          [Nginora]
 ├── cluster {}          [Nginora multi-node sync]
 ├── stream {}           [L4 TCP/UDP + ssl_preread]
+│   ├── map {}
 │   ├── upstream {}
 │   └── server {}
 └── http {}
@@ -210,15 +211,15 @@ All variables are resolved via a zero-allocation `VarId` enum (`64` built-in var
 
 ## 6. Nginx Directive Compatibility Matrix
 
-> For the detailed code-verified `v0.1.4` audit (including all 35 `NGN-*` codes, 17 Prometheus metrics, and 33+ Admin API / Dashboard routes), see [COMPATIBILITY_REPORT.md](COMPATIBILITY_REPORT.md).
+> For the detailed code-verified `v0.1.5` audit (including all 35 `NGN-*` codes, 17 Prometheus metrics, and 33+ Admin API / Dashboard routes), see [COMPATIBILITY_REPORT.md](COMPATIBILITY_REPORT.md).
 
 - **Tier 1 (Full Parity)**: Parsed, validated, compiled, and verified by conformance + differential tests against `nginx:stable`.
 - **Tier 2 (Extended)**: Full Nginx behavior PLUS Nginora enhancements (backward compatible).
 - **Tier 3 (Compat No-Op)**: Accepted cleanly without breaking drop-in `nginx.conf` files; emits info diagnostic (`NGN-I0301`) explaining Pingora handles it automatically.
 - **Unsupported**: Rejected cleanly with `NGN-E0199` + exact migration hint.
-- **`v0.1.4` Status Badges**: `Supported` (implemented & tested), `Partial` (core implemented; listed buffer/legacy sub-directives currently Tier-3 compat no-ops), `Compat No-Op` (`NGN-I0301`), `Unsupported` (`NGN-E0199`).
+- **`v0.1.5` Status Badges**: `Supported` (implemented & tested), `Partial` (core implemented; listed buffer/legacy sub-directives currently Tier-3 compat no-ops), `Compat No-Op` (`NGN-I0301`), `Unsupported` (`NGN-E0199`).
 
-| Context | Directive | Tier | `v0.1.4` Status | Notes / Nginora Behavior |
+| Context | Directive | Tier | `v0.1.5` Status | Notes / Nginora Behavior |
 | :--- | :--- | :-: | :-: | :--- |
 | `main` | `worker_processes` | Tier 1 | **Supported** | Integer or `auto` → sets Pingora `threads` |
 | `main` | `user` | Tier 1 | **Supported** | Drops privileges after binding ports |
@@ -226,7 +227,7 @@ All variables are resolved via a zero-allocation `VarId` enum (`64` built-in var
 | `main` | `error_log` | Tier 1 | **Supported** | File (`0640` `O_NOFOLLOW`), `stderr`, `stdout`, `off`, `syslog:server=...` + level (`debug`..`emerg`) + `SIGUSR1` atomic FD reopen (`ArcSwap`) |
 | `main` | `include` | Tier 1 | **Supported** | Glob expansion, sorted, cycle-checked (`NGN-E0005`/`NGN-E0006`) |
 | `main` | `daemon` | Tier 1 | **Supported** | `on` / `off` (default `off`; `daemon on;` executes strictly pre-runtime via Pingora `ServerConf::daemon`, with Tier-2 `SIGUSR2` double-fork grandchild PID handoff) |
-| `main` | `stream {}` (`listen`, `proxy_pass`, `proxy_protocol`, `ssl_preread`, `proxy_connect_timeout`, `proxy_timeout`, `allow`/`deny`, `ssl_*`, `upstream {}`) | Tier 1/2 | **Supported** | L4 TCP/UDP `StreamProxyService` with TLS ClientHello SNI `ssl_preread` (`$ssl_preread_server_name`), inbound/outbound `proxy_protocol`, and CIDR ACLs |
+| `main` | `stream {}` (`listen`, `map`, `proxy_pass`, `proxy_protocol`, `ssl_preread`, `proxy_connect_timeout`, `proxy_timeout`, `allow`/`deny`, `ssl_*`, `upstream {}`) | Tier 1/2 | **Supported** | L4 TCP/UDP `StreamProxyService` with TLS ClientHello SNI `ssl_preread` (`$ssl_preread_server_name`), L4 `map` (`hostnames;`, regexes, `default`), inbound/outbound `proxy_protocol`, and CIDR ACLs |
 | `main` | `worker_rlimit_nofile`, `pcre_jit`, `timer_resolution` | Tier 3 | **Compat No-Op** | Accepted (`NGN-I0301`); Tokio/Rust runtime manages automatically |
 | `main` | `load_module` | Unsupported | **Unsupported** | `NGN-E0199`: C `.so` modules unsupported; use native Nginora blocks or `wasm_filter` |
 | `events` | `worker_connections` | Tier 1 | **Supported** | Maps to per-listener max concurrent connections budget |

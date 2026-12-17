@@ -2651,6 +2651,29 @@ pub fn is_rfc9111_response_cacheable(resp: &ResponseHeader) -> bool {
         return false;
     }
 
+    if resp
+        .headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| {
+            ct.split(';')
+                .next()
+                .map(str::trim)
+                .is_some_and(|mime| mime.eq_ignore_ascii_case("text/event-stream"))
+        })
+    {
+        return false;
+    }
+
+    if resp
+        .headers
+        .get("x-accel-buffering")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("no"))
+    {
+        return false;
+    }
+
     for vary_val in resp.headers.get_all(header::VARY) {
         let Ok(vary_str) = vary_val.to_str() else {
             return false;

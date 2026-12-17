@@ -6,9 +6,9 @@ set -euo pipefail
 # Usage:
 #   ./scripts/release.sh <version_tag> [--arch all|x86_64|aarch64] [--build-host <ssh-host>] [--publish]
 # Examples:
-#   ./scripts/release.sh v0.1.4
-#   ./scripts/release.sh v0.1.4 --arch all --build-host zylno
-#   ./scripts/release.sh v0.1.4 --arch aarch64 --publish
+#   ./scripts/release.sh v0.1.5
+#   ./scripts/release.sh v0.1.5 --arch all --build-host zylno
+#   ./scripts/release.sh v0.1.5 --arch aarch64 --publish
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -113,7 +113,7 @@ parse_args() {
         esac
     done
 
-    [ -n "$VERSION_TAG" ] || die "Missing <version_tag> (e.g. v0.1.4)"
+    [ -n "$VERSION_TAG" ] || die "Missing <version_tag> (e.g. v0.1.5)"
     case "$VERSION_TAG" in
         v[0-9]*) ;;
         *) die "Version tag must start with 'v' (got: ${VERSION_TAG})" ;;
@@ -739,6 +739,10 @@ curl -fsSL https://nginora.com/install.sh | sh -s -- --no-systemd
 
 ## Highlights in {version_tag}
 
+- **Zero-Hold Real-Time SSE Streaming & L4 `stream {{ map }}` & Atomic Tier-2 Upgrade Fixes**:
+  - **Tier-2 `SIGUSR2` Atomic Binary Replacement Fix (`NGN-E0402`)**: Captures the server launch path pre-daemonization (preserving symlink-flip paths) and strips Linux kernel `/proc/self/exe` `" (deleted)"` suffixes after atomic `mv`/`install`/`dpkg`/`rpm` upgrades.
+  - **Full `stream {{ map $source $target {{ ... }} }}` Support**: Lowers, validates (isolated L4 namespace + `NGN-E0135` cycle check), and compiles `map` blocks inside `stream {{}}` with `hostnames;` wildcards, linear-time `~`/`~*` captures, and static-vs-dynamic SSRF classification so static loopback/internal map literals route cleanly without false `NGN-AUDIT-003` blocks.
+  - **Zero-Hold Real-Time HTTP/1.1 & HTTP/2 SSE Streaming Across All WAF Modes**: Switches outbound WAF response inspection to a zero-hold rolling `<= 8 KiB` window on `text/event-stream` and `X-Accel-Buffering: no` streams (aborts immediately on mid-stream secrets in `block` mode), strips downstream `Content-Length` to prevent Pingora HTTP/1.1 `L4Stream` `BufWriter` stalls, and exempts SSE streams from `ssi` and `proxy_cache` buffering.
 - **React 19 SSR Admin Control Plane (`/dashboard`)**: Rewritten self-contained SRE control plane UI built with React 19, Vite, and Tailwind CSS v4—pre-rendered and embedded with zero runtime Node.js dependencies, strict `script-src 'self'` CSP isolation, memory-only Bearer token lifecycle, `AuthFailureLimiter` `429` backoff handling, and live telemetry/upstream/WAF/cache/ACME management.
 - **Comprehensive Security Hardening (`NGN-AUDIT-001`..`075`)**: Remediated all 75 security audit findings across proxy request smuggling/body buffering, router/FastCGI path canonicalization, WAF CRS & Redis RESP2 rate limiting, ACME SSRF/DNS pinning, Admin RBAC/mTLS/`SecretString` rehydration, telemetry control-char escaping, and CLI/packaging privilege boundaries.
 - **Nginx & Apache HTTP Compatibility + Wave 2 Capabilities**: Full support for `satisfy any | all;`, async `limit_rate` / `limit_rate_after`, `valid_referers` / `$invalid_referer`, pure-Rust `ssi*`, opt-in `.htaccess` + `allow_override` (unconditional `.ht*` `403`), hardened WebDAV `dav_methods`, `add_trailer`, L4 `stream {{}}`, HTTP/3 QUIC, L1+L2 disk caching, native edge auth (`auth_basic*`/`auth_jwt*`/`auth_apikey*`/`auth_hmac*`), and `wasm_filter`.

@@ -4,7 +4,7 @@ set -eu
 # Nginora universal Linux installer & zero-downtime upgrader
 # Usage:
 #   curl -fsSL https://nginora.com/install.sh | sudo sh
-#   curl -fsSL https://nginora.com/install.sh | sudo sh -s -- --version v0.1.4
+#   curl -fsSL https://nginora.com/install.sh | sudo sh -s -- --version v0.1.5
 #   curl -fsSL https://nginora.com/install.sh | sh -s -- --no-systemd
 
 NGINORA_BASE_URL="${NGINORA_BASE_URL:-}"
@@ -49,7 +49,7 @@ Usage:
   curl -fsSL https://nginora.com/install.sh | sudo sh -s -- [OPTIONS]
 
 Options:
-  --version <tag>       Pin release version (e.g. v0.1.4); defaults to latest
+  --version <tag>       Pin release version (e.g. v0.1.5); defaults to latest
   --arch <arch>         Override architecture: amd64 | x86_64 | arm64 | aarch64
   --method <mode>       auto | deb | rpm | tar (default: auto)
   --base-url <url>      Override release mirror base URL
@@ -270,7 +270,7 @@ resolve_version() {
         esac
     fi
 
-    die "Failed to resolve latest release from https://github.com/${NGINORA_GITHUB_REPO}/releases (verify the repo is public and has a published release, or pass --version v0.1.4)"
+    die "Failed to resolve latest release from https://github.com/${NGINORA_GITHUB_REPO}/releases (verify the repo is public and has a published release, or pass --version v0.1.5)"
 }
 
 sha256_file() {

@@ -3309,6 +3309,149 @@ async fn audit_014_outbound_waf_strips_accept_encoding_holds_prefix_and_aborts_o
 }
 
 #[tokio::test]
+async fn outbound_waf_sse_and_x_accel_no_buffering_stream_zero_hold_and_abort_leak() -> TestResult {
+    let conf = r#"
+        events {}
+        http {
+            cache_zone sse_cache {
+                memory_size 16m;
+            }
+            server {
+                listen 127.0.0.1:18295 default_server;
+                server_name sse-waf.example.com;
+
+                location /sse-off {
+                    waf_mode off;
+                    proxy_cache sse_cache;
+                    proxy_cache_valid 200 10m;
+                    proxy_pass http://127.0.0.1:19999;
+                }
+                location /sse-detect {
+                    waf_mode detect_only;
+                    proxy_cache sse_cache;
+                    proxy_cache_valid 200 10m;
+                    proxy_pass http://127.0.0.1:19999;
+                }
+                location /sse-block {
+                    waf_mode block;
+                    proxy_cache sse_cache;
+                    proxy_cache_valid 200 10m;
+                    proxy_pass http://127.0.0.1:19999;
+                }
+            }
+        }
+    "#;
+    let compiled = compile_from_str(conf).map_err(|e| format!("compile failed: {e:?}"))?;
+    let engine = ProxyRuntimeEngine::bootstrap(
+        1,
+        &compiled.config,
+        &RuntimeOverlay::default(),
+        Arc::new(TelemetryHandle::minimal()?),
+        Http01ChallengeMap::new(),
+    )?;
+    let proxy = engine.proxy_for_listener("127.0.0.1:18295", false, false);
+
+    // 1. Clean SSE (`text/event-stream`) with `Content-Length` across `off`, `detect_only`, and `block`
+    //    must strip `Content-Length`, disable caching, and flush small chunks IMMEDIATELY (never held!).
+    for (path, ct, x_accel) in [
+        ("/sse-off", "text/event-stream; charset=utf-8", None),
+        ("/sse-detect", "text/event-stream", None),
+        ("/sse-block", "text/event-stream", None),
+        ("/sse-block", "text/plain", Some("no")),
+    ] {
+        let req_raw = format!(
+            "GET {path} HTTP/1.1\r\nHost: sse-waf.example.com\r\nConnection: close\r\n\r\n"
+        );
+        let (mut sess, _client) = create_loopback_session(req_raw.as_bytes()).await?;
+        let mut ctx = proxy.new_ctx();
+        proxy.early_request_filter(&mut sess, &mut ctx).await?;
+        assert!(!proxy.request_filter(&mut sess, &mut ctx).await?);
+
+        let mut up_resp = pingora_http::ResponseHeader::build(200, None)?;
+        let _ = up_resp.insert_header(http::header::CONTENT_TYPE, ct);
+        let _ = up_resp.insert_header(http::header::CONTENT_LENGTH, "128");
+        if let Some(xb) = x_accel {
+            let _ = up_resp.insert_header("x-accel-buffering", xb);
+        }
+
+        proxy
+            .upstream_response_filter(&mut sess, &mut up_resp, &mut ctx)
+            .await?;
+        assert!(
+            ctx.unbuffered_stream,
+            "unbuffered_stream must be enabled for {path} ({ct})"
+        );
+        assert!(
+            up_resp.headers.get(http::header::CONTENT_LENGTH).is_none(),
+            "Content-Length must be stripped for unbuffered stream ({path}, {ct})"
+        );
+        assert!(
+            !nginora_proxy::is_rfc9111_response_cacheable(&up_resp),
+            "SSE / X-Accel-Buffering: no response must never be cacheable"
+        );
+
+        proxy
+            .response_filter(&mut sess, &mut up_resp, &mut ctx)
+            .await?;
+
+        let mut chunk1 = Some(Bytes::from_static(b"data: tick-1\n\n"));
+        proxy.response_body_filter(&mut sess, &mut chunk1, false, &mut ctx)?;
+        assert_eq!(
+            chunk1.as_deref(),
+            Some(b"data: tick-1\n\n".as_slice()),
+            "first SSE chunk must flush with ZERO hold on {path}"
+        );
+
+        let mut chunk2 = Some(Bytes::from_static(b"data: tick-2\n\n"));
+        proxy.response_body_filter(&mut sess, &mut chunk2, true, &mut ctx)?;
+        assert_eq!(chunk2.as_deref(), Some(b"data: tick-2\n\n".as_slice()));
+        proxy.logging(&mut sess, None, &mut ctx).await;
+    }
+
+    // 2. Clean chunk followed by sensitive leak in `waf_mode block;` still aborts mid-stream (`502`).
+    let (mut sess_blk, _client_blk) = create_loopback_session(
+        b"GET /sse-block HTTP/1.1\r\nHost: sse-waf.example.com\r\nConnection: close\r\n\r\n",
+    )
+    .await?;
+    let mut ctx_blk = proxy.new_ctx();
+    proxy
+        .early_request_filter(&mut sess_blk, &mut ctx_blk)
+        .await?;
+    assert!(!proxy.request_filter(&mut sess_blk, &mut ctx_blk).await?);
+
+    let mut up_resp_blk = pingora_http::ResponseHeader::build(200, None)?;
+    let _ = up_resp_blk.insert_header(http::header::CONTENT_TYPE, "text/event-stream");
+    proxy
+        .upstream_response_filter(&mut sess_blk, &mut up_resp_blk, &mut ctx_blk)
+        .await?;
+    proxy
+        .response_filter(&mut sess_blk, &mut up_resp_blk, &mut ctx_blk)
+        .await?;
+
+    let mut clean = Some(Bytes::from_static(b"data: safe\n\n"));
+    proxy.response_body_filter(&mut sess_blk, &mut clean, false, &mut ctx_blk)?;
+    assert_eq!(clean.as_deref(), Some(b"data: safe\n\n".as_slice()));
+
+    // Split sensitive PEM signature across chunks 2 and 3 to exercise rolling 8KiB window!
+    let mut split_a = Some(Bytes::from_static(b"data: -----BEGIN RSA "));
+    proxy.response_body_filter(&mut sess_blk, &mut split_a, false, &mut ctx_blk)?;
+    assert_eq!(
+        split_a.as_deref(),
+        Some(b"data: -----BEGIN RSA ".as_slice())
+    );
+
+    let mut split_b = Some(Bytes::from_static(b"PRIVATE KEY-----\nMIIEowIBAAK\n\n"));
+    let leak_err = proxy
+        .response_body_filter(&mut sess_blk, &mut split_b, false, &mut ctx_blk)
+        .err()
+        .ok_or("expected mid-stream abort when PEM key completes across rolling SSE window")?;
+    assert_eq!(leak_err.etype(), &pingora_error::ErrorType::HTTPStatus(502));
+    assert!(split_b.is_none());
+    proxy.logging(&mut sess_blk, None, &mut ctx_blk).await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn audit_016_hmac_requires_timestamp_and_verifies_body_sha256() -> TestResult {
     use hmac::Mac as _;
     use nginora_proxy::auth::HmacAuthenticator;

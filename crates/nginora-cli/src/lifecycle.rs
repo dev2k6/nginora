@@ -738,6 +738,74 @@ pub fn verify_daemon_pid_transition(
     }
 }
 
+/// Strips the Linux procfs `" (deleted)"` suffix appended to `/proc/<pid>/exe` when the running
+/// binary has been atomically replaced via `mv`/`install`/`dpkg`/`rpm`.
+///
+/// Preserves paths that literally end in `" (deleted)"` if such a filesystem entry currently exists.
+#[must_use]
+pub fn strip_deleted_exe_suffix(path: &Path) -> PathBuf {
+    if path.exists() {
+        return path.to_path_buf();
+    }
+    #[cfg(unix)]
+    {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        const DELETED_SUFFIX: &[u8] = b" (deleted)";
+        let raw = path.as_os_str().as_bytes();
+        if let Some(prefix) = raw.strip_suffix(DELETED_SUFFIX)
+            && !prefix.is_empty()
+        {
+            return PathBuf::from(OsStr::from_bytes(prefix));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        const DELETED_SUFFIX: &str = " (deleted)";
+        if let Some(s) = path.to_str()
+            && let Some(prefix) = s.strip_suffix(DELETED_SUFFIX)
+            && !prefix.is_empty()
+        {
+            return PathBuf::from(prefix);
+        }
+    }
+    path.to_path_buf()
+}
+
+/// Captures the server binary launch path before daemonization (`chdir`) or atomic binary swaps.
+///
+/// Prefers an explicit `argv[0]` path (resolved via `std::path::absolute` without dereferencing
+/// symlinks, so symlink-flip upgrades like `/opt/nginora/current/bin/nginora` work seamlessly)
+/// ONLY when its `(dev, ino)` matches `std::env::current_exe()`. Otherwise falls back to
+/// `std::env::current_exe()` with any Linux `" (deleted)"` suffix stripped.
+#[must_use]
+pub fn resolve_startup_binary_path() -> Option<PathBuf> {
+    let current_exe_clean = std::env::current_exe()
+        .ok()
+        .map(|p| strip_deleted_exe_suffix(&p));
+
+    if let Some(arg0) = std::env::args_os().next() {
+        let has_sep = arg0
+            .to_string_lossy()
+            .contains(['/', std::path::MAIN_SEPARATOR]);
+        if has_sep && let Ok(abs_arg0) = std::path::absolute(Path::new(&arg0)) {
+            #[cfg(unix)]
+            if let (Some(cur), Ok(arg_meta)) = (&current_exe_clean, fs::metadata(&abs_arg0))
+                && let Ok(cur_meta) = fs::metadata(cur)
+                && (arg_meta.dev(), arg_meta.ino()) == (cur_meta.dev(), cur_meta.ino())
+            {
+                return Some(abs_arg0);
+            }
+            #[cfg(not(unix))]
+            if abs_arg0.exists() {
+                return Some(abs_arg0);
+            }
+        }
+    }
+
+    current_exe_clean
+}
+
 /// Returns `true` when `path` exists as a non-symlink Unix domain socket (`upgrade_sock` bound).
 #[must_use]
 pub fn is_unix_socket_ready(path: &Path) -> bool {
@@ -895,6 +963,7 @@ fn verify_linux_proc_comm(pid: i32) -> Result<(), LifecycleError> {
         let comm = raw_comm.trim();
         let expected_stem = std::env::current_exe()
             .ok()
+            .map(|p| strip_deleted_exe_suffix(&p))
             .and_then(|p| p.file_name().and_then(|s| s.to_str()).map(str::to_owned));
         let matches_nginora = comm.starts_with("nginora")
             || expected_stem
@@ -1910,6 +1979,29 @@ mod tests {
             }
             Err(err) => return Err(err.into()),
         }
+
+        Ok(())
+    }
+
+    #[test]
+    fn strip_deleted_exe_suffix_handles_linux_procfs_and_real_files() -> TestResult {
+        let deleted = Path::new("/opt/nginora-news-stage-014/bin/nginora (deleted)");
+        assert_eq!(
+            strip_deleted_exe_suffix(deleted),
+            PathBuf::from("/opt/nginora-news-stage-014/bin/nginora")
+        );
+
+        let untouched = Path::new("/usr/bin/nginora");
+        assert_eq!(
+            strip_deleted_exe_suffix(untouched),
+            PathBuf::from("/usr/bin/nginora")
+        );
+
+        // If a real file on disk literally ends with " (deleted)", preserve it unchanged.
+        let dir = TempDir::new()?;
+        let literal_path = dir.path().join("nginora (deleted)");
+        fs::write(&literal_path, b"bin")?;
+        assert_eq!(strip_deleted_exe_suffix(&literal_path), literal_path);
 
         Ok(())
     }

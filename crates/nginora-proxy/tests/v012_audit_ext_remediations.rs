@@ -385,6 +385,7 @@ async fn stream_ssrf_blocks_dynamic_internal_targets_and_untrusted_udp_proxy_pro
     let snap = CompiledStreamSnapshot::compile_with_maps(
         &StreamConfig {
             upstreams: BTreeMap::new(),
+            maps: Vec::new(),
             servers,
         },
         &[],
@@ -440,6 +441,7 @@ async fn stream_ssrf_blocks_dynamic_internal_targets_and_untrusted_udp_proxy_pro
     let reordered_snap = CompiledStreamSnapshot::compile_with_maps(
         &StreamConfig {
             upstreams: BTreeMap::new(),
+            maps: Vec::new(),
             servers: vec![srv_b, srv_a],
         },
         &[],

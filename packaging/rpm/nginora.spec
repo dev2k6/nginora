@@ -1,5 +1,5 @@
 Name:           nginora
-Version:        0.1.4
+Version:        0.1.5
 Release:        1%{?dist}
 Summary:        High-performance Pingora reverse proxy, API gateway, and WAF
 
@@ -106,6 +106,11 @@ fi
 %dir %attr(0750,nginora,adm) %{_localstatedir}/log/nginora
 
 %changelog
+* Thu Dec 17 2026 Nginora Maintainers <maintainers@nginora.io> - 0.1.5-1
+- Fix Tier-2 SIGUSR2 zero-downtime binary upgrade after atomic executable replacement (/proc/self/exe '(deleted)')
+- Add full Nginx-compatible map support inside L4 stream {} blocks with static vs dynamic SSRF classification
+- Fix zero-hold real-time SSE (text/event-stream / X-Accel-Buffering: no) streaming across HTTP/1.1, HTTP/2, and all WAF modes
+
 * Wed Dec 16 2026 Nginora Maintainers <maintainers@nginora.io> - 0.1.4-1
 - Rewrite embedded /dashboard control plane UI with React 19 SSR, Vite, and Tailwind CSS v4 under strict CSP and zero-Node Cargo builds
 - Remediate all 75 security audit findings (NGN-AUDIT-001..075) across proxy, router, WAF, FastCGI, ACME, admin, telemetry, and CLI crates

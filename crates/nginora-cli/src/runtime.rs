@@ -1431,6 +1431,7 @@ fn collect_quic_listen_addrs(cfg: &NginoraConfig) -> Result<Vec<SocketAddr>, Cli
 /// to `Server::run(RunArgs)`, allowing Pingora's `ServerConf::daemon` to daemonize cleanly before
 /// service runtimes start (`AGENTS.md` §7, `docs/HOT_RELOAD_AND_LIFECYCLE.md` §5).
 pub fn run_server_process(cli: &Cli) -> Result<(), CliError> {
+    let startup_binary_path = crate::lifecycle::resolve_startup_binary_path();
     let conf_path = cli.resolved_config_path();
     let mut validated = load_and_validate_blocking(
         &conf_path,
@@ -1564,6 +1565,7 @@ pub fn run_server_process(cli: &Cli) -> Result<(), CliError> {
     ));
 
     let mut orch_opts = OrchestratorOptions::new(conf_path, cli.prefix.clone());
+    orch_opts.binary_path = startup_binary_path;
     orch_opts.global_directives = cli.global_directives.clone();
     orch_opts.strict = cli.strict;
 

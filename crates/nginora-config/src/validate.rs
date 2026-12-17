@@ -281,6 +281,62 @@ fn check_variable_cycles(
             );
         }
     }
+
+    // Stream `{ map ... }` maintains a separate L4 variable namespace from `http {}`.
+    if let Some(stream) = &config.stream
+        && !stream.maps.is_empty()
+    {
+        let mut stream_declared: BTreeMap<&str, SourceSpan> = BTreeMap::new();
+        let mut stream_graph: BTreeMap<String, (Vec<String>, Option<SourceSpan>)> = BTreeMap::new();
+
+        for (idx, m) in stream.maps.iter().enumerate() {
+            let sp = meta.stream_map_spans.get(idx).copied();
+            if stream_declared.contains_key(m.target.as_str()) {
+                diagnostics.push(Diagnostic::error(
+                    DiagnosticCode::E0103,
+                    format!(
+                        "duplicate target variable '${}' declared in stream 'map'",
+                        m.target
+                    ),
+                    sp,
+                    Some("each stream map block must write to a unique target variable".to_owned()),
+                ));
+            } else if let Some(s) = sp {
+                stream_declared.insert(m.target.as_str(), s);
+            } else {
+                stream_declared.insert(m.target.as_str(), SourceSpan::default());
+            }
+
+            let mut deps = extract_var_references(&m.source);
+            if let Some(def_val) = &m.default_value {
+                deps.extend(extract_var_references(def_val));
+            }
+            for (_, val) in &m.entries {
+                deps.extend(extract_var_references(val));
+            }
+            let entry = stream_graph
+                .entry(m.target.clone())
+                .or_insert_with(|| (Vec::new(), sp));
+            entry.0.extend(deps);
+        }
+
+        let mut stream_states: BTreeMap<String, VisitState> = BTreeMap::new();
+        let mut stream_stack: Vec<String> = Vec::new();
+        let mut stream_reported: BTreeSet<String> = BTreeSet::new();
+        let stream_vars: Vec<String> = stream_graph.keys().cloned().collect();
+        for var in &stream_vars {
+            if !stream_states.contains_key(var) {
+                dfs_cycle(
+                    var,
+                    &stream_graph,
+                    &mut stream_states,
+                    &mut stream_stack,
+                    &mut stream_reported,
+                    diagnostics,
+                );
+            }
+        }
+    }
 }
 
 fn dfs_cycle(
@@ -934,19 +990,7 @@ pub(crate) fn validate_ir_full(config: &NginoraConfig) -> Vec<Diagnostic> {
         &mut diagnostics,
     );
 
-    for m in &http.maps {
-        validate_var_ident_ir(&m.target, "map", &mut diagnostics);
-        for (key, _) in &m.entries {
-            if key.starts_with('\\') {
-                continue;
-            }
-            if let Some(pat) = key.strip_prefix("~*") {
-                validate_regex_ir(pat, true, "map", &mut diagnostics);
-            } else if let Some(pat) = key.strip_prefix('~') {
-                validate_regex_ir(pat, false, "map", &mut diagnostics);
-            }
-        }
-    }
+    validate_maps_ir(&http.maps, &mut diagnostics);
     for g in &http.geos {
         validate_var_ident_ir(&g.target, "geo", &mut diagnostics);
         for (cidr, _) in &g.entries {
@@ -1707,8 +1751,13 @@ fn check_aggregate_regex_sets(config: &NginoraConfig, diagnostics: &mut Vec<Diag
         }
     }
 
-    // 3. Aggregate `map` `~` / `~*` BytesRegexSet per map block.
-    for m in &config.http.maps {
+    // 3. Aggregate `map` `~` / `~*` BytesRegexSet per map block across `http {}` and `stream {}`.
+    for m in config
+        .http
+        .maps
+        .iter()
+        .chain(config.stream.iter().flat_map(|s| s.maps.iter()))
+    {
         let mut patterns = Vec::new();
         for (key, _) in &m.entries {
             if key.starts_with('\\') {
@@ -2039,8 +2088,25 @@ fn validate_auth_and_wasm_ir(
     }
 }
 
+fn validate_maps_ir(maps: &[crate::MapConfig], diagnostics: &mut Vec<Diagnostic>) {
+    for m in maps {
+        validate_var_ident_ir(&m.target, "map", diagnostics);
+        for (key, _) in &m.entries {
+            if key.starts_with('\\') {
+                continue;
+            }
+            if let Some(pat) = key.strip_prefix("~*") {
+                validate_regex_ir(pat, true, "map", diagnostics);
+            } else if let Some(pat) = key.strip_prefix('~') {
+                validate_regex_ir(pat, false, "map", diagnostics);
+            }
+        }
+    }
+}
+
 fn validate_stream_ir(stream: &StreamConfig, diagnostics: &mut Vec<Diagnostic>) {
     validate_upstream_map(&stream.upstreams, diagnostics);
+    validate_maps_ir(&stream.maps, diagnostics);
     for srv in &stream.servers {
         for l in &srv.listens {
             if let Err(msg) = normalize_listen_addr(&l.addr) {

@@ -2136,3 +2136,126 @@ async fn lifecycle_daemon_on_tier2_upgrade_and_rustls_parity() -> TestResult {
     let _ = CompileOptions::default();
     Ok(())
 }
+
+#[tokio::test]
+async fn stream_block_map_ssl_preread_static_loopback_target_routes_tls() -> TestResult {
+    let (alpha_addr, alpha_stop, alpha_thread) = spawn_tls_echo_backend("news.test", "NEWS_TLS:")?;
+    let (beta_addr, beta_stop, beta_thread) =
+        spawn_tls_echo_backend("fallback.test", "FALLBACK_TLS:")?;
+
+    let conf = format!(
+        r#"
+        stream {{
+            map $ssl_preread_server_name $tls_backend {{
+                hostnames;
+                news.test {alpha_addr};
+                .wild.test {beta_addr};
+                default {beta_addr};
+            }}
+            server {{
+                listen 127.0.0.1:18443 ssl_preread;
+                proxy_pass $tls_backend;
+                proxy_connect_timeout 2s;
+                proxy_timeout 5s;
+            }}
+        }}
+        "#
+    );
+
+    let compiled = compile_from_str(&conf).map_err(|d| format!("compile failed: {d:?}"))?;
+    let mut stream_cfg = compiled
+        .config
+        .stream
+        .clone()
+        .ok_or("missing stream config")?;
+    for srv in &mut stream_cfg.servers {
+        for l in &mut srv.listens {
+            l.addr = "127.0.0.1:0".to_owned();
+        }
+    }
+
+    // Explicitly compile with `&stream_cfg` alone (`&[]` http maps) and default `upstream_deny_cidrs`
+    // (`127.0.0.0/8` blocked for dynamic targets!) to prove static literal entries in `stream { map ... }`
+    // route cleanly to loopback addresses without false SSRF rejection.
+    let compiled_stream = CompiledStreamSnapshot::compile(&stream_cfg, None);
+    assert_eq!(
+        compiled_stream.upstream_deny_cidrs,
+        nginora_config::default_upstream_deny_cidrs()
+    );
+    let mut svc = StreamProxyService::new(Arc::new(ArcSwap::from_pointee(compiled_stream)));
+    svc.bind_listeners().await?;
+    let sni_listen = svc
+        .bound_socket_addrs()
+        .first()
+        .map(|(_, _, addr)| *addr)
+        .ok_or("missing ssl_preread listener")?;
+
+    let (sd_tx, sd_rx) = watch::channel(false);
+    let svc_task = tokio::spawn(async move {
+        svc.start_service(
+            #[cfg(unix)]
+            None,
+            sd_rx,
+            1,
+        )
+        .await;
+    });
+
+    for (sni, expected_cn, expected_prefix, payload) in [
+        ("news.test", "news.test", "NEWS_TLS:", "hello-news"),
+        (
+            "edge.wild.test",
+            "fallback.test",
+            "FALLBACK_TLS:",
+            "hello-wild",
+        ),
+        (
+            "unknown.example",
+            "fallback.test",
+            "FALLBACK_TLS:",
+            "hello-default",
+        ),
+    ] {
+        let sni_owned = sni.to_owned();
+        let payload_owned = payload.to_owned();
+        let (peer_cn, reply) =
+            tokio::task::spawn_blocking(move || -> TestResult<(String, String)> {
+                let mut conn_builder = SslConnector::builder(SslMethod::tls())?;
+                conn_builder.set_verify(SslVerifyMode::NONE);
+                let connector = conn_builder.build();
+                let tcp = std::net::TcpStream::connect_timeout(&sni_listen, IO_TIMEOUT)?;
+                tcp.set_read_timeout(Some(IO_TIMEOUT))?;
+                tcp.set_write_timeout(Some(IO_TIMEOUT))?;
+                let mut tls = connector.connect(&sni_owned, tcp)?;
+
+                let cert = tls
+                    .ssl()
+                    .peer_certificate()
+                    .ok_or("missing backend peer cert")?;
+                let cn_str = cert
+                    .subject_name()
+                    .entries_by_nid(Nid::COMMONNAME)
+                    .next()
+                    .and_then(|e| String::from_utf8(e.data().as_slice().to_vec()).ok())
+                    .unwrap_or_default();
+
+                tls.write_all(payload_owned.as_bytes())?;
+                tls.flush()?;
+                let mut rbuf = vec![0_u8; 256];
+                let n = tls.read(&mut rbuf)?;
+                let out = String::from_utf8_lossy(rbuf.get(..n).unwrap_or(&[])).into_owned();
+                Ok((cn_str, out))
+            })
+            .await??;
+        assert_eq!(peer_cn, expected_cn);
+        assert_eq!(reply, format!("{expected_prefix}{payload}"));
+    }
+
+    let _ = sd_tx.send(true);
+    let _ = svc_task.await;
+    alpha_stop.store(true, Ordering::Release);
+    beta_stop.store(true, Ordering::Release);
+    let _ = alpha_thread.join();
+    let _ = beta_thread.join();
+    Ok(())
+}

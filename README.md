@@ -79,7 +79,7 @@ Install prebuilt multi-arch Linux binaries (`x86_64`/`amd64` and `aarch64`/`arm6
 curl -fsSL https://nginora.com/install.sh | sudo sh
 
 # Pin a specific version or install binary-only without systemd
-curl -fsSL https://nginora.com/install.sh | sudo sh -s -- --version v0.1.4
+curl -fsSL https://nginora.com/install.sh | sudo sh -s -- --version v0.1.5
 curl -fsSL https://nginora.com/install.sh | sh -s -- --no-systemd
 ```
 

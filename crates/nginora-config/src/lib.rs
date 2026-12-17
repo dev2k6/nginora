@@ -1441,6 +1441,8 @@ impl Default for WafLocationConfig {
 pub struct StreamConfig {
     /// Named `upstream {}` clusters inside `stream {}`.
     pub upstreams: BTreeMap<String, UpstreamConfig>,
+    /// Variable `map $source $target { ... }` blocks inside `stream {}`.
+    pub maps: Vec<MapConfig>,
     /// L4 `server {}` blocks inside `stream {}`.
     pub servers: Vec<StreamServerConfig>,
 }

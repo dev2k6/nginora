@@ -84,6 +84,7 @@ pub(crate) struct ValidationMeta {
     pub rate_limit_backend_span: Option<SourceSpan>,
     pub server_acme_spans: Vec<SourceSpan>,
     pub map_spans: Vec<SourceSpan>,
+    pub stream_map_spans: Vec<SourceSpan>,
     pub geo_spans: Vec<SourceSpan>,
     pub split_clients_spans: Vec<SourceSpan>,
     pub limit_req_refs: Vec<(String, SourceSpan)>,
@@ -6391,6 +6392,14 @@ impl<'a> LoweringEngine<'a> {
                         }
                     }
                 }
+                "map" => {
+                    if let Some(map_stmts) = self.require_block(child, 2, Some(2))
+                        && let Some(m) = self.lower_map_block(child, map_stmts)
+                    {
+                        self.meta.stream_map_spans.push(child.span);
+                        stream.maps.push(m);
+                    }
+                }
                 "server" => {
                     if let Some(schildren) = self.require_block(child, 0, Some(0)) {
                         let srv = self.lower_stream_server_block(schildren);
@@ -7578,10 +7587,8 @@ fn known_directive_contexts(name: &str) -> Option<&'static str> {
         | "cluster" => Some("main"),
         "worker_connections" | "use" | "multi_accept" | "accept_mutex" => Some("events"),
         "types"
-        | "map"
         | "geo"
         | "split_clients"
-        | "upstream"
         | "cache_zone"
         | "proxy_cache_path"
         | "limit_req_zone"
@@ -7608,6 +7615,7 @@ fn known_directive_contexts(name: &str) -> Option<&'static str> {
         | "gzip_types"
         | "brotli"
         | "zstd" => Some("http"),
+        "map" | "upstream" => Some("http or stream"),
         "keepalive_timeout" | "keepalive_requests" => Some("http or upstream"),
         "server" => Some("http, stream, or upstream"),
         "server_name" => Some("server"),
