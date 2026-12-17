@@ -20,6 +20,7 @@ PUBLISH=0
 PUBLISH_ONLY=0
 REMOTE_SRC_DIR="/opt/nginora-src"
 GITHUB_REPO="dev2k6/nginora"
+SSH_OPTS=(-o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=20 -o TCPKeepAlive=yes)
 
 log() {
     printf '[nginora-release] %s\n' "$*"
@@ -372,12 +373,17 @@ spec = spec.replace(
 spec = "%global debug_package %{nil}\n%global __strip /bin/true\n" + spec
 pathlib.Path(out_spec).write_text(spec, encoding="utf-8")
 PY
+    local rpm_builder_img="nginora-rpmbuilder:el9"
+    if ! docker image inspect "${rpm_builder_img}" >/dev/null 2>&1; then
+        log "Preparing cached ${rpm_builder_img} Docker builder image..."
+        printf 'FROM rockylinux:9\nRUN dnf install -y rpm-build systemd-rpm-macros && dnf clean all\n' \
+            | docker build -t "${rpm_builder_img}" -
+    fi
     docker run --rm \
         -v "${rpm_stage}:/rpmstage" \
         -v "${bundle_dir}:/dist" \
-        rockylinux:9 \
+        "${rpm_builder_img}" \
         bash -euo pipefail -c "
-            dnf install -y -q rpm-build systemd-rpm-macros &&
             mkdir -p /root/rpmbuild/{BUILD,RPMS,SOURCES,SPECS,SRPMS} &&
             cp /rpmstage/nginora-${rpm_ver}.tar.gz /root/rpmbuild/SOURCES/ &&
             cp /rpmstage/nginora.spec /root/rpmbuild/SPECS/nginora.spec &&
@@ -424,7 +430,7 @@ build_remote_ssh() {
     mkdir -p "$bundle_dir"
 
     log "Syncing clean workspace sources to ${host}:${REMOTE_SRC_DIR} (preserving target/)..."
-    ssh -o ConnectTimeout=15 "$host" "mkdir -p '${REMOTE_SRC_DIR}' '${remote_stage}' && rm -rf '${REMOTE_SRC_DIR}/crates' '${REMOTE_SRC_DIR}/src' '${REMOTE_SRC_DIR}/examples' '${REMOTE_SRC_DIR}/packaging' '${REMOTE_SRC_DIR}/scripts' '${remote_stage:?}'/*"
+    ssh "${SSH_OPTS[@]}" "$host" "mkdir -p '${REMOTE_SRC_DIR}' '${remote_stage}' && rm -rf '${REMOTE_SRC_DIR}/crates' '${REMOTE_SRC_DIR}/src' '${REMOTE_SRC_DIR}/examples' '${REMOTE_SRC_DIR}/packaging' '${REMOTE_SRC_DIR}/scripts' '${remote_stage:?}'/*"
     COPYFILE_DISABLE=1 tar -C "$REPO_ROOT" -cf - \
         --exclude='.DS_Store' \
         --exclude='*/.DS_Store' \
@@ -432,10 +438,10 @@ build_remote_ssh() {
         --exclude='crates/nginora-admin/dashboard-ui/dist' \
         --exclude='crates/nginora-admin/dashboard-ui/dist-ssr' \
         Cargo.toml Cargo.lock crates src examples packaging scripts README.md LICENSE \
-        | ssh -o ConnectTimeout=15 "$host" "tar --warning=no-unknown-keyword -C '${REMOTE_SRC_DIR}' -xf -"
+        | ssh "${SSH_OPTS[@]}" "$host" "tar --warning=no-unknown-keyword -C '${REMOTE_SRC_DIR}' -xf -"
 
     log "Compiling multi-arch release binaries (--arch ${ARCH_MODE}) and packaging on ${host}..."
-    ssh -o ConnectTimeout=15 "$host" bash -s -- "$REMOTE_SRC_DIR" "$remote_stage" "$VERSION_TAG" "$semver" "$rpm_ver" "$ARCH_MODE" <<'REMOTE_EOF'
+    ssh "${SSH_OPTS[@]}" "$host" bash -s -- "$REMOTE_SRC_DIR" "$remote_stage" "$VERSION_TAG" "$semver" "$rpm_ver" "$ARCH_MODE" <<'REMOTE_EOF'
 set -euo pipefail
 export PATH="/root/.cargo/bin:${PATH}"
 
@@ -589,6 +595,7 @@ for TARGET in "${TARGETS[@]}"; do
     TARGET_WORK="${WORK}/${TARGET}"
     mkdir -p "${TARGET_WORK}"
 
+    echo "[remote] Packaging .tar.gz for ${TARGET}..."
     ARCHIVE_BASE="nginora-${VERSION_TAG}-${TARGET}"
     mkdir -p "${TARGET_WORK}/${ARCHIVE_BASE}/examples" "${TARGET_WORK}/${ARCHIVE_BASE}/systemd" "${TARGET_WORK}/${ARCHIVE_BASE}/logrotate"
     install -m 0755 "$BIN" "${TARGET_WORK}/${ARCHIVE_BASE}/nginora"
@@ -600,6 +607,7 @@ for TARGET in "${TARGETS[@]}"; do
     install -m 0644 "${SRC_DIR}/README.md" "${SRC_DIR}/LICENSE" "${TARGET_WORK}/${ARCHIVE_BASE}/"
     tar -C "${TARGET_WORK}" -czf "${STAGE_OUT}/${ARCHIVE_BASE}.tar.gz" "${ARCHIVE_BASE}"
 
+    echo "[remote] Packaging .deb for ${TARGET}..."
     DEB_DIR="${TARGET_WORK}/nginora_${SEMVER}-1_${DEB_ARCH}"
     mkdir -p "${DEB_DIR}/DEBIAN"
     install -D -m 0755 "$BIN" "${DEB_DIR}/usr/bin/nginora"
@@ -654,12 +662,18 @@ spec = spec.replace(
 spec = "%global debug_package %{nil}\n%global __strip /bin/true\n" + spec
 pathlib.Path(out_spec).write_text(spec, encoding="utf-8")
 PY
+    echo "[remote] Packaging .rpm for ${TARGET}..."
+    RPM_BUILDER_IMG="nginora-rpmbuilder:el9"
+    if ! docker image inspect "${RPM_BUILDER_IMG}" >/dev/null 2>&1; then
+        echo "[remote] Preparing cached ${RPM_BUILDER_IMG} builder image..."
+        printf 'FROM rockylinux:9\nRUN dnf install -y rpm-build systemd-rpm-macros && dnf clean all\n' \
+            | docker build -t "${RPM_BUILDER_IMG}" -
+    fi
     docker run --rm \
         -v "${RPM_STAGE}:/rpmstage" \
         -v "${STAGE_OUT}:/dist" \
-        rockylinux:9 \
+        "${RPM_BUILDER_IMG}" \
         bash -euo pipefail -c "
-            dnf install -y -q rpm-build systemd-rpm-macros &&
             mkdir -p /root/rpmbuild/{BUILD,RPMS,SOURCES,SPECS,SRPMS} &&
             cp /rpmstage/nginora-${RPM_VER}.tar.gz /root/rpmbuild/SOURCES/ &&
             cp /rpmstage/nginora.spec /root/rpmbuild/SPECS/nginora.spec &&
@@ -683,7 +697,18 @@ ls -lh "${STAGE_OUT}"
 REMOTE_EOF
 
     log "Downloading built release bundle from ${host}:${remote_stage} -> ${bundle_dir}..."
-    ssh -o ConnectTimeout=15 "$host" "tar -C '${remote_stage}' -cf - ." | tar -C "${bundle_dir}" -xf -
+    local dl_attempt=1
+    while true; do
+        if ssh "${SSH_OPTS[@]}" "$host" "tar -C '${remote_stage}' -cf - ." | tar -C "${bundle_dir}" -xf -; then
+            break
+        fi
+        if [ "$dl_attempt" -ge 3 ]; then
+            die "Failed to download built release bundle from ${host}:${remote_stage} after 3 attempts"
+        fi
+        warn "Download interrupted (attempt ${dl_attempt}/3); retrying in 2s..."
+        dl_attempt=$((dl_attempt + 1))
+        sleep 2
+    done
 
     (
         cd "${bundle_dir}"
