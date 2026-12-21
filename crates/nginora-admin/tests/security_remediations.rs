@@ -1367,7 +1367,7 @@ async fn sec_052_063_072_constant_time_auth_fail_closed_none_peer_and_audit_chai
     cfg_422.audit_log = Some(audit_422_path.display().to_string());
     let snap3 = RuntimeSnapshot::bootstrap(1, valid_base_config()).into_shared();
     let coord_422 = Arc::new(ControlPlaneCoordinator::new(snap3, cfg_422, None));
-    let router_422 = AdminServer::new(coord_422).router();
+    let router_422 = AdminServer::new(Arc::clone(&coord_422)).router();
 
     let bad_ban = Request::builder()
         .method(Method::POST)
@@ -1397,12 +1397,48 @@ async fn sec_052_063_072_constant_time_auth_fail_closed_none_peer_and_audit_chai
         .uri("/v1/audit?limit=10")
         .header(AUTHORIZATION, "Bearer tok-viewer-sec")
         .body(Body::empty())?;
-    let audit_resp = router_422.oneshot(audit_get).await?;
+    let audit_resp = router_422.clone().oneshot(audit_get).await?;
     let audit_list: AuditListResponse =
         serde_json::from_slice(&to_bytes(audit_resp.into_body(), usize::MAX).await?)?;
     assert!(audit_list.verification.valid);
     assert_eq!(audit_list.entries.len(), 2);
     assert!(audit_list.entries.iter().all(|e| e.status == 422));
+
+    // Malformed scopes and unbounded/control-character ban reasons do not mutate live state.
+    for scope in [
+        "server:",
+        "location:",
+        "server:example\n.com",
+        &"x".repeat(257),
+    ] {
+        let request = Request::builder()
+            .method(Method::PATCH)
+            .uri("/v1/waf/mode")
+            .header(AUTHORIZATION, "Bearer tok-operator-sec")
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::json!({ "scope": scope, "mode": "block" }).to_string(),
+            ))?;
+        assert_eq!(
+            router_422.clone().oneshot(request).await?.status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+    }
+    for reason in ["x".repeat(257), "incident\nforged".to_owned()] {
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri("/v1/waf/bans")
+            .header(AUTHORIZATION, "Bearer tok-operator-sec")
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::json!({ "cidr": "203.0.113.90", "reason": reason }).to_string(),
+            ))?;
+        assert_eq!(
+            router_422.clone().oneshot(request).await?.status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+    }
+    assert_eq!(coord_422.current_snapshot().epoch, 1);
 
     let _ = std::fs::remove_file(&audit_path);
     let _ = std::fs::remove_file(&audit_422_path);
@@ -1631,7 +1667,7 @@ async fn audit_031_cluster_sync_tombstones_revision_and_acme_ttl() -> TestResult
             None,
         )
         .await?;
-    coord.remove_acme_http01_token("tok_revoked_01").await;
+    coord.remove_acme_http01_token("tok_revoked_01").await?;
 
     let mut rev2_sync = coord.build_cluster_sync_payload("peer-rev2").await;
     rev2_sync.overlay_revision = 5;

@@ -128,6 +128,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "array-const-fn-init"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8bcb85e548c05d407fa6faff46b750ba287714ef32afc0f5e15b4641ffd6affb"
+
+[[package]]
 name = "arrayvec"
 version = "0.7.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -862,22 +868,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "either"
+version = "1.19.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
+
+[[package]]
 name = "encode_unicode"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "34aa73646ffb006b8f5147f3dc182bd4bcb190227ce861fc4a4844bf8e3cb2c0"
-
-[[package]]
-name = "enum-as-inner"
-version = "0.6.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a1e6a265c649f3f5979b601d26f1d05ada116434c87741c9493cb56218f76cbc"
-dependencies = [
- "heck 0.5.0",
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
 
 [[package]]
 name = "equivalent"
@@ -1209,23 +1209,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
-name = "hickory-proto"
-version = "0.25.2"
+name = "hickory-net"
+version = "0.26.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f8a6fe56c0038198998a6f217ca4e7ef3a5e51f46163bd6dd60b5c71ca6c6502"
+checksum = "ea9b43710d47761c90da994eeec7e1bee50095f2b4bcdfd42acd67ca5f814e47"
 dependencies = [
  "async-trait",
  "cfg-if",
  "data-encoding",
- "enum-as-inner",
  "futures-channel",
  "futures-io",
  "futures-util",
+ "hickory-proto",
  "idna",
  "ipnet",
- "once_cell",
- "rand 0.9.5",
- "ring",
+ "jni",
+ "rand 0.10.5",
  "thiserror 2.0.21",
  "tinyvec",
  "tokio",
@@ -1234,21 +1233,46 @@ dependencies = [
 ]
 
 [[package]]
-name = "hickory-resolver"
-version = "0.25.2"
+name = "hickory-proto"
+version = "0.26.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dc62a9a99b0bfb44d2ab95a7208ac952d31060efc16241c87eaf36406fecf87a"
+checksum = "927c672dc4fd1e4b7cfcb7b751fe1d5766638080b8d243b78165ef660c2061e7"
+dependencies = [
+ "data-encoding",
+ "idna",
+ "ipnet",
+ "jni",
+ "once_cell",
+ "prefix-trie",
+ "rand 0.10.5",
+ "ring",
+ "thiserror 2.0.21",
+ "tinyvec",
+ "tracing",
+ "url",
+]
+
+[[package]]
+name = "hickory-resolver"
+version = "0.26.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e847eb9a1b4e6bd038c2ff9400aff8ba02b450baa7f691bc56359c9af0418145"
 dependencies = [
  "cfg-if",
  "futures-util",
+ "hickory-net",
  "hickory-proto",
  "ipconfig",
+ "ipnet",
+ "jni",
  "moka",
+ "ndk-context",
  "once_cell",
  "parking_lot 0.12.5",
- "rand 0.9.5",
+ "rand 0.10.5",
  "resolv-conf",
  "smallvec",
+ "system-configuration",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -1892,8 +1916,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ndk-context"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "27b02d87554356db9e9a873add8782d4ea6e3e58ea071a9adb9a2e8ddb884a8b"
+
+[[package]]
 name = "nginora-acme"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "arc-swap",
  "base64 0.22.1",
@@ -1906,6 +1936,7 @@ dependencies = [
  "openssl",
  "rcgen 0.13.2",
  "reqwest",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",
@@ -1918,7 +1949,7 @@ dependencies = [
 
 [[package]]
 name = "nginora-admin"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "arc-swap",
  "axum",
@@ -1949,7 +1980,7 @@ dependencies = [
 
 [[package]]
 name = "nginora-ast"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "insta",
  "miette",
@@ -1960,7 +1991,7 @@ dependencies = [
 
 [[package]]
 name = "nginora-cli"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -1991,7 +2022,7 @@ dependencies = [
 
 [[package]]
 name = "nginora-config"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "getrandom 0.3.4",
  "glob",
@@ -2012,7 +2043,7 @@ dependencies = [
 
 [[package]]
 name = "nginora-conformance"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "axum",
  "http",
@@ -2035,7 +2066,7 @@ dependencies = [
 
 [[package]]
 name = "nginora-fastcgi"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "bytes",
  "nginora-config",
@@ -2048,7 +2079,7 @@ dependencies = [
 
 [[package]]
 name = "nginora-proxy"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "ahash",
  "arc-swap",
@@ -2071,6 +2102,7 @@ dependencies = [
  "nginora-router",
  "nginora-telemetry",
  "nginora-waf",
+ "nix 0.29.0",
  "openssl",
  "pingora-cache",
  "pingora-core",
@@ -2086,6 +2118,7 @@ dependencies = [
  "rcgen 0.13.2",
  "regex",
  "reqwest",
+ "rustix",
  "rustls",
  "serde",
  "serde_json",
@@ -2104,7 +2137,7 @@ dependencies = [
 
 [[package]]
 name = "nginora-router"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "ahash",
  "bytes",
@@ -2120,7 +2153,7 @@ dependencies = [
 
 [[package]]
 name = "nginora-telemetry"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "arc-swap",
  "nginora-config",
@@ -2138,7 +2171,7 @@ dependencies = [
 
 [[package]]
 name = "nginora-waf"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "ahash",
  "aho-corasick",
@@ -2152,6 +2185,7 @@ dependencies = [
  "ipnet",
  "md-5",
  "nginora-config",
+ "nix 0.29.0",
  "openssl",
  "pingora-limits",
  "regex",
@@ -2169,7 +2203,7 @@ dependencies = [
 
 [[package]]
 name = "nginora-workspace"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "arc-swap",
  "axum",
@@ -2842,6 +2876,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "prefix-trie"
+version = "0.10.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "77fe9ec8fb906114b52bc2e9aa142ac11817d0fcd33a32fb2feb94d823ad9a4d"
+dependencies = [
+ "array-const-fn-init",
+ "either",
+ "ipnet",
+ "num-traits",
+ "smallvec",
+]
+
+[[package]]
 name = "proc-macro-crate"
 version = "3.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2874,9 +2921,9 @@ dependencies = [
 
 [[package]]
 name = "prometheus"
-version = "0.13.4"
+version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3d33c28a30771f7f96db69893f78b857f7450d7e0237e9c8fc6427a81bae7ed1"
+checksum = "3ca5326d8d0b950a9acd87e6a3f94745394f62e4dae1b1ee22b2bc0c394af43a"
 dependencies = [
  "cfg-if",
  "fnv",
@@ -2884,7 +2931,7 @@ dependencies = [
  "memchr",
  "parking_lot 0.12.5",
  "protobuf",
- "thiserror 1.0.69",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -2909,9 +2956,23 @@ dependencies = [
 
 [[package]]
 name = "protobuf"
-version = "2.28.0"
+version = "3.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "106dd99e98437432fed6519dedecfade6a06a73bb7b2a1e019fdd2bee5778d94"
+checksum = "d65a1d4ddae7d8b5de68153b48f6aa3bba8cb002b243dbdbc55a5afbc98f99f4"
+dependencies = [
+ "once_cell",
+ "protobuf-support",
+ "thiserror 1.0.69",
+]
+
+[[package]]
+name = "protobuf-support"
+version = "3.7.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3e36c2f31e0a47f9280fb347ef5e461ffcd2c52dd520d8e216b52f93b0b0d7d6"
+dependencies = [
+ "thiserror 1.0.69",
+]
 
 [[package]]
 name = "quick-error"
@@ -3803,6 +3864,27 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "system-configuration"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "501336eb7ba9e417300a6a0fa985721065467aa83a6dcf0422a8e43e4c0328fa"
+dependencies = [
+ "bitflags",
+ "core-foundation 0.10.1",
+ "system-configuration-sys",
+]
+
+[[package]]
+name = "system-configuration-sys"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8e1d1b10ced5ca923a1fcb8d03e96b8d3268065d724548c0211415ff6ac6bac4"
+dependencies = [
+ "core-foundation-sys",
+ "libc",
 ]
 
 [[package]]

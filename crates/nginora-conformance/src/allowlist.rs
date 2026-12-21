@@ -33,6 +33,12 @@ suite = "ws-upgrade-cve-2026-2833"
 case_id = "*"
 reason = "Nginora strictly enforces CVE-2026-2833 protection: connection upgrade tunneling occurs only after upstream 101 Switching Protocols."
 spec_ref = "AGENTS.md#2-non-negotiable-engineering-invariants (6)"
+
+[[allowlist]]
+suite = "autoindex-bounds"
+case_id = "entry-limit"
+reason = "NGN-SEC-076 caps autoindex enumeration at 4,096 visible entries to bound memory and CPU on adversarially large directories."
+spec_ref = "SPECS.md#intentional-security-divergences-from-stock-nginx-agentsmd-invariant-7"
 "#;
 
 /// Single documented divergence entry.

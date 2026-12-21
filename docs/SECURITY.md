@@ -39,6 +39,7 @@ Unlike vanilla Nginx (which defaults to exposing version banners and legacy ciph
 6. Privilege dropping: run as dedicated unprivileged `nginora` user with only `CAP_NET_BIND_SERVICE` (never run workers as `root`).
 7. Constant-time comparisons (`subtle::ConstantTimeEq`) for all bearer tokens, Basic Auth hashes, and JS Challenge HMAC cookies.
 8. Error responses (`400`, `403`, `502`, `503`, `504`) never include internal upstream IPs, filesystem paths, or Rust error debug strings.
+9. HTTP/3 request buffering is capped at `128 MiB` aggregate across active streams; per-stream body limits above that are clamped, and request concurrency is reduced as configured body size rises. The service admits at most `512` active QUIC connections, `16` bidirectional request streams, and `16` client unidirectional streams per connection; excess connections are refused and excess request streams are reset with `H3_EXCESSIVE_LOAD`.
 
 ---
 

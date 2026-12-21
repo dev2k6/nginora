@@ -376,6 +376,8 @@ pub struct CompiledResponsePolicy {
     pub limit_rate: u64,
     /// Initial unthrottled response bytes before `limit_rate` activates.
     pub limit_rate_after: u64,
+    /// Permit HTTP/1.1 `Transfer-Encoding: chunked` framing (`chunked_transfer_encoding`, default `true`).
+    pub chunked_transfer_encoding: bool,
 }
 
 impl Default for CompiledResponsePolicy {
@@ -389,6 +391,7 @@ impl Default for CompiledResponsePolicy {
             compression: CompressionConfig::default(),
             limit_rate: 0,
             limit_rate_after: 0,
+            chunked_transfer_encoding: true,
         }
     }
 }
@@ -1219,6 +1222,7 @@ impl LocalResponseWriter {
         let is_h2_with_trailers = session.is_http2() && !trailers.is_empty() && !send_no_body;
         let is_h11_chunked_with_trailers = !session.is_http2()
             && session.req_header().version == http::Version::HTTP_11
+            && policy.chunked_transfer_encoding
             && !trailers.is_empty()
             && !send_no_body;
         if is_h2_with_trailers || is_h11_chunked_with_trailers {
@@ -1426,13 +1430,27 @@ impl LocalResponseWriter {
         if set_content_len && let Some(len) = known_body_len {
             let _ = resp.set_content_length(len);
         }
+        if !policy.chunked_transfer_encoding && !session.is_http2() {
+            resp.remove_header(&header::TRANSFER_ENCODING);
+            if !set_content_len
+                && !is_head_request
+                && status >= 200
+                && status != 204
+                && status != 304
+                && status != 101
+            {
+                session.as_downstream_mut().set_keepalive(None);
+            }
+        }
         let emit_trailer_decl = !trailers.is_empty()
             && !is_head_request
             && status >= 200
             && status != 204
             && status != 304
             && (session.is_http2()
-                || (session.req_header().version == http::Version::HTTP_11 && !set_content_len));
+                || (session.req_header().version == http::Version::HTTP_11
+                    && !set_content_len
+                    && policy.chunked_transfer_encoding));
         if emit_trailer_decl {
             CompiledResponsePolicy::insert_trailer_declaration_header(&mut resp, &trailers);
         }
@@ -1511,6 +1529,8 @@ pub struct StaticCacheKey {
     pub disable_symlinks: DisableSymlinks,
     /// Effective directory `index` candidate list.
     pub index: Vec<String>,
+    /// Deterministic hash of the effective `(default_type, mime_types_explicit, mime_types)` scope.
+    pub mime_scope_hash: u64,
 }
 
 /// Immutable cached small static file entry stored in [`StaticFileCache`].
@@ -1528,6 +1548,15 @@ pub struct CachedStaticAsset {
     pub last_modified_hv: Option<HeaderValue>,
     /// Resolved MIME type string.
     pub content_type: String,
+    /// Last observed source modification time, for cache revalidation.
+    source_mtime: Option<SystemTime>,
+    #[cfg(unix)]
+    source_dev: u64,
+    #[cfg(unix)]
+    source_ino: u64,
+    #[cfg(unix)]
+    source_ctime: (i64, i64),
+    source_len: u64,
     /// Insertion timestamp for bounded TTL revalidation.
     pub inserted_at: Instant,
     total_bytes: usize,
@@ -1567,6 +1596,30 @@ impl StaticFileCache {
             return None;
         }
         Some(Arc::clone(asset))
+    }
+
+    /// Returns a cached entry only when the validated source inode and metadata still match.
+    fn get_verified(
+        &self,
+        key: &StaticCacheKey,
+        now: Instant,
+        expected: &std::fs::Metadata,
+    ) -> Option<Arc<CachedStaticAsset>> {
+        let asset = self.get(key, now)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if asset.source_dev != expected.dev()
+                || asset.source_ino != expected.ino()
+                || asset.source_ctime != (expected.ctime(), expected.ctime_nsec())
+            {
+                return None;
+            }
+        }
+        if asset.source_len != expected.len() || asset.source_mtime != expected.modified().ok() {
+            return None;
+        }
+        Some(asset)
     }
 
     /// Inserts a verified small static asset into the bounded cache via lock-free RCU.
@@ -1629,6 +1682,10 @@ pub struct StaticServeParams<'a> {
     pub cfg: &'a StaticFileConfig,
     /// Custom MIME type mapping (`types {}`).
     pub mime_types: &'a BTreeMap<String, String>,
+    /// Whether an explicit `types {}` block was configured for this scope (suppresses built-in defaults).
+    pub mime_types_explicit: bool,
+    /// Deterministic hash isolating [`StaticFileCache`] entries across MIME scopes.
+    pub mime_scope_hash: u64,
     /// Fallback MIME type (`default_type`).
     pub default_type: &'a str,
     /// Pre-compiled response header & compression policy.
@@ -1815,7 +1872,8 @@ impl StaticFileHandler {
             .and_then(|v| v.to_str().ok())
             .map(str::to_owned);
 
-        // Lock-free L1 micro-cache fast path (zero `spawn_blocking` and zero filesystem syscalls!).
+        // The lock-free micro-cache is served only after a fresh contained path resolution so
+        // symlink swaps and in-place replacement are detected before returning cached bytes.
         let cache_key = if cfg.try_files.is_empty()
             && !has_range
             && !static_comp_active
@@ -1829,20 +1887,8 @@ impl StaticFileHandler {
                 is_alias,
                 disable_symlinks: cfg.disable_symlinks.clone(),
                 index: cfg.index.clone(),
+                mime_scope_hash: params.mime_scope_hash,
             };
-            if let Some(cache) = params.static_cache
-                && let Some(asset) = cache.get(&key, Instant::now())
-            {
-                return Self::serve_cached_asset(
-                    session,
-                    &asset,
-                    is_head,
-                    params,
-                    ext,
-                    resolve_var,
-                )
-                .await;
-            }
             Some(key)
         } else {
             None
@@ -1941,6 +1987,14 @@ impl StaticFileHandler {
         )
         .await;
 
+        if let (Some(cache), Some(key)) = (params.static_cache, cache_key.as_ref())
+            && let SingleHopStaticResult::File { meta, .. } = &resolved_bundle
+            && let Some(asset) = cache.get_verified(key, Instant::now(), meta)
+        {
+            return Self::serve_cached_asset(session, &asset, is_head, params, ext, resolve_var)
+                .await;
+        }
+
         match resolved_bundle {
             SingleHopStaticResult::Forbidden => {
                 let sent = LocalResponseWriter::write_sanitized_error(
@@ -2036,7 +2090,12 @@ impl StaticFileHandler {
                 encoding,
                 emit_vary,
             } => {
-                let ct = detect_mime_type(&virtual_path, params.mime_types, params.default_type);
+                let ct = detect_mime_type(
+                    &virtual_path,
+                    params.mime_types,
+                    params.mime_types_explicit,
+                    params.default_type,
+                );
                 Self::serve_file(
                     session,
                     &disk_path,
@@ -2052,8 +2111,13 @@ impl StaticFileHandler {
                 meta,
                 small_bytes: Some(raw_vec),
             } => {
-                let content_type =
-                    detect_mime_type(&path, params.mime_types, params.default_type).to_owned();
+                let content_type = detect_mime_type(
+                    &path,
+                    params.mime_types,
+                    params.mime_types_explicit,
+                    params.default_type,
+                )
+                .to_owned();
                 if ssi_active
                     && ext.ssi.is_some_and(|s| {
                         crate::ssi::ssi_matches_content_type(&content_type, &s.types)
@@ -2102,6 +2166,23 @@ impl StaticFileHandler {
                     etag_hv,
                     last_modified_hv,
                     content_type,
+                    source_mtime: meta.modified().ok(),
+                    #[cfg(unix)]
+                    source_dev: {
+                        use std::os::unix::fs::MetadataExt;
+                        meta.dev()
+                    },
+                    #[cfg(unix)]
+                    source_ino: {
+                        use std::os::unix::fs::MetadataExt;
+                        meta.ino()
+                    },
+                    #[cfg(unix)]
+                    source_ctime: {
+                        use std::os::unix::fs::MetadataExt;
+                        (meta.ctime(), meta.ctime_nsec())
+                    },
+                    source_len: meta.len(),
                     inserted_at: Instant::now(),
                     total_bytes,
                 };
@@ -2249,6 +2330,7 @@ impl StaticFileHandler {
         let is_h2_with_trailers = session.is_http2() && !trailers.is_empty() && !is_head;
         let is_h11_chunked_with_trailers = !session.is_http2()
             && session.req_header().version == http::Version::HTTP_11
+            && policy.chunked_transfer_encoding
             && !trailers.is_empty()
             && !is_head;
         if is_h2_with_trailers || is_h11_chunked_with_trailers {
@@ -2445,7 +2527,12 @@ impl StaticFileHandler {
         let last_mod_str = format_http_date(mtime);
         let content_type = match precompressed {
             Some((ct, _, _)) => ct,
-            None => detect_mime_type(file_path, mime_types, default_type),
+            None => detect_mime_type(
+                file_path,
+                mime_types,
+                params.mime_types_explicit,
+                default_type,
+            ),
         };
 
         if precompressed.is_none()
@@ -2454,7 +2541,7 @@ impl StaticFileHandler {
             && ssi_cfg.enabled
             && crate::ssi::ssi_matches_content_type(content_type, &ssi_cfg.types)
             && file_len <= crate::ssi::MAX_SSI_OUTPUT_BYTES as u64
-            && let Ok(raw_bytes) = tokio::fs::read(file_path).await
+            && let Ok(raw_bytes) = read_verified_static_file(file_path, meta).await
         {
             let doc_root_str = params
                 .cfg
@@ -2610,6 +2697,7 @@ impl StaticFileHandler {
                 session,
                 &MultipartRangeSpec {
                     file_path,
+                    file_meta: meta,
                     file_len,
                     mtime_secs,
                     emit_etag,
@@ -2704,7 +2792,7 @@ impl StaticFileHandler {
             });
         }
 
-        let Ok(mut file) = tokio::fs::File::open(file_path).await else {
+        let Ok(mut file) = open_verified_static_file(file_path, meta).await else {
             return Err(Error::explain(
                 ErrorType::HTTPStatus(404),
                 "static file disappeared before read",
@@ -2853,7 +2941,7 @@ impl StaticFileHandler {
             });
         }
 
-        let Ok(mut file) = tokio::fs::File::open(file_path).await else {
+        let Ok(mut file) = open_verified_static_file(file_path, spec.file_meta).await else {
             return Err(Error::explain(
                 ErrorType::HTTPStatus(404),
                 "static file disappeared before multipart range read",
@@ -3036,6 +3124,75 @@ fn check_component_symlink_policy(
     }
 }
 
+fn open_verified_static_file_sync(
+    path: &Path,
+    expected: &std::fs::Metadata,
+) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC);
+    }
+    let file = options.open(path)?;
+    let opened = file.metadata()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if opened.dev() != expected.dev() || opened.ino() != expected.ino() {
+            return Err(std::io::Error::other(
+                "static file changed after containment validation",
+            ));
+        }
+    }
+    #[cfg(not(unix))]
+    if !opened.is_file()
+        || opened.len() != expected.len()
+        || opened.modified()? != expected.modified()?
+    {
+        return Err(std::io::Error::other(
+            "static file changed after containment validation",
+        ));
+    }
+    if !opened.is_file() {
+        return Err(std::io::Error::other(
+            "static path is no longer a regular file",
+        ));
+    }
+    Ok(file)
+}
+
+async fn open_verified_static_file(
+    path: &Path,
+    expected: &std::fs::Metadata,
+) -> std::io::Result<tokio::fs::File> {
+    let path = path.to_path_buf();
+    let expected = expected.clone();
+    tokio::task::spawn_blocking(move || open_verified_static_file_sync(&path, &expected))
+        .await
+        .map_err(|err| std::io::Error::other(format!("static file open task failed: {err}")))?
+        .map(tokio::fs::File::from_std)
+}
+
+async fn read_verified_static_file(
+    path: &Path,
+    expected: &std::fs::Metadata,
+) -> std::io::Result<Vec<u8>> {
+    let file = open_verified_static_file(path, expected).await?;
+    let mut bytes =
+        Vec::with_capacity(usize::try_from(expected.len()).unwrap_or(STATIC_CACHE_MAX_FILE_BYTES));
+    file.take(expected.len().saturating_add(1))
+        .read_to_end(&mut bytes)
+        .await?;
+    if bytes.len() as u64 > expected.len() {
+        return Err(std::io::Error::other(
+            "static file grew after containment validation",
+        ));
+    }
+    Ok(bytes)
+}
+
 fn verify_walk_and_containment_sync(
     base_owned: &Path,
     start_dir: &Path,
@@ -3098,6 +3255,7 @@ fn verify_walk_and_containment_sync(
 
 struct MultipartRangeSpec<'a> {
     file_path: &'a Path,
+    file_meta: &'a std::fs::Metadata,
     file_len: u64,
     mtime_secs: u64,
     emit_etag: bool,
@@ -3392,12 +3550,27 @@ async fn resolve_and_read_single_hop(
             (resolved, meta)
         };
 
-        let small_bytes =
-            if allow_small_read && file_meta.len() <= STATIC_CACHE_MAX_FILE_BYTES as u64 {
-                std::fs::read(&file_path).ok()
-            } else {
-                None
-            };
+        let small_bytes = if allow_small_read
+            && file_meta.len() <= STATIC_CACHE_MAX_FILE_BYTES as u64
+        {
+            open_verified_static_file_sync(&file_path, &file_meta)
+                .and_then(|file| {
+                    let mut bytes = Vec::with_capacity(
+                        usize::try_from(file_meta.len()).unwrap_or(STATIC_CACHE_MAX_FILE_BYTES),
+                    );
+                    let mut limited = std::io::Read::take(file, file_meta.len().saturating_add(1));
+                    std::io::Read::read_to_end(&mut limited, &mut bytes)?;
+                    if bytes.len() as u64 > file_meta.len() {
+                        return Err(std::io::Error::other(
+                            "static file grew after containment validation",
+                        ));
+                    }
+                    Ok(bytes)
+                })
+                .ok()
+        } else {
+            None
+        };
 
         SingleHopStaticResult::File {
             path: file_path,
@@ -3831,6 +4004,8 @@ pub struct AutoindexEntry {
     pub mtime: SystemTime,
 }
 
+const MAX_AUTOINDEX_ENTRIES: usize = 4096;
+
 fn collect_autoindex_entries_sync(dir_path: &Path) -> std::io::Result<Vec<AutoindexEntry>> {
     let mut entries = Vec::new();
     for entry_res in std::fs::read_dir(dir_path)? {
@@ -3840,6 +4015,15 @@ fn collect_autoindex_entries_sync(dir_path: &Path) -> std::io::Result<Vec<Autoin
         let name = entry.file_name().to_string_lossy().into_owned();
         if name.starts_with('.') {
             continue;
+        }
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_symlink() || (!file_type.is_file() && !file_type.is_dir()) {
+            continue;
+        }
+        if entries.len() >= MAX_AUTOINDEX_ENTRIES {
+            return Err(std::io::Error::other("autoindex entry limit exceeded"));
         }
         let Ok(meta) = entry.metadata() else {
             continue;
@@ -4664,6 +4848,7 @@ pub fn render_stub_status(snap: &StubStatusSnapshot) -> String {
 fn detect_mime_type<'a>(
     path: &Path,
     custom_types: &'a BTreeMap<String, String>,
+    mime_types_explicit: bool,
     default_type: &'a str,
 ) -> &'a str {
     let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
@@ -4672,6 +4857,9 @@ fn detect_mime_type<'a>(
     let lower = ext.to_ascii_lowercase();
     if let Some(found) = custom_types.get(&lower) {
         return found.as_str();
+    }
+    if mime_types_explicit || !custom_types.is_empty() {
+        return default_type;
     }
     match lower.as_str() {
         "html" | "htm" => "text/html",
@@ -4713,6 +4901,98 @@ mod tests {
     use pingora_core::protocols::Stream;
     use std::sync::atomic::AtomicUsize;
     use tokio::io::{AsyncWriteExt as _, DuplexStream};
+
+    #[cfg(unix)]
+    #[test]
+    fn static_open_rejects_path_replaced_after_containment_validation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TestTempDir::new("static_open_race")?;
+        let public = dir.path().join("public.txt");
+        let outside = dir.path().join("outside.txt");
+        std::fs::write(&public, b"public")?;
+        std::fs::write(&outside, b"secret")?;
+        let expected = std::fs::metadata(&public)?;
+        std::fs::remove_file(&public)?;
+        std::os::unix::fs::symlink(&outside, &public)?;
+
+        assert!(open_verified_static_file_sync(&public, &expected).is_err());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn static_cache_revalidation_rejects_replaced_source_inode()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = TestTempDir::new("static_cache_revalidate")?;
+        let source = dir.path().join("asset.txt");
+        std::fs::write(&source, b"first")?;
+        let first_meta = std::fs::metadata(&source)?;
+        let cache = StaticFileCache::new();
+        let key = StaticCacheKey {
+            base_dir: dir.path().display().to_string(),
+            location_prefix: "/".to_owned(),
+            normalized_uri: "/asset.txt".to_owned(),
+            is_alias: false,
+            disable_symlinks: DisableSymlinks::Off,
+            index: Vec::new(),
+            mime_scope_hash: 0,
+        };
+        let asset = CachedStaticAsset {
+            body: Bytes::from_static(b"first"),
+            gzip_body: None,
+            etag_str: "\"1-5\"".to_owned(),
+            etag_hv: None,
+            last_modified_hv: None,
+            content_type: "text/plain".to_owned(),
+            source_mtime: first_meta.modified().ok(),
+            source_dev: first_meta.dev(),
+            source_ino: first_meta.ino(),
+            source_ctime: (first_meta.ctime(), first_meta.ctime_nsec()),
+            source_len: first_meta.len(),
+            inserted_at: Instant::now(),
+            total_bytes: 5,
+        };
+        cache.insert(key.clone(), asset);
+        assert!(
+            cache
+                .get_verified(&key, Instant::now(), &first_meta)
+                .is_some()
+        );
+
+        std::fs::write(&source, b"other")?;
+        let changed_meta = std::fs::metadata(&source)?;
+        assert_eq!(first_meta.ino(), changed_meta.ino());
+        assert!(
+            cache
+                .get_verified(&key, Instant::now(), &changed_meta)
+                .is_none()
+        );
+
+        let replacement = dir.path().join("replacement.txt");
+        std::fs::write(&replacement, b"first")?;
+        std::fs::remove_file(&source)?;
+        std::fs::rename(&replacement, &source)?;
+        let replacement_meta = std::fs::metadata(&source)?;
+        assert_ne!(first_meta.ino(), replacement_meta.ino());
+        assert!(
+            cache
+                .get_verified(&key, Instant::now(), &replacement_meta)
+                .is_none()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn autoindex_stops_at_bounded_entry_count() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TestTempDir::new("autoindex_cap")?;
+        for index in 0..=MAX_AUTOINDEX_ENTRIES {
+            std::fs::write(dir.path().join(format!("entry-{index:04}")), b"x")?;
+        }
+        assert!(collect_autoindex_entries_sync(dir.path()).is_err());
+        Ok(())
+    }
 
     static TEST_DIR_SEQ: AtomicUsize = AtomicUsize::new(1);
 
@@ -5069,6 +5349,8 @@ mod tests {
                     location_prefix: "/",
                     cfg: &static_cfg,
                     mime_types: &mime_types,
+                    mime_types_explicit: false,
+                    mime_scope_hash: 0,
                     default_type: "text/plain",
                     policy: &policy,
                     static_cache: None,
@@ -5097,6 +5379,8 @@ mod tests {
                     location_prefix: "/",
                     cfg: &static_cfg,
                     mime_types: &mime_types,
+                    mime_types_explicit: false,
+                    mime_scope_hash: 0,
                     default_type: "text/plain",
                     policy: &policy,
                     static_cache: None,
@@ -5128,6 +5412,8 @@ mod tests {
                     location_prefix: "/",
                     cfg: &static_cfg,
                     mime_types: &mime_types,
+                    mime_types_explicit: false,
+                    mime_scope_hash: 0,
                     default_type: "text/plain",
                     policy: &policy,
                     static_cache: None,
@@ -5157,6 +5443,8 @@ mod tests {
                     location_prefix: "/",
                     cfg: &static_cfg,
                     mime_types: &mime_types,
+                    mime_types_explicit: false,
+                    mime_scope_hash: 0,
                     default_type: "text/plain",
                     policy: &policy,
                     static_cache: None,
@@ -5189,6 +5477,8 @@ mod tests {
                     location_prefix: "/",
                     cfg: &static_cfg,
                     mime_types: &mime_types,
+                    mime_types_explicit: false,
+                    mime_scope_hash: 0,
                     default_type: "text/plain",
                     policy: &policy,
                     static_cache: None,
@@ -5208,5 +5498,43 @@ mod tests {
         }
 
         Ok(())
+    }
+
+    #[test]
+    fn detect_mime_type_explicit_empty_types_suppresses_builtin_defaults() {
+        let empty = BTreeMap::new();
+        let default_ct = "text/markdown; charset=utf-8";
+
+        // Default (non-explicit, empty) uses built-in extension mappings.
+        assert_eq!(
+            detect_mime_type(Path::new("index.html"), &empty, false, default_ct),
+            "text/html"
+        );
+        assert_eq!(
+            detect_mime_type(Path::new("notes.txt"), &empty, false, default_ct),
+            "text/plain"
+        );
+
+        // Explicit empty `types { }` suppresses built-in defaults and returns `default_type`.
+        assert_eq!(
+            detect_mime_type(Path::new("index.html"), &empty, true, default_ct),
+            default_ct
+        );
+        assert_eq!(
+            detect_mime_type(Path::new("notes.txt"), &empty, true, default_ct),
+            default_ct
+        );
+
+        // Explicit map with one override matches only that override and falls back to `default_type`.
+        let mut custom = BTreeMap::new();
+        custom.insert("md".to_owned(), "text/x-markdown".to_owned());
+        assert_eq!(
+            detect_mime_type(Path::new("readme.md"), &custom, true, default_ct),
+            "text/x-markdown"
+        );
+        assert_eq!(
+            detect_mime_type(Path::new("index.html"), &custom, true, default_ct),
+            default_ct
+        );
     }
 }

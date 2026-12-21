@@ -31,7 +31,10 @@ pub use cache::{
     CacheManager, CacheStatus, CacheZoneRuntime, MAX_TRACKED_CACHE_KEYS,
     is_rfc9111_response_cacheable, resolve_cache_ttl,
 };
-pub use http3::{Http3CertStore, Http3Service, LoopbackHttp1Backend};
+pub use http3::{
+    Http3CertStore, Http3Service, LoopbackHttp1Backend, MAX_H3_ACTIVE_CONNECTIONS,
+    MAX_H3_BUFFERED_BODY_BYTES, MAX_H3_CONCURRENT_REQUESTS, MAX_H3_UNI_STREAMS_PER_CONNECTION,
+};
 pub use nginora_config::{ConfigDiff, NginoraConfig, ReloadTier, RuntimeOverlay};
 pub use nginora_router::{LocationId, ServerId};
 pub use proxy::{

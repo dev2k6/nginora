@@ -4,7 +4,7 @@
 //! inspection gate, and streaming multi-codec bounded decompressor (`gzip`, `deflate`, `br`, `zstd`).
 
 use std::borrow::Cow;
-use std::fs::File;
+use std::fs::OpenOptions;
 use std::io::{self, Read};
 use std::path::Path;
 
@@ -2539,15 +2539,32 @@ enum YamlTargets {
 
 /// Loads and parses an external YAML, JSON, or ModSecurity `SecRule` custom ruleset file.
 pub fn load_custom_ruleset_file(path: &Path) -> Result<LoadedCustomRuleset, WafError> {
-    let file = File::open(path).map_err(|e| {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(nix::libc::O_NONBLOCK | nix::libc::O_CLOEXEC);
+    }
+    let file = options.open(path).map_err(|e| {
         WafError::Compilation(format!(
             "failed to read custom WAF ruleset '{}': {e}",
             path.display()
         ))
     })?;
-    if let Ok(meta) = file.metadata()
-        && meta.len() > MAX_CUSTOM_RULESET_BYTES as u64
-    {
+    let meta = file.metadata().map_err(|e| {
+        WafError::Compilation(format!(
+            "failed to inspect custom WAF ruleset '{}': {e}",
+            path.display()
+        ))
+    })?;
+    if !meta.is_file() {
+        return Err(WafError::Compilation(format!(
+            "custom WAF ruleset '{}' must be a regular file",
+            path.display()
+        )));
+    }
+    if meta.len() > MAX_CUSTOM_RULESET_BYTES as u64 {
         return Err(WafError::Compilation(format!(
             "custom WAF ruleset '{}' exceeds maximum size of {} bytes",
             path.display(),

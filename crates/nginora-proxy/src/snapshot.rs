@@ -83,6 +83,9 @@ pub enum SnapshotCompileError {
     /// Blocking task join error.
     #[error("snapshot compiler background task failed: {0}")]
     Join(String),
+    /// Runtime upstream limits rejected the merged configuration before pool construction.
+    #[error("invalid upstream runtime limits: {0}")]
+    UpstreamLimits(String),
 }
 
 /// Pre-parsed upstream retry policy (`proxy_next_upstream*` / `grpc_next_upstream`).
@@ -473,6 +476,20 @@ pub struct CompiledRouteExt {
     pub response_policy: CompiledResponsePolicy,
     /// Effective `client_max_body_size` in bytes (`0` = unlimited).
     pub client_max_body_size: u64,
+    /// Effective `client_body_timeout` inherited from `http`/`server`/parent `location`.
+    pub client_body_timeout: Duration,
+    /// Effective `send_timeout` inherited from `http`/`server`/parent `location`.
+    pub send_timeout: Duration,
+    /// Effective `proxy_request_buffering` toggle (`true` by default).
+    pub proxy_request_buffering: bool,
+    /// Effective `default_type` MIME string.
+    pub default_type: Box<str>,
+    /// Effective `types {}` extension-to-MIME map.
+    pub mime_types: Arc<BTreeMap<String, String>>,
+    /// Whether `types {}` was explicitly declared in this scope or an ancestor scope.
+    pub mime_types_explicit: bool,
+    /// Deterministic hash isolating `StaticFileCache` entries across MIME scopes.
+    pub mime_scope_hash: u64,
     /// Effective static file serving settings (`root`, `alias`, `index`, `try_files`, `etag`, `autoindex`, `disable_symlinks`).
     pub static_files: StaticFileConfig,
     /// Optional pre-compiled FastCGI backend configuration.
@@ -646,6 +663,18 @@ pub struct CompiledServerExt {
     pub response_policy: CompiledResponsePolicy,
     /// Effective server-level `client_max_body_size`.
     pub client_max_body_size: u64,
+    /// Effective server-level `client_body_timeout`.
+    pub client_body_timeout: Duration,
+    /// Effective server-level `send_timeout`.
+    pub send_timeout: Duration,
+    /// Effective server-level `default_type` MIME string.
+    pub default_type: Box<str>,
+    /// Effective server-level `types {}` extension-to-MIME map.
+    pub mime_types: Arc<BTreeMap<String, String>>,
+    /// Whether `types {}` was explicitly declared at `http` or `server` scope.
+    pub mime_types_explicit: bool,
+    /// Deterministic hash isolating `StaticFileCache` entries across MIME scopes.
+    pub mime_scope_hash: u64,
     /// Server-level `static_files` (including server-level `try_files`, `root`, `index`, `autoindex`).
     pub static_files: StaticFileConfig,
     /// Server-level `error_page` rules.
@@ -757,6 +786,8 @@ pub struct RuntimeSnapshot {
     pub client_header_timeout: Duration,
     /// Effective `http { client_body_timeout }`.
     pub client_body_timeout: Duration,
+    /// Effective `http { send_timeout }`.
+    pub send_timeout: Duration,
     /// Effective `http { keepalive_requests }`.
     pub keepalive_requests: usize,
 }
@@ -811,6 +842,7 @@ impl RuntimeSnapshot {
                     worker_connections_limit: 0,
                     client_header_timeout: Duration::from_secs(60),
                     client_body_timeout: Duration::from_secs(60),
+                    send_timeout: Duration::from_secs(60),
                     keepalive_requests: 1000,
                 }
             }
@@ -1069,20 +1101,14 @@ impl SnapshotCompiler {
                 let cert_path = resolve_optional_prefix(prefix, cert_raw);
                 let key_path = resolve_optional_prefix(prefix, key_secret.expose());
 
-                let cert_bytes = std::fs::read(&cert_path).map_err(|e| TlsCertError::Io {
-                    path: cert_path.display().to_string(),
-                    message: e.to_string(),
-                })?;
+                let cert_bytes = crate::tls::read_tls_file_bounded(&cert_path)?;
                 // NGN-SEC-054: Validate `(mode & 0o077) == 0` (non-symlink), report `key_path` on error,
                 // and scrub raw PEM key material on drop via `Zeroizing<Vec<u8>>`!
                 let key_bytes = read_private_key_zeroizing(&key_path)?;
 
                 let client_ca_bytes = if let Some(ref ca_raw) = srv.ssl.client_certificate {
                     let ca_path = resolve_optional_prefix(prefix, ca_raw);
-                    Some(std::fs::read(&ca_path).map_err(|e| TlsCertError::Io {
-                        path: ca_path.display().to_string(),
-                        message: e.to_string(),
-                    })?)
+                    Some(crate::tls::read_tls_file_bounded(&ca_path)?)
                 } else {
                     None
                 };
@@ -1159,6 +1185,8 @@ impl SnapshotCompiler {
         prev: Option<&RuntimeSnapshot>,
     ) -> Result<RuntimeSnapshot, SnapshotCompileError> {
         let effective = merge_config_with_overlay(base_config, overlay);
+        nginora_config::validate_upstream_runtime_limits(&effective.http.upstreams)
+            .map_err(SnapshotCompileError::UpstreamLimits)?;
         let router = Arc::new(HttpRouter::compile(&effective.http)?);
 
         // Compile distributed Redis GCRA registry if `rate_limit_backend` is configured.
@@ -1280,7 +1308,15 @@ impl SnapshotCompiler {
             compression: effective.http.compression.clone(),
             limit_rate: effective.http.limit_rate.map_or(0, |s| s.as_u64()),
             limit_rate_after: effective.http.limit_rate_after.map_or(0, |s| s.as_u64()),
+            chunked_transfer_encoding: effective.http.chunked_transfer_encoding,
         };
+
+        let http_mime_types = Arc::new(effective.http.mime_types.clone());
+        let http_mime_scope_hash = compute_mime_scope_hash(
+            &effective.http.default_type,
+            effective.http.mime_types_explicit,
+            &http_mime_types,
+        );
 
         let cert_prefix = self.cert_prefix.load_full();
         let cert_store = self.cert_store.load_full();
@@ -1290,6 +1326,8 @@ impl SnapshotCompiler {
             caches: &active_caches,
             cert_prefix: cert_prefix.as_deref(),
             cert_store: &cert_store,
+            http_mime_types: &http_mime_types,
+            http_mime_scope_hash,
         };
         let mut servers_ext = Vec::with_capacity(effective.http.servers.len());
         for (srv_idx, srv_cfg) in effective.http.servers.iter().enumerate() {
@@ -1347,6 +1385,7 @@ impl SnapshotCompiler {
         };
         let client_header_timeout = effective.http.client_header_timeout.as_duration();
         let client_body_timeout = effective.http.client_body_timeout.as_duration();
+        let send_timeout = effective.http.send_timeout.as_duration();
         let keepalive_requests = effective.http.keepalive_requests;
 
         let htaccess_cache = prev.map_or_else(
@@ -1378,9 +1417,36 @@ impl SnapshotCompiler {
             worker_connections_limit,
             client_header_timeout,
             client_body_timeout,
+            send_timeout,
             keepalive_requests,
         })
     }
+}
+
+fn compute_mime_scope_hash(
+    default_type: &str,
+    explicit: bool,
+    types: &BTreeMap<String, String>,
+) -> u64 {
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0100_0000_01b3;
+    let mut hash = FNV_OFFSET;
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(FNV_PRIME);
+        }
+    };
+    mix(&[u8::from(explicit)]);
+    mix(default_type.as_bytes());
+    mix(&[0]);
+    for (ext, mime) in types {
+        mix(ext.as_bytes());
+        mix(&[0xff]);
+        mix(mime.as_bytes());
+        mix(&[0]);
+    }
+    hash
 }
 
 fn resolve_optional_prefix(prefix: Option<&Path>, raw: &str) -> PathBuf {
@@ -1414,6 +1480,8 @@ struct ServerCompileEnv<'a> {
     caches: &'a BTreeMap<String, Arc<CacheZoneRuntime>>,
     cert_prefix: Option<&'a Path>,
     cert_store: &'a CertStore,
+    http_mime_types: &'a Arc<BTreeMap<String, String>>,
+    http_mime_scope_hash: u64,
 }
 
 fn compile_server_ext(
@@ -1429,6 +1497,8 @@ fn compile_server_ext(
         caches,
         cert_prefix,
         cert_store,
+        http_mime_types,
+        http_mime_scope_hash,
     } = *env;
     let http = &effective.http;
     let metrics_label: Arc<str> = Arc::from(
@@ -1458,7 +1528,7 @@ fn compile_server_ext(
         .as_deref()
         .and_then(|ca_raw| {
             let ca_path = resolve_optional_prefix(cert_prefix, ca_raw);
-            std::fs::read(&ca_path)
+            crate::tls::read_tls_file_bounded(&ca_path)
                 .ok()
                 .map(|bytes| {
                     let mut hasher = Sha256::new();
@@ -1502,15 +1572,54 @@ fn compile_server_ext(
         .or(http.limit_rate_after)
         .map_or(0, |s| s.as_u64());
 
+    let srv_client_body_timeout = srv_cfg
+        .client_body_timeout
+        .unwrap_or(http.client_body_timeout)
+        .as_duration();
+    let srv_send_timeout = srv_cfg
+        .send_timeout
+        .unwrap_or(http.send_timeout)
+        .as_duration();
+    let srv_default_type: Box<str> = srv_cfg
+        .default_type
+        .as_deref()
+        .unwrap_or(&http.default_type)
+        .into();
+    let (srv_mime_types, srv_mime_types_explicit) = match srv_cfg.mime_types {
+        Some(ref m) => (Arc::new(m.clone()), true),
+        None => (Arc::clone(http_mime_types), http.mime_types_explicit),
+    };
+    let srv_mime_scope_hash = if srv_cfg.mime_types.is_some() || srv_cfg.default_type.is_some() {
+        compute_mime_scope_hash(&srv_default_type, srv_mime_types_explicit, &srv_mime_types)
+    } else {
+        http_mime_scope_hash
+    };
+    let srv_compression = srv_cfg
+        .compression
+        .as_ref()
+        .unwrap_or(&http.compression)
+        .clone();
+    let srv_charset = match &srv_cfg.charset {
+        Some(cs) => cs.clone(),
+        None => http.charset.clone(),
+    };
+    let srv_chunked_transfer_encoding = srv_cfg
+        .chunked_transfer_encoding
+        .unwrap_or(http.chunked_transfer_encoding);
+    let srv_proxy_request_buffering = srv_cfg
+        .proxy_request_buffering
+        .unwrap_or(http.proxy_request_buffering);
+
     let srv_response_policy = CompiledResponsePolicy {
         add_headers: compile_header_list(&srv_add_dirs),
         add_trailers: compile_header_list(&srv_add_trailers),
         expires: None,
-        charset: http.charset.clone(),
+        charset: srv_charset.clone(),
         server_tokens: eff_server_tokens,
-        compression: http.compression.clone(),
+        compression: srv_compression.clone(),
         limit_rate: srv_limit_rate,
         limit_rate_after: srv_limit_rate_after,
+        chunked_transfer_encoding: srv_chunked_transfer_encoding,
     };
 
     let srv_valid_referers = srv_cfg
@@ -1561,6 +1670,16 @@ fn compile_server_ext(
         add_trailers: &srv_add_trailers,
         proxy_headers: &srv_proxy_dirs,
         body_limit: srv_body_limit,
+        client_body_timeout: srv_client_body_timeout,
+        send_timeout: srv_send_timeout,
+        proxy_request_buffering: srv_proxy_request_buffering,
+        chunked_transfer_encoding: srv_chunked_transfer_encoding,
+        default_type: &srv_default_type,
+        mime_types: &srv_mime_types,
+        mime_types_explicit: srv_mime_types_explicit,
+        mime_scope_hash: srv_mime_scope_hash,
+        compression: &srv_compression,
+        charset: &srv_charset,
         limit_rate: srv_limit_rate,
         limit_rate_after: srv_limit_rate_after,
         server_tokens: eff_server_tokens,
@@ -1575,7 +1694,6 @@ fn compile_server_ext(
             .or(http.valid_referers.as_ref()),
     };
     let loc_env = LocationCompileEnv {
-        effective,
         compiled_srv,
         upstream_ids,
         caches,
@@ -1600,6 +1718,12 @@ fn compile_server_ext(
         http2_max_concurrent_streams,
         response_policy: srv_response_policy,
         client_max_body_size: srv_body_limit,
+        client_body_timeout: srv_client_body_timeout,
+        send_timeout: srv_send_timeout,
+        default_type: srv_default_type,
+        mime_types: srv_mime_types,
+        mime_types_explicit: srv_mime_types_explicit,
+        mime_scope_hash: srv_mime_scope_hash,
         static_files: srv_cfg.static_files.clone(),
         error_pages: srv_cfg.error_pages.clone().into_boxed_slice(),
         access_log_enabled: srv_access_log_enabled,
@@ -1642,6 +1766,16 @@ struct ParentLocationContext<'a> {
     add_trailers: &'a [AddTrailerDirective],
     proxy_headers: &'a [HeaderDirective],
     body_limit: u64,
+    client_body_timeout: Duration,
+    send_timeout: Duration,
+    proxy_request_buffering: bool,
+    chunked_transfer_encoding: bool,
+    default_type: &'a str,
+    mime_types: &'a Arc<BTreeMap<String, String>>,
+    mime_types_explicit: bool,
+    mime_scope_hash: u64,
+    compression: &'a nginora_config::CompressionConfig,
+    charset: &'a Option<String>,
     limit_rate: u64,
     limit_rate_after: u64,
     server_tokens: bool,
@@ -1655,7 +1789,6 @@ struct ParentLocationContext<'a> {
 
 #[derive(Clone, Copy)]
 struct LocationCompileEnv<'a> {
-    effective: &'a NginoraConfig,
     compiled_srv: Option<&'a nginora_router::CompiledServer>,
     upstream_ids: &'a BTreeMap<String, UpstreamId>,
     caches: &'a BTreeMap<String, Arc<CacheZoneRuntime>>,
@@ -1669,12 +1802,10 @@ fn compile_locations_ext_with_ctx(
     out: &mut Vec<CompiledRouteExt>,
 ) -> Result<(), SnapshotCompileError> {
     let LocationCompileEnv {
-        effective,
         compiled_srv,
         upstream_ids,
         caches,
     } = *env;
-    let http = &effective.http;
     for loc in locations {
         let loc_idx = out.len();
         let eff_add = resolve_inherited_headers(parent.add_headers, &loc.add_headers);
@@ -1683,6 +1814,41 @@ fn compile_locations_ext_with_ctx(
         let eff_body_limit = loc
             .client_max_body_size
             .map_or(parent.body_limit, |s| s.as_u64());
+        let eff_client_body_timeout = loc
+            .client_body_timeout
+            .map_or(parent.client_body_timeout, DurationSpec::as_duration);
+        let eff_send_timeout = loc
+            .send_timeout
+            .map_or(parent.send_timeout, DurationSpec::as_duration);
+        let eff_proxy_request_buffering = loc
+            .proxy_request_buffering
+            .unwrap_or(parent.proxy_request_buffering);
+        let eff_chunked_transfer_encoding = loc
+            .chunked_transfer_encoding
+            .unwrap_or(parent.chunked_transfer_encoding);
+        let eff_default_type: Box<str> = loc
+            .default_type
+            .as_deref()
+            .unwrap_or(parent.default_type)
+            .into();
+        let (eff_mime_types, eff_mime_types_explicit) = match loc.mime_types {
+            Some(ref m) => (Arc::new(m.clone()), true),
+            None => (Arc::clone(parent.mime_types), parent.mime_types_explicit),
+        };
+        let eff_mime_scope_hash = if loc.mime_types.is_some() || loc.default_type.is_some() {
+            compute_mime_scope_hash(&eff_default_type, eff_mime_types_explicit, &eff_mime_types)
+        } else {
+            parent.mime_scope_hash
+        };
+        let eff_compression = loc
+            .compression
+            .as_ref()
+            .unwrap_or(parent.compression)
+            .clone();
+        let eff_charset = match &loc.charset {
+            Some(cs) => cs.clone(),
+            None => parent.charset.clone(),
+        };
         let eff_limit_rate = loc.limit_rate.map_or(parent.limit_rate, |s| s.as_u64());
         let eff_limit_rate_after = loc
             .limit_rate_after
@@ -1806,11 +1972,12 @@ fn compile_locations_ext_with_ctx(
             add_headers: compile_header_list(&eff_add),
             add_trailers: compile_header_list(&eff_add_trailers),
             expires: loc.expires.as_deref().map(CompiledExpires::parse),
-            charset: http.charset.clone(),
+            charset: eff_charset.clone(),
             server_tokens: parent.server_tokens,
-            compression: http.compression.clone(),
+            compression: eff_compression.clone(),
             limit_rate: eff_limit_rate,
             limit_rate_after: eff_limit_rate_after,
+            chunked_transfer_encoding: eff_chunked_transfer_encoding,
         };
 
         let eff_proxy_ssl = effective_upstream_ssl(loc);
@@ -1968,6 +2135,13 @@ fn compile_locations_ext_with_ctx(
             limit_except_proxy_pass,
             response_policy,
             client_max_body_size: eff_body_limit,
+            client_body_timeout: eff_client_body_timeout,
+            send_timeout: eff_send_timeout,
+            proxy_request_buffering: eff_proxy_request_buffering,
+            default_type: eff_default_type.clone(),
+            mime_types: Arc::clone(&eff_mime_types),
+            mime_types_explicit: eff_mime_types_explicit,
+            mime_scope_hash: eff_mime_scope_hash,
             static_files: eff_static.clone(),
             fastcgi,
             fastcgi_ext,
@@ -2047,6 +2221,16 @@ fn compile_locations_ext_with_ctx(
                 add_trailers: &eff_add_trailers,
                 proxy_headers: &eff_proxy,
                 body_limit: eff_body_limit,
+                client_body_timeout: eff_client_body_timeout,
+                send_timeout: eff_send_timeout,
+                proxy_request_buffering: eff_proxy_request_buffering,
+                chunked_transfer_encoding: eff_chunked_transfer_encoding,
+                default_type: &eff_default_type,
+                mime_types: &eff_mime_types,
+                mime_types_explicit: eff_mime_types_explicit,
+                mime_scope_hash: eff_mime_scope_hash,
+                compression: &eff_compression,
+                charset: &eff_charset,
                 limit_rate: eff_limit_rate,
                 limit_rate_after: eff_limit_rate_after,
                 server_tokens: parent.server_tokens,
@@ -2094,10 +2278,7 @@ fn compile_subrequest_tls_client(
         .danger_accept_invalid_certs(!proxy_ssl.verify);
 
     if let Some(ref ca_path) = proxy_ssl.trusted_certificate {
-        let ca_bytes = std::fs::read(ca_path).map_err(|e| TlsCertError::Io {
-            path: ca_path.clone(),
-            message: e.to_string(),
-        })?;
+        let ca_bytes = crate::tls::read_tls_file_bounded(Path::new(ca_path))?;
         let certs = reqwest::Certificate::from_pem_bundle(&ca_bytes)
             .map_err(|e| TlsCertError::InvalidPem(format!("proxy_ssl_trusted_certificate: {e}")))?;
         for cert in certs {
@@ -2108,10 +2289,7 @@ fn compile_subrequest_tls_client(
     if let (Some(cert_path), Some(key_secret)) =
         (&proxy_ssl.certificate, &proxy_ssl.certificate_key)
     {
-        let cert_bytes = std::fs::read(cert_path).map_err(|e| TlsCertError::Io {
-            path: cert_path.clone(),
-            message: e.to_string(),
-        })?;
+        let cert_bytes = crate::tls::read_tls_file_bounded(Path::new(cert_path))?;
         let key_path = PathBuf::from(key_secret.expose());
         let key_bytes = read_private_key_zeroizing(&key_path)?;
         let mut combined =
@@ -2139,10 +2317,7 @@ fn compile_upstream_ssl_credentials(
     proxy_ssl: &ProxySslConfig,
 ) -> Result<CompiledUpstreamSslCreds, TlsCertError> {
     let ca_bundle = if let Some(ref ca_path) = proxy_ssl.trusted_certificate {
-        let ca_bytes = std::fs::read(ca_path).map_err(|e| TlsCertError::Io {
-            path: ca_path.clone(),
-            message: e.to_string(),
-        })?;
+        let ca_bytes = crate::tls::read_tls_file_bounded(Path::new(ca_path))?;
         let certs = openssl::x509::X509::stack_from_pem(&ca_bytes)
             .map_err(|e| TlsCertError::InvalidPem(format!("proxy_ssl_trusted_certificate: {e}")))?;
         if certs.is_empty() {
@@ -2155,10 +2330,7 @@ fn compile_upstream_ssl_credentials(
 
     let client_ck = match (&proxy_ssl.certificate, &proxy_ssl.certificate_key) {
         (Some(cert_path), Some(key_secret)) => {
-            let cert_bytes = std::fs::read(cert_path).map_err(|e| TlsCertError::Io {
-                path: cert_path.clone(),
-                message: e.to_string(),
-            })?;
+            let cert_bytes = crate::tls::read_tls_file_bounded(Path::new(cert_path))?;
             let key_path = PathBuf::from(key_secret.expose());
             let key_bytes = read_private_key_zeroizing(&key_path)?;
             let certs = openssl::x509::X509::stack_from_pem(&cert_bytes)
@@ -2991,6 +3163,196 @@ mod wave2b_tests {
         assert_eq!(fcgi_route.fastcgi_ext.upstream_id, Some(uid));
         assert!(fcgi_route.fastcgi_ext.next_upstream.on_http_503);
         assert!(fcgi_route.fastcgi_ext.intercept_errors);
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_inherits_and_overrides_scoped_timeouts_mime_compression_charset_and_buffering()
+    -> TestResult {
+        let conf = r#"
+            http {
+                client_body_timeout 30s;
+                send_timeout 45s;
+                proxy_request_buffering on;
+                chunked_transfer_encoding on;
+                charset utf-8;
+                default_type application/octet-stream;
+                gzip on;
+                gzip_min_length 128;
+                gzip_types text/plain application/json;
+
+                server {
+                    listen 127.0.0.1:18091;
+                    server_name scope.example.com;
+
+                    location /inherit/ {
+                        proxy_pass http://127.0.0.1:19001;
+                    }
+
+                    location /docs/ {
+                        types { }
+                        default_type "text/markdown; charset=utf-8";
+                        charset off;
+                        gzip off;
+                        client_body_timeout 0s;
+                        send_timeout 12s;
+                        proxy_request_buffering off;
+                        chunked_transfer_encoding off;
+
+                        location /docs/sub/ {
+                            send_timeout 5s;
+                            proxy_pass http://127.0.0.1:19001;
+                        }
+                    }
+
+                    location /custom-types/ {
+                        types {
+                            application/x-foo foo;
+                        }
+                        gzip_types application/vnd.custom;
+                        proxy_pass http://127.0.0.1:19001;
+                    }
+                }
+
+                server {
+                    listen 127.0.0.1:18092;
+                    server_name srv.example.com;
+                    client_body_timeout 15s;
+                    send_timeout 20s;
+                    proxy_request_buffering off;
+                    chunked_transfer_encoding off;
+                    charset iso-8859-1;
+                    default_type text/plain;
+                    types {
+                        application/x-bar bar;
+                    }
+                    gzip off;
+
+                    location /srv-inherit/ {
+                        proxy_pass http://127.0.0.1:19001;
+                    }
+                }
+            }
+        "#;
+
+        let compiled =
+            compile_from_str(conf).map_err(|d| format!("compile_from_str failed: {d:?}"))?;
+        let snap = SnapshotCompiler::new().compile_sync(
+            1,
+            &compiled.config,
+            &RuntimeOverlay::default(),
+            None,
+        )?;
+
+        assert_eq!(snap.client_body_timeout, Duration::from_secs(30));
+        assert_eq!(snap.send_timeout, Duration::from_secs(45));
+        assert!(snap.global_response_policy.chunked_transfer_encoding);
+
+        let srv0 = snap
+            .server_ext(ServerId(0))
+            .ok_or("expected server 0 ext")?;
+        assert_eq!(srv0.client_body_timeout, Duration::from_secs(30));
+        assert_eq!(srv0.send_timeout, Duration::from_secs(45));
+        assert_eq!(srv0.default_type.as_ref(), "application/octet-stream");
+        assert!(!srv0.mime_types_explicit);
+        assert!(srv0.response_policy.chunked_transfer_encoding);
+        assert!(srv0.response_policy.compression.gzip);
+        assert_eq!(srv0.response_policy.charset.as_deref(), Some("utf-8"));
+
+        // `/inherit/` inherits everything from `http -> server`.
+        let inherit_loc = srv0.route(LocationId(0)).ok_or("expected /inherit/")?;
+        assert_eq!(inherit_loc.client_body_timeout, Duration::from_secs(30));
+        assert_eq!(inherit_loc.send_timeout, Duration::from_secs(45));
+        assert!(inherit_loc.proxy_request_buffering);
+        assert!(inherit_loc.response_policy.chunked_transfer_encoding);
+        assert_eq!(
+            inherit_loc.default_type.as_ref(),
+            "application/octet-stream"
+        );
+        assert!(!inherit_loc.mime_types_explicit);
+        assert_eq!(inherit_loc.mime_scope_hash, srv0.mime_scope_hash);
+        assert!(inherit_loc.response_policy.compression.gzip);
+        assert_eq!(
+            inherit_loc.response_policy.charset.as_deref(),
+            Some("utf-8")
+        );
+
+        // `/docs/` overrides all fields including empty `types { }`, `charset off;`, `gzip off;`, `client_body_timeout 0s`.
+        let docs_loc = srv0.route(LocationId(1)).ok_or("expected /docs/")?;
+        assert_eq!(docs_loc.client_body_timeout, Duration::ZERO);
+        assert_eq!(docs_loc.send_timeout, Duration::from_secs(12));
+        assert!(!docs_loc.proxy_request_buffering);
+        assert!(!docs_loc.response_policy.chunked_transfer_encoding);
+        assert_eq!(
+            docs_loc.default_type.as_ref(),
+            "text/markdown; charset=utf-8"
+        );
+        assert!(docs_loc.mime_types_explicit);
+        assert!(docs_loc.mime_types.is_empty());
+        assert_ne!(docs_loc.mime_scope_hash, inherit_loc.mime_scope_hash);
+        assert!(!docs_loc.response_policy.compression.gzip);
+        assert_eq!(docs_loc.response_policy.charset, None);
+
+        // `/docs/sub/` inherits `/docs/` overrides and only overrides `send_timeout`.
+        let docs_sub = srv0.route(LocationId(2)).ok_or("expected /docs/sub/")?;
+        assert_eq!(docs_sub.client_body_timeout, Duration::ZERO);
+        assert_eq!(docs_sub.send_timeout, Duration::from_secs(5));
+        assert!(!docs_sub.proxy_request_buffering);
+        assert!(!docs_sub.response_policy.chunked_transfer_encoding);
+        assert_eq!(
+            docs_sub.default_type.as_ref(),
+            "text/markdown; charset=utf-8"
+        );
+        assert!(docs_sub.mime_types_explicit);
+        assert!(docs_sub.mime_types.is_empty());
+        assert_eq!(docs_sub.mime_scope_hash, docs_loc.mime_scope_hash);
+        assert!(!docs_sub.response_policy.compression.gzip);
+        assert_eq!(docs_sub.response_policy.charset, None);
+
+        // `/custom-types/` overrides `types {}` and `gzip_types` while keeping `gzip on;` and `default_type`.
+        let custom_loc = srv0.route(LocationId(3)).ok_or("expected /custom-types/")?;
+        assert!(custom_loc.mime_types_explicit);
+        assert_eq!(
+            custom_loc.mime_types.get("foo").map(String::as_str),
+            Some("application/x-foo")
+        );
+        assert_ne!(custom_loc.mime_scope_hash, srv0.mime_scope_hash);
+        assert_ne!(custom_loc.mime_scope_hash, docs_loc.mime_scope_hash);
+        assert!(custom_loc.response_policy.compression.gzip);
+        assert_eq!(
+            custom_loc.response_policy.compression.gzip_types,
+            vec!["application/vnd.custom".to_owned()]
+        );
+
+        // Server 1 overrides at `server` scope and `/srv-inherit/` inherits them.
+        let srv1 = snap
+            .server_ext(ServerId(1))
+            .ok_or("expected server 1 ext")?;
+        assert_eq!(srv1.client_body_timeout, Duration::from_secs(15));
+        assert_eq!(srv1.send_timeout, Duration::from_secs(20));
+        assert_eq!(srv1.default_type.as_ref(), "text/plain");
+        assert!(srv1.mime_types_explicit);
+        assert_eq!(
+            srv1.mime_types.get("bar").map(String::as_str),
+            Some("application/x-bar")
+        );
+        assert_eq!(srv1.response_policy.charset.as_deref(), Some("iso-8859-1"));
+        assert!(!srv1.response_policy.compression.gzip);
+        assert!(!srv1.response_policy.chunked_transfer_encoding);
+
+        let srv1_loc = srv1.route(LocationId(0)).ok_or("expected /srv-inherit/")?;
+        assert_eq!(srv1_loc.client_body_timeout, Duration::from_secs(15));
+        assert_eq!(srv1_loc.send_timeout, Duration::from_secs(20));
+        assert!(!srv1_loc.proxy_request_buffering);
+        assert!(!srv1_loc.response_policy.chunked_transfer_encoding);
+        assert_eq!(srv1_loc.default_type.as_ref(), "text/plain");
+        assert!(srv1_loc.mime_types_explicit);
+        assert_eq!(srv1_loc.mime_scope_hash, srv1.mime_scope_hash);
+        assert!(!srv1_loc.response_policy.compression.gzip);
+        assert_eq!(
+            srv1_loc.response_policy.charset.as_deref(),
+            Some("iso-8859-1")
+        );
         Ok(())
     }
 }

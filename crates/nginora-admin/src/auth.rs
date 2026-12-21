@@ -558,9 +558,10 @@ impl AuthFailureLimiter {
     /// Checks whether `peer_key` is currently locked out due to repeated auth failures.
     pub fn check_allowed(&self, peer_key: &str) -> Result<(), AdminError> {
         let now = Instant::now();
-        let Ok(mut guard) = self.buckets.lock() else {
-            return Ok(());
-        };
+        let mut guard = self
+            .buckets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(bucket) = guard.get(peer_key)
             && let Some(until) = bucket.blocked_until
         {
@@ -580,9 +581,10 @@ impl AuthFailureLimiter {
     /// Records a failed authentication attempt (`401 Unauthorized`) for `peer_key`.
     pub fn record_failure(&self, peer_key: &str) {
         let now = Instant::now();
-        let Ok(mut guard) = self.buckets.lock() else {
-            return;
-        };
+        let mut guard = self
+            .buckets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if guard.len() >= MAX_AUTH_LIMITER_BUCKETS && !guard.contains_key(peer_key) {
             guard.retain(|_, b| {
                 b.blocked_until.is_some_and(|u| u > now)
@@ -591,10 +593,14 @@ impl AuthFailureLimiter {
             if guard.len() >= MAX_AUTH_LIMITER_BUCKETS
                 && let Some(oldest_key) = guard
                     .iter()
+                    .filter(|(_, b)| b.blocked_until.is_none_or(|until| now >= until))
                     .min_by_key(|(_, b)| b.window_start)
                     .map(|(k, _)| k.clone())
             {
                 guard.remove(&oldest_key);
+            }
+            if guard.len() >= MAX_AUTH_LIMITER_BUCKETS && !guard.contains_key(peer_key) {
+                return;
             }
         }
         let bucket = guard.entry(peer_key.to_owned()).or_insert(FailureBucket {
@@ -619,9 +625,11 @@ impl AuthFailureLimiter {
 
     /// Clears the failure counter for `peer_key` after a valid authentication.
     pub fn record_success(&self, peer_key: &str) {
-        if let Ok(mut guard) = self.buckets.lock() {
-            guard.remove(peer_key);
-        }
+        let mut guard = self
+            .buckets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.remove(peer_key);
     }
 }
 
@@ -643,5 +651,36 @@ pub fn peer_rate_limit_key(peer: Option<&ConnectionPeer>) -> Option<String> {
         }
         Some(ConnectionPeer::Unix(cred)) => Some(format!("uid:{}", cred.uid)),
         None => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn auth_limiter_capacity_preserves_active_peer_lockouts() {
+        let limiter = AuthFailureLimiter::new(1, Duration::from_secs(60));
+        for idx in 0..MAX_AUTH_LIMITER_BUCKETS {
+            limiter.record_failure(&format!("peer-{idx}"));
+        }
+        limiter.record_failure("overflow-peer");
+        assert!(limiter.check_allowed("peer-0").is_err());
+    }
+
+    #[test]
+    fn auth_limiter_poisoned_mutex_does_not_allow_locked_peer() {
+        let limiter = Arc::new(AuthFailureLimiter::new(1, Duration::from_secs(60)));
+        limiter.record_failure("locked-peer");
+        let poisoner = Arc::clone(&limiter);
+        let join = std::thread::spawn(move || {
+            let Ok(_guard) = poisoner.buckets.lock() else {
+                return;
+            };
+            std::panic::resume_unwind(Box::new(()));
+        });
+        assert!(join.join().is_err());
+        assert!(limiter.check_allowed("locked-peer").is_err());
     }
 }

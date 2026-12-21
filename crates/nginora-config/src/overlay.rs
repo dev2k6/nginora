@@ -9,7 +9,8 @@ use crate::include::{MAX_CONFIG_FILE_BYTES, MAX_MERGED_BLOCK_DEPTH};
 use crate::units::validate_upstream_peer_addr;
 use crate::{
     AccessRule, ConfigDiff, Diagnostic, DiagnosticCode, DynamicUpstreamServer, IpBanEntry,
-    LocationConfig, NginoraConfig, ReloadTier, RuntimeOverlay, ServerOverrideState,
+    LocationConfig, MAX_OVERLAY_DYNAMIC_SERVERS, MAX_OVERLAY_IP_BANS, MAX_OVERLAY_SERVER_OVERRIDES,
+    MAX_OVERLAY_WAF_MODE_OVERRIDES, NginoraConfig, ReloadTier, RuntimeOverlay, ServerOverrideState,
     UpstreamServerConfig, UpstreamServerOverride, WafConfig, WafMode,
 };
 
@@ -28,6 +29,39 @@ impl ConfigDiff {
 }
 
 impl RuntimeOverlay {
+    /// Validates aggregate cardinality caps before an overlay is persisted or compiled.
+    pub fn validate_limits(&self) -> Result<(), String> {
+        let dynamic_count = self
+            .dynamic_servers
+            .values()
+            .fold(0_usize, |total, list| total.saturating_add(list.len()));
+        let override_count = self
+            .server_overrides
+            .values()
+            .fold(0_usize, |total, map| total.saturating_add(map.len()));
+        if self.ip_bans.len() > MAX_OVERLAY_IP_BANS {
+            return Err(format!(
+                "runtime overlay exceeds {MAX_OVERLAY_IP_BANS} WAF bans"
+            ));
+        }
+        if dynamic_count > MAX_OVERLAY_DYNAMIC_SERVERS {
+            return Err(format!(
+                "runtime overlay exceeds {MAX_OVERLAY_DYNAMIC_SERVERS} dynamic servers"
+            ));
+        }
+        if override_count > MAX_OVERLAY_SERVER_OVERRIDES {
+            return Err(format!(
+                "runtime overlay exceeds {MAX_OVERLAY_SERVER_OVERRIDES} server overrides"
+            ));
+        }
+        if self.waf_mode_overrides.len() > MAX_OVERLAY_WAF_MODE_OVERRIDES {
+            return Err(format!(
+                "runtime overlay exceeds {MAX_OVERLAY_WAF_MODE_OVERRIDES} WAF mode overrides"
+            ));
+        }
+        Ok(())
+    }
+
     /// Removes all IP/CIDR bans whose `expires_at_unix` timestamp is `<= now_unix`, returning
     /// the number of pruned entries.
     pub fn prune_expired(&mut self, now_unix: u64) -> usize {
@@ -38,8 +72,15 @@ impl RuntimeOverlay {
     }
 
     /// Inserts or replaces a dynamic IP/CIDR ban keyed by canonical `IpNet` string.
-    pub fn upsert_ip_ban(&mut self, entry: IpBanEntry) {
-        self.ip_bans.insert(entry.cidr.to_string(), entry);
+    pub fn upsert_ip_ban(&mut self, entry: IpBanEntry) -> Result<(), String> {
+        let key = entry.cidr.to_string();
+        if !self.ip_bans.contains_key(&key) && self.ip_bans.len() >= MAX_OVERLAY_IP_BANS {
+            return Err(format!(
+                "runtime overlay exceeds {MAX_OVERLAY_IP_BANS} WAF bans"
+            ));
+        }
+        self.ip_bans.insert(key, entry);
+        Ok(())
     }
 
     /// Removes a dynamic IP/CIDR ban by canonical CIDR string.
@@ -57,11 +98,28 @@ impl RuntimeOverlay {
         upstream: impl Into<String>,
         addr: impl Into<String>,
         override_cfg: UpstreamServerOverride,
-    ) {
+    ) -> Result<(), String> {
+        let upstream = upstream.into();
+        let addr = addr.into();
+        let total = self
+            .server_overrides
+            .values()
+            .fold(0_usize, |total, map| total.saturating_add(map.len()));
+        if !self
+            .server_overrides
+            .get(&upstream)
+            .is_some_and(|m| m.contains_key(&addr))
+            && total >= MAX_OVERLAY_SERVER_OVERRIDES
+        {
+            return Err(format!(
+                "runtime overlay exceeds {MAX_OVERLAY_SERVER_OVERRIDES} server overrides"
+            ));
+        }
         self.server_overrides
-            .entry(upstream.into())
+            .entry(upstream)
             .or_default()
-            .insert(addr.into(), override_cfg);
+            .insert(addr, override_cfg);
+        Ok(())
     }
 
     /// Removes a server override for `(upstream, addr)`.
@@ -92,7 +150,23 @@ impl RuntimeOverlay {
                 server.addr
             ));
         }
-        let list = self.dynamic_servers.entry(upstream.into()).or_default();
+        let upstream = upstream.into();
+        let duplicate = self
+            .dynamic_servers
+            .get(&upstream)
+            .is_some_and(|list| list.iter().any(|s| s.addr == server.addr));
+        if !duplicate {
+            let total = self
+                .dynamic_servers
+                .values()
+                .fold(0_usize, |total, list| total.saturating_add(list.len()));
+            if total >= MAX_OVERLAY_DYNAMIC_SERVERS {
+                return Err(format!(
+                    "runtime overlay exceeds {MAX_OVERLAY_DYNAMIC_SERVERS} dynamic servers"
+                ));
+            }
+        }
+        let list = self.dynamic_servers.entry(upstream).or_default();
         if let Some(existing) = list.iter_mut().find(|s| s.addr == server.addr) {
             *existing = server;
         } else {
@@ -119,8 +193,21 @@ impl RuntimeOverlay {
 
     /// Sets an emergency WAF mode override for `scope` (`"http"`, `"server:<name>"`, or
     /// `"location:<pattern>"`).
-    pub fn set_waf_mode_override(&mut self, scope: impl Into<String>, mode: WafMode) {
-        self.waf_mode_overrides.insert(scope.into(), mode);
+    pub fn set_waf_mode_override(
+        &mut self,
+        scope: impl Into<String>,
+        mode: WafMode,
+    ) -> Result<(), String> {
+        let scope = scope.into();
+        if !self.waf_mode_overrides.contains_key(&scope)
+            && self.waf_mode_overrides.len() >= MAX_OVERLAY_WAF_MODE_OVERRIDES
+        {
+            return Err(format!(
+                "runtime overlay exceeds {MAX_OVERLAY_WAF_MODE_OVERRIDES} WAF mode overrides"
+            ));
+        }
+        self.waf_mode_overrides.insert(scope, mode);
+        Ok(())
     }
 
     /// Removes an emergency WAF mode override for `scope`.
@@ -267,6 +354,8 @@ impl RuntimeOverlay {
     /// Atomically persists this [`RuntimeOverlay`] to `path` with strict `0600` permissions,
     /// CSPRNG temporary filename, `O_CREAT | O_EXCL | O_NOFOLLOW`, and symlink rejection (`NGN-SEC-031`).
     pub fn save_atomic(&self, path: &Path) -> std::io::Result<()> {
+        self.validate_limits()
+            .map_err(|msg| std::io::Error::new(std::io::ErrorKind::InvalidInput, msg))?;
         let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -536,6 +625,10 @@ impl RuntimeOverlay {
                 None,
             )
         })?;
+
+        overlay
+            .validate_limits()
+            .map_err(|msg| Diagnostic::error(DiagnosticCode::E0103, msg, None, None))?;
 
         for (up_name, servers) in &overlay.dynamic_servers {
             for srv in servers {

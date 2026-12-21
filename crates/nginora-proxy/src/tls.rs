@@ -20,6 +20,7 @@
 
 #[cfg(any(feature = "tls-openssl", feature = "tls-rustls"))]
 use std::any::Any;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -103,6 +104,48 @@ pub enum TlsCertError {
     Join(String),
 }
 
+/// Maximum size accepted for a PEM certificate or private key file.
+pub const MAX_TLS_FILE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Reads a TLS certificate or CA bundle from a bounded regular file without following symlinks.
+pub fn read_tls_file_bounded(path: &Path) -> Result<Vec<u8>, TlsCertError> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK | nix::libc::O_CLOEXEC);
+    }
+    let file = options.open(path).map_err(|e| TlsCertError::Io {
+        path: path.display().to_string(),
+        message: e.to_string(),
+    })?;
+    let metadata = file.metadata().map_err(|e| TlsCertError::Io {
+        path: path.display().to_string(),
+        message: e.to_string(),
+    })?;
+    if !metadata.is_file() || metadata.len() > MAX_TLS_FILE_BYTES as u64 {
+        return Err(TlsCertError::Io {
+            path: path.display().to_string(),
+            message: format!("TLS file must be regular and at most {MAX_TLS_FILE_BYTES} bytes"),
+        });
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(metadata.len()).unwrap_or(0));
+    file.take((MAX_TLS_FILE_BYTES as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|e| TlsCertError::Io {
+            path: path.display().to_string(),
+            message: e.to_string(),
+        })?;
+    if bytes.len() > MAX_TLS_FILE_BYTES {
+        return Err(TlsCertError::Io {
+            path: path.display().to_string(),
+            message: format!("TLS file exceeds {MAX_TLS_FILE_BYTES} bytes"),
+        });
+    }
+    Ok(bytes)
+}
+
 /// Validates that a private key file on disk is a regular file (not a symlink) and on Unix has no
 /// group or world permission bits set (`(mode & 0o077) == 0`, `NGN-SEC-054`).
 pub fn verify_private_key_permissions(path: &Path) -> Result<(), TlsCertError> {
@@ -134,10 +177,7 @@ pub fn verify_private_key_permissions(path: &Path) -> Result<(), TlsCertError> {
 /// bytes into a drop-scrubbed [`Zeroizing<Vec<u8>>`] buffer (`NGN-SEC-054`).
 pub fn read_private_key_zeroizing(path: &Path) -> Result<Zeroizing<Vec<u8>>, TlsCertError> {
     verify_private_key_permissions(path)?;
-    let raw = std::fs::read(path).map_err(|e| TlsCertError::Io {
-        path: path.display().to_string(),
-        message: e.to_string(),
-    })?;
+    let raw = read_tls_file_bounded(path)?;
     Ok(Zeroizing::new(raw))
 }
 
@@ -1083,10 +1123,7 @@ impl CompiledCert {
         explicit_domains: &[String],
         verify_client_policy: Option<String>,
     ) -> Result<Self, TlsCertError> {
-        let cert_bytes = std::fs::read(cert_path).map_err(|e| TlsCertError::Io {
-            path: cert_path.display().to_string(),
-            message: e.to_string(),
-        })?;
+        let cert_bytes = read_tls_file_bounded(cert_path)?;
         let key_bytes = read_private_key_zeroizing(key_path)?;
         Self::from_pem_bytes(
             &cert_bytes,
@@ -2886,6 +2923,28 @@ mod tests {
     use tokio::net::TcpListener;
 
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_tls_loader_rejects_fifo_and_oversized_files() -> TestResult {
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+        let dir = std::env::temp_dir().join(format!(
+            "nginora-tls-loader-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+        ));
+        std::fs::create_dir_all(&dir)?;
+        let fifo = dir.join("cert.pem");
+        nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::from_bits_truncate(0o600))?;
+        let started = std::time::Instant::now();
+        assert!(read_tls_file_bounded(&fifo).is_err());
+        assert!(started.elapsed() < Duration::from_secs(1));
+        let oversized = dir.join("large.pem");
+        std::fs::write(&oversized, vec![b'x'; MAX_TLS_FILE_BYTES + 1])?;
+        assert!(read_tls_file_bounded(&oversized).is_err());
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
 
     fn build_aia_ocsp_extension_der(url: &str) -> Vec<u8> {
         // AuthorityInfoAccessSyntax ::= SEQUENCE OF AccessDescription

@@ -390,6 +390,12 @@ const BAN_TOMBSTONE_TTL_SECS: u64 = 3600;
 
 /// Retention window (`30 minutes`) for revoked ACME HTTP-01 challenge tombstones.
 const ACME_TOMBSTONE_TTL_SECS: u64 = 1800;
+/// Maximum retained IP-ban revocation tombstones.
+const MAX_BAN_TOMBSTONES: usize = 8_192;
+/// Maximum retained ACME token revocation tombstones.
+const MAX_ACME_TOMBSTONES: usize = 8_192;
+/// Maximum accepted forward clock skew for peer-provided tombstone timestamps.
+const MAX_CLUSTER_TOMBSTONE_FUTURE_SKEW_SECS: u64 = 60;
 
 /// Default TTL (`15 minutes`) assigned to replicated ACME HTTP-01 tokens without explicit expiry.
 const DEFAULT_CLUSTER_ACME_TOKEN_TTL_SECS: u64 = 900;
@@ -959,17 +965,40 @@ impl ControlPlaneCoordinator {
                 Vec::new(),
             ));
         }
-        if key_authorization.trim().is_empty() {
+        if key_authorization.trim().is_empty() || key_authorization.len() > 4_096 {
             return Err(AdminError::validation(
                 "NGN-E0103",
-                "ACME HTTP-01 key_authorization must be non-empty",
+                "ACME HTTP-01 key_authorization must be non-empty and at most 4096 bytes",
                 Vec::new(),
             ));
         }
         let now = now_unix_secs();
         let expires_at_unix = ttl_secs.map(|t| now.saturating_add(t.max(1)));
-        self.acme_http01.insert(token.clone(), &key_authorization);
         let mut state = self.mutation_queue.lock().await;
+        if !state.acme_tokens.contains_key(&token)
+            && self.acme_http01.len() >= nginora_acme::MAX_HTTP01_CHALLENGES
+        {
+            return Err(AdminError::validation(
+                "NGN-E0103",
+                format!(
+                    "HTTP-01 challenge capacity ({}) reached",
+                    nginora_acme::MAX_HTTP01_CHALLENGES
+                ),
+                Vec::new(),
+            ));
+        }
+        if !state.acme_tokens.contains_key(&token)
+            && state.acme_tokens.len() >= nginora_acme::MAX_HTTP01_CHALLENGES
+        {
+            return Err(AdminError::validation(
+                "NGN-E0103",
+                "HTTP-01 replication registry capacity reached",
+                Vec::new(),
+            ));
+        }
+        self.acme_http01
+            .try_insert(token.clone(), &key_authorization)
+            .map_err(|reason| AdminError::validation("NGN-E0103", reason, Vec::new()))?;
         state.revoked_acme_tokens.remove(&token);
         state.acme_tokens.insert(
             token.clone(),
@@ -983,15 +1012,27 @@ impl ControlPlaneCoordinator {
     }
 
     /// Removes an ACME HTTP-01 challenge token from both the local map and replication state.
-    pub async fn remove_acme_http01_token(&self, token: &str) {
-        self.acme_http01.remove(token);
+    pub async fn remove_acme_http01_token(&self, token: &str) -> Result<(), AdminError> {
         let mut state = self.mutation_queue.lock().await;
-        let existed = state.acme_tokens.remove(token).is_some();
-        if existed || is_valid_acme_token(token) {
+        let needs_tombstone = state.acme_tokens.contains_key(token) || is_valid_acme_token(token);
+        if needs_tombstone
+            && !state.revoked_acme_tokens.contains_key(token)
+            && state.revoked_acme_tokens.len() >= MAX_ACME_TOMBSTONES
+        {
+            return Err(AdminError::validation(
+                "NGN-E0103",
+                "ACME revocation tombstone capacity reached",
+                Vec::new(),
+            ));
+        }
+        self.acme_http01.remove(token);
+        state.acme_tokens.remove(token);
+        if needs_tombstone {
             state
                 .revoked_acme_tokens
                 .insert(token.to_owned(), now_unix_secs());
         }
+        Ok(())
     }
 
     /// Exports local cluster state for `GET /v1/cluster/state`.
@@ -1049,28 +1090,46 @@ impl ControlPlaneCoordinator {
         let current = self.current_snapshot();
         let prev_epoch = current.epoch;
         let now = now_unix_secs();
-        prune_cluster_state_locked(&mut state, &self.acme_http01, now);
+
+        // Stage expiry pruning with the incoming merge. Invalid or over-cap peer payloads must
+        // leave all local state intact, including entries that happened to expire meanwhile.
+        let mut new_acme_tokens = state.acme_tokens.clone();
+        new_acme_tokens.retain(|_, entry| entry.expires_at_unix.is_none_or(|exp| exp > now));
+        let expired_acme_tokens = state
+            .acme_tokens
+            .keys()
+            .filter(|token| !new_acme_tokens.contains_key(*token))
+            .cloned()
+            .collect::<Vec<_>>();
 
         let admin_cfg = self.admin_config();
         let is_newer_revision = payload.overlay_revision > state.overlay_revision;
         let mut new_overlay = state.overlay.clone();
+        new_overlay.prune_expired(now);
         let mut new_created = state.ban_created_at.clone();
+        new_created.retain(|cidr, _| new_overlay.ip_bans.contains_key(cidr));
+        let mut new_revoked_bans = state.revoked_bans.clone();
+        let mut new_revoked_acme_tokens = state.revoked_acme_tokens.clone();
 
         for (cidr, revoked_at) in &payload.revoked_bans {
-            if now.saturating_sub(*revoked_at) <= BAN_TOMBSTONE_TTL_SECS {
-                let entry = state.revoked_bans.entry(cidr.clone()).or_insert(0);
-                *entry = (*entry).max(*revoked_at);
+            if *revoked_at <= now.saturating_add(MAX_CLUSTER_TOMBSTONE_FUTURE_SKEW_SECS)
+                && now.saturating_sub(*revoked_at) <= BAN_TOMBSTONE_TTL_SECS
+            {
+                let entry = new_revoked_bans.entry(cidr.clone()).or_insert(0);
+                *entry = (*entry).max((*revoked_at).min(now));
             }
         }
         for (tok, revoked_at) in &payload.revoked_acme_tokens {
-            if now.saturating_sub(*revoked_at) <= ACME_TOMBSTONE_TTL_SECS {
-                let entry = state.revoked_acme_tokens.entry(tok.clone()).or_insert(0);
-                *entry = (*entry).max(*revoked_at);
+            if *revoked_at <= now.saturating_add(MAX_CLUSTER_TOMBSTONE_FUTURE_SKEW_SECS)
+                && now.saturating_sub(*revoked_at) <= ACME_TOMBSTONE_TTL_SECS
+            {
+                let entry = new_revoked_acme_tokens.entry(tok.clone()).or_insert(0);
+                *entry = (*entry).max((*revoked_at).min(now));
             }
         }
 
         // Apply peer ban revocations whenever peer revision is strictly newer (or tombstone is newer than local creation).
-        for (cidr, revoked_at) in &state.revoked_bans {
+        for (cidr, revoked_at) in &new_revoked_bans {
             if !payload.overlay.ip_bans.contains_key(cidr) && is_newer_revision {
                 new_overlay.ip_bans.remove(cidr);
                 new_created.remove(cidr);
@@ -1100,8 +1159,7 @@ impl ControlPlaneCoordinator {
                 .get(&canonical_cidr)
                 .and_then(|s| parse_rfc3339_unix_secs(s))
                 .unwrap_or(payload.sent_at_unix);
-            if state
-                .revoked_bans
+            if new_revoked_bans
                 .get(&canonical_cidr)
                 .is_some_and(|rev_ts| !is_newer_revision || incoming_created_unix <= *rev_ts)
             {
@@ -1191,7 +1249,15 @@ impl ControlPlaneCoordinator {
             }
         }
 
-        state.overlay_revision = state.overlay_revision.max(payload.overlay_revision);
+        if new_revoked_bans.len() > MAX_BAN_TOMBSTONES
+            || new_revoked_acme_tokens.len() > MAX_ACME_TOMBSTONES
+        {
+            return Err(AdminError::validation(
+                "NGN-E0103",
+                "cluster sync revocation tombstone capacity exceeded",
+                Vec::new(),
+            ));
+        }
 
         let overlay_updated = new_overlay != state.overlay;
         let final_epoch = if overlay_updated {
@@ -1225,6 +1291,16 @@ impl ControlPlaneCoordinator {
             prev_epoch
         };
 
+        // Publish cluster revision and tombstones only after any overlay compile/persistence has
+        // succeeded. A rejected over-cap payload must remain retryable at its original revision.
+        state.overlay_revision = state.overlay_revision.max(payload.overlay_revision);
+        state.revoked_bans = new_revoked_bans;
+        state.revoked_acme_tokens = new_revoked_acme_tokens;
+        state.acme_tokens = new_acme_tokens;
+        for token in expired_acme_tokens {
+            self.acme_http01.remove(&token);
+        }
+
         // Evict any locally held ACME HTTP-01 tokens covered by an incoming tombstone.
         let ControlPlaneState {
             acme_tokens,
@@ -1255,8 +1331,18 @@ impl ControlPlaneCoordinator {
                 continue;
             }
             tok.expires_at_unix = Some(effective_exp);
-            self.acme_http01
-                .insert(tok.token.clone(), &tok.key_authorization);
+            if !state.acme_tokens.contains_key(&tok.token)
+                && self.acme_http01.len() >= nginora_acme::MAX_HTTP01_CHALLENGES
+            {
+                continue;
+            }
+            if self
+                .acme_http01
+                .try_insert(tok.token.clone(), &tok.key_authorization)
+                .is_err()
+            {
+                continue;
+            }
             state.acme_tokens.insert(tok.token.clone(), tok);
         }
 
@@ -1515,10 +1601,6 @@ impl ControlPlaneCoordinator {
         } else {
             state.ban_created_at.clone()
         };
-        if reset_overlay {
-            state.overlay_revision = state.overlay_revision.saturating_add(1);
-        }
-
         let new_epoch = self
             .commit_locked(
                 &mut state,
@@ -1528,6 +1610,9 @@ impl ControlPlaneCoordinator {
                 new_ban_created,
             )
             .await?;
+        if reset_overlay {
+            state.overlay_revision = state.overlay_revision.saturating_add(1);
+        }
 
         let duration_ms = start.elapsed().as_secs_f64() * 1000.0;
         self.audit
@@ -1621,10 +1706,6 @@ impl ControlPlaneCoordinator {
         } else {
             state.ban_created_at.clone()
         };
-        if reset_overlay {
-            state.overlay_revision = state.overlay_revision.saturating_add(1);
-        }
-
         let new_epoch = self
             .commit_locked(
                 &mut state,
@@ -1634,6 +1715,9 @@ impl ControlPlaneCoordinator {
                 new_ban_created,
             )
             .await?;
+        if reset_overlay {
+            state.overlay_revision = state.overlay_revision.saturating_add(1);
+        }
 
         let duration_ms = start.elapsed().as_secs_f64() * 1000.0;
         self.record_audit_best_effort(AuditRecordInput {
@@ -1954,6 +2038,29 @@ impl ControlPlaneCoordinator {
             return Err(err);
         }
 
+        let dynamic_total: usize = state.overlay.dynamic_servers.values().map(Vec::len).sum();
+        if dynamic_total >= nginora_config::MAX_OVERLAY_DYNAMIC_SERVERS {
+            let err = AdminError::validation(
+                "NGN-E0103",
+                format!(
+                    "runtime overlay dynamic server limit ({}) reached",
+                    nginora_config::MAX_OVERLAY_DYNAMIC_SERVERS
+                ),
+                Vec::new(),
+            );
+            self.record_audit_best_effort(AuditRecordInput {
+                actor: actor.clone(),
+                method: "POST".to_owned(),
+                path,
+                status: 422,
+                prev_epoch,
+                new_epoch: prev_epoch,
+                summary: "Rejected dynamic upstream server: overlay capacity reached".to_owned(),
+            })
+            .await;
+            return Err(err);
+        }
+
         let mut new_overlay = state.overlay.clone();
         new_overlay
             .dynamic_servers
@@ -1965,12 +2072,12 @@ impl ControlPlaneCoordinator {
                 backup: req.backup,
             });
 
-        state.overlay_revision = state.overlay_revision.saturating_add(1);
         let base = Arc::clone(&state.base_config);
         let ban_created = state.ban_created_at.clone();
         let new_epoch = self
             .commit_locked(&mut state, &current, base, new_overlay, ban_created)
             .await?;
+        state.overlay_revision = state.overlay_revision.saturating_add(1);
 
         let msg = format!(
             "Added server {trimmed_addr} (weight={}, backup={}) to upstream '{name}'",
@@ -2091,12 +2198,12 @@ impl ControlPlaneCoordinator {
         let final_state = entry.state;
         let final_weight = entry.weight;
 
-        state.overlay_revision = state.overlay_revision.saturating_add(1);
         let base = Arc::clone(&state.base_config);
         let ban_created = state.ban_created_at.clone();
         let new_epoch = self
             .commit_locked(&mut state, &current, base, new_overlay, ban_created)
             .await?;
+        state.overlay_revision = state.overlay_revision.saturating_add(1);
 
         let msg = format!(
             "Updated server {addr} in upstream '{name}' (weight={final_weight:?}, state={final_state:?})"
@@ -2194,12 +2301,12 @@ impl ControlPlaneCoordinator {
             overrides.remove(addr);
         }
 
-        state.overlay_revision = state.overlay_revision.saturating_add(1);
         let base = Arc::clone(&state.base_config);
         let ban_created = state.ban_created_at.clone();
         let new_epoch = self
             .commit_locked(&mut state, &current, base, new_overlay, ban_created)
             .await?;
+        state.overlay_revision = state.overlay_revision.saturating_add(1);
 
         let msg = format!("Removed dynamic server {addr} from upstream '{name}'");
         self.audit
@@ -2328,6 +2435,25 @@ impl ControlPlaneCoordinator {
             return Err(err);
         }
 
+        if req.reason.len() > 256 || req.reason.bytes().any(|byte| byte.is_ascii_control()) {
+            let err = AdminError::validation(
+                "NGN-E0103",
+                "reason must be at most 256 bytes and contain no control characters",
+                Vec::new(),
+            );
+            self.record_audit_best_effort(AuditRecordInput {
+                actor: actor.clone(),
+                method: "POST".to_owned(),
+                path: "/v1/waf/bans".to_owned(),
+                status: 422,
+                prev_epoch,
+                new_epoch: prev_epoch,
+                summary: "Rejected WAF ban with invalid reason".to_owned(),
+            })
+            .await;
+            return Err(err);
+        }
+
         let net = match parse_ip_or_cidr(&req.cidr) {
             Ok(net) => net,
             Err(msg) => {
@@ -2346,6 +2472,29 @@ impl ControlPlaneCoordinator {
             }
         };
         let canonical_cidr = net.to_string();
+        if !state.overlay.ip_bans.contains_key(&canonical_cidr)
+            && state.overlay.ip_bans.len() >= nginora_config::MAX_OVERLAY_IP_BANS
+        {
+            let err = AdminError::validation(
+                "NGN-E0103",
+                format!(
+                    "runtime overlay WAF ban limit ({}) reached",
+                    nginora_config::MAX_OVERLAY_IP_BANS
+                ),
+                Vec::new(),
+            );
+            self.record_audit_best_effort(AuditRecordInput {
+                actor: actor.clone(),
+                method: "POST".to_owned(),
+                path: "/v1/waf/bans".to_owned(),
+                status: 422,
+                prev_epoch,
+                new_epoch: prev_epoch,
+                summary: "Rejected WAF ban: overlay capacity reached".to_owned(),
+            })
+            .await;
+            return Err(err);
+        }
         let now = now_unix_secs();
         let expires_at_unix = req.ttl_seconds.map(|ttl| now.saturating_add(ttl));
 
@@ -2361,13 +2510,12 @@ impl ControlPlaneCoordinator {
         );
         let mut new_created = state.ban_created_at.clone();
         new_created.insert(canonical_cidr.clone(), now_rfc3339());
-        state.revoked_bans.remove(&canonical_cidr);
-        state.overlay_revision = state.overlay_revision.saturating_add(1);
-
         let base = Arc::clone(&state.base_config);
         let new_epoch = self
             .commit_locked(&mut state, &current, base, new_overlay, new_created)
             .await?;
+        state.revoked_bans.remove(&canonical_cidr);
+        state.overlay_revision = state.overlay_revision.saturating_add(1);
 
         let ttl_label = match req.ttl_seconds {
             Some(s) => format!("{s}s"),
@@ -2447,13 +2595,22 @@ impl ControlPlaneCoordinator {
         new_created.remove(&canonical_cidr);
         new_created.remove(cidr_raw);
         let now = now_unix_secs();
-        state.revoked_bans.insert(canonical_cidr.clone(), now);
-        state.overlay_revision = state.overlay_revision.saturating_add(1);
+        if !state.revoked_bans.contains_key(&canonical_cidr)
+            && state.revoked_bans.len() >= MAX_BAN_TOMBSTONES
+        {
+            return Err(AdminError::validation(
+                "NGN-E0103",
+                "WAF ban revocation tombstone capacity reached",
+                Vec::new(),
+            ));
+        }
 
         let base = Arc::clone(&state.base_config);
         let new_epoch = self
             .commit_locked(&mut state, &current, base, new_overlay, new_created)
             .await?;
+        state.revoked_bans.insert(canonical_cidr.clone(), now);
+        state.overlay_revision = state.overlay_revision.saturating_add(1);
 
         let msg = format!("Removed IP ban {canonical_cidr}");
         self.audit
@@ -2573,10 +2730,10 @@ impl ControlPlaneCoordinator {
             return Err(err);
         }
 
-        if req.scope.trim().is_empty() {
+        if !is_valid_waf_mode_scope(&req.scope) {
             let err = AdminError::validation(
                 "NGN-E0103",
-                "scope must be non-empty (e.g., 'http')",
+                "scope must be a valid WAF scope of at most 256 bytes (e.g., 'http', 'server:example.com', or 'location:/api/')",
                 Vec::new(),
             );
             self.record_audit_best_effort(AuditRecordInput {
@@ -2597,12 +2754,12 @@ impl ControlPlaneCoordinator {
             .waf_mode_overrides
             .insert(req.scope.clone(), req.mode);
 
-        state.overlay_revision = state.overlay_revision.saturating_add(1);
         let base = Arc::clone(&state.base_config);
         let ban_created = state.ban_created_at.clone();
         let new_epoch = self
             .commit_locked(&mut state, &current, base, new_overlay, ban_created)
             .await?;
+        state.overlay_revision = state.overlay_revision.saturating_add(1);
 
         let msg = format!(
             "Updated WAF mode override for scope '{}' to {:?}",
@@ -2887,6 +3044,9 @@ impl ControlPlaneCoordinator {
             }
             keep
         });
+        new_overlay
+            .validate_limits()
+            .map_err(|msg| AdminError::validation("NGN-E0103", msg, Vec::new()))?;
 
         let next_epoch = current.epoch.saturating_add(1);
         let effective = merge_overlay(&new_base, &new_overlay);

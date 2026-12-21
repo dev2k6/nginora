@@ -1985,6 +1985,135 @@ async fn cluster_sync_rejects_replay_bad_hmac_and_missing_headers() -> TestResul
 }
 
 #[tokio::test]
+async fn rejected_over_capacity_cluster_sync_does_not_advance_revision_or_tombstones() -> TestResult
+{
+    let snap = RuntimeSnapshot::bootstrap(1, sample_config()).into_shared();
+    let coord = ControlPlaneCoordinator::new(snap, sample_admin_config(None, None), None);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs();
+    let mut overlay = nginora_config::RuntimeOverlay::default();
+    for idx in 0..=nginora_config::MAX_OVERLAY_IP_BANS {
+        let cidr = format!(
+            "10.{}.{}.{}",
+            (idx >> 16) & 255,
+            (idx >> 8) & 255,
+            idx & 255
+        );
+        let net = format!("{cidr}/32").parse::<ipnet::IpNet>()?;
+        overlay.ip_bans.insert(
+            net.to_string(),
+            nginora_config::IpBanEntry {
+                cidr: net,
+                expires_at_unix: None,
+                reason: String::new(),
+                created_by: String::new(),
+            },
+        );
+    }
+    let payload = ClusterSyncRequest {
+        node_id: "peer-over-cap".to_owned(),
+        sent_at_unix: now,
+        snapshot_epoch: 2,
+        overlay_revision: 7,
+        overlay,
+        ban_created_at: BTreeMap::new(),
+        revoked_bans: BTreeMap::from([("192.0.2.1/32".to_owned(), now)]),
+        acme_http01_tokens: Vec::new(),
+        revoked_acme_tokens: BTreeMap::from([("tok_cluster_rejected".to_owned(), now)]),
+    };
+    assert!(coord.apply_cluster_sync(payload).await.is_err());
+    let state = coord.build_cluster_sync_payload("receiver").await;
+    assert_eq!(state.overlay_revision, 0);
+    assert!(state.revoked_bans.is_empty());
+    assert!(state.revoked_acme_tokens.is_empty());
+
+    let retry = ClusterSyncRequest {
+        node_id: "peer-over-cap".to_owned(),
+        sent_at_unix: now,
+        snapshot_epoch: 2,
+        overlay_revision: 7,
+        overlay: nginora_config::RuntimeOverlay::default(),
+        ban_created_at: BTreeMap::new(),
+        revoked_bans: BTreeMap::new(),
+        acme_http01_tokens: Vec::new(),
+        revoked_acme_tokens: BTreeMap::new(),
+    };
+    let accepted = coord.apply_cluster_sync(retry).await?;
+    assert!(accepted.accepted);
+    assert_eq!(accepted.overlay_revision, 7);
+    Ok(())
+}
+
+#[tokio::test]
+async fn over_capacity_cluster_tombstones_are_rejected_transactionally() -> TestResult {
+    let snap = RuntimeSnapshot::bootstrap(1, sample_config()).into_shared();
+    let coord = ControlPlaneCoordinator::new(snap, sample_admin_config(None, None), None);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs();
+    let revoked_bans = (0..8_193)
+        .map(|idx| (format!("tombstone-{idx}"), now))
+        .collect::<BTreeMap<_, _>>();
+    let payload = ClusterSyncRequest {
+        node_id: "peer-tombstone-flood".to_owned(),
+        sent_at_unix: now,
+        snapshot_epoch: 2,
+        overlay_revision: 9,
+        overlay: nginora_config::RuntimeOverlay::default(),
+        ban_created_at: BTreeMap::new(),
+        revoked_bans,
+        acme_http01_tokens: Vec::new(),
+        revoked_acme_tokens: BTreeMap::new(),
+    };
+    assert!(coord.apply_cluster_sync(payload).await.is_err());
+    let state = coord.build_cluster_sync_payload("receiver").await;
+    assert_eq!(state.overlay_revision, 0);
+    assert!(state.revoked_bans.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn rejected_cluster_sync_does_not_prune_expired_local_acme_state() -> TestResult {
+    let snap = RuntimeSnapshot::bootstrap(1, sample_config()).into_shared();
+    let coord = ControlPlaneCoordinator::new(snap, sample_admin_config(None, None), None);
+    coord
+        .register_acme_http01_token(
+            "local_expiring_token".to_owned(),
+            "key.auth".to_owned(),
+            Some(1),
+        )
+        .await?;
+    tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs();
+    let revoked_bans = (0..8_193)
+        .map(|idx| (format!("tombstone-{idx}"), now))
+        .collect::<BTreeMap<_, _>>();
+    let payload = ClusterSyncRequest {
+        node_id: "peer-tombstone-flood".to_owned(),
+        sent_at_unix: now,
+        snapshot_epoch: 2,
+        overlay_revision: 1,
+        overlay: nginora_config::RuntimeOverlay::default(),
+        ban_created_at: BTreeMap::new(),
+        revoked_bans,
+        acme_http01_tokens: Vec::new(),
+        revoked_acme_tokens: BTreeMap::new(),
+    };
+    assert!(coord.apply_cluster_sync(payload).await.is_err());
+    assert!(
+        coord
+            .acme_http01()
+            .resolve_request_path("/.well-known/acme-challenge/local_expiring_token")
+            .is_some()
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn two_node_cluster_sync_replicates_waf_bans_overlay_and_acme_tokens() -> TestResult {
     let secret = SecretString::new("two-node-cluster-hmac-secret");
 

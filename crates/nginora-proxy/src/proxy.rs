@@ -1063,6 +1063,39 @@ impl NginoraProxy {
         &snap.global_response_policy
     }
 
+    fn active_mime_scope<'a>(
+        snap: &'a RuntimeSnapshot,
+        ctx: &NginoraCtx,
+    ) -> (
+        &'a std::collections::BTreeMap<String, String>,
+        bool,
+        &'a str,
+    ) {
+        if let Some(sid) = ctx.matched_server
+            && let Some(srv_ext) = snap.server_ext(sid)
+        {
+            if let Some(lid) = ctx.matched_location
+                && let Some(route_ext) = srv_ext.route(lid)
+            {
+                return (
+                    route_ext.mime_types.as_ref(),
+                    route_ext.mime_types_explicit,
+                    route_ext.default_type.as_ref(),
+                );
+            }
+            return (
+                srv_ext.mime_types.as_ref(),
+                srv_ext.mime_types_explicit,
+                srv_ext.default_type.as_ref(),
+            );
+        }
+        (
+            &snap.config.http.mime_types,
+            snap.config.http.mime_types_explicit,
+            snap.config.http.default_type.as_str(),
+        )
+    }
+
     /// Emits a `ReturnAction` (`return <code> [text|url];` or `rewrite ... redirect|permanent;`)
     /// through [`LocalResponseWriter`], failing closed with `400` if `Location` or `add_header`
     /// contains control bytes (`NGN-SEC-056`).
@@ -1097,10 +1130,13 @@ impl NginoraProxy {
         let content_type = if ret.location.is_some() {
             Some("text/html")
         } else if !body.is_empty() {
+            let (mime_types, mime_types_explicit, default_type) =
+                Self::active_mime_scope(snap, ctx);
             Some(resolve_nginx_return_content_type(
                 &ctx.normalized_uri,
-                &snap.config.http.mime_types,
-                &snap.config.http.default_type,
+                mime_types,
+                mime_types_explicit,
+                default_type,
             ))
         } else {
             None
@@ -2477,6 +2513,9 @@ impl ProxyHttp for NginoraProxy {
                 .as_downstream_mut()
                 .set_read_timeout(Some(snap.client_header_timeout));
         }
+        session
+            .as_downstream_mut()
+            .set_write_timeout(non_zero_timeout(snap.send_timeout));
 
         // 2. Only initialize W3C trace span eagerly when OTel tracing is enabled or the caller
         //    supplied an incoming `traceparent` header; otherwise `upstream_request_filter`
@@ -2942,11 +2981,12 @@ impl ProxyHttp for NginoraProxy {
             }
         }
 
-        if !snap.client_body_timeout.is_zero() {
-            session
-                .as_downstream_mut()
-                .set_read_timeout(Some(snap.client_body_timeout));
-        }
+        session
+            .as_downstream_mut()
+            .set_read_timeout(non_zero_timeout(srv_ext.client_body_timeout));
+        session
+            .as_downstream_mut()
+            .set_write_timeout(non_zero_timeout(srv_ext.send_timeout));
 
         // NGN-SEC-019: Enforce per-server `large_client_header_buffers` ceiling (`431`)!
         if total_request_header_bytes(session.req_header()) > srv_ext.max_header_bytes {
@@ -3424,8 +3464,10 @@ impl ProxyHttp for NginoraProxy {
                                 normalized_uri: uri_ref,
                                 location_prefix: "/",
                                 cfg: &eff_srv_static,
-                                mime_types: &snap.config.http.mime_types,
-                                default_type: &snap.config.http.default_type,
+                                mime_types: &srv_ext.mime_types,
+                                mime_types_explicit: srv_ext.mime_types_explicit,
+                                mime_scope_hash: srv_ext.mime_scope_hash,
+                                default_type: &srv_ext.default_type,
                                 policy: &srv_ext.response_policy,
                                 static_cache: Some(&snap.static_cache),
                             },
@@ -3530,6 +3572,13 @@ impl ProxyHttp for NginoraProxy {
             else {
                 return self.emit_local_error(session, ctx, &snap, 500).await;
             };
+
+            session
+                .as_downstream_mut()
+                .set_read_timeout(non_zero_timeout(route_ext.client_body_timeout));
+            session
+                .as_downstream_mut()
+                .set_write_timeout(non_zero_timeout(route_ext.send_timeout));
 
             // Enforce `internal;` directive: external clients cannot hit an internal location directly!
             if compiled_loc.internal && internal_redirects == 0 {
@@ -4130,8 +4179,10 @@ impl ProxyHttp for NginoraProxy {
                             normalized_uri: uri_ref,
                             location_prefix: &compiled_loc.pattern,
                             cfg: &eff_loc_static,
-                            mime_types: &snap.config.http.mime_types,
-                            default_type: &snap.config.http.default_type,
+                            mime_types: &route_ext.mime_types,
+                            mime_types_explicit: route_ext.mime_types_explicit,
+                            mime_scope_hash: route_ext.mime_scope_hash,
+                            default_type: &route_ext.default_type,
                             policy: &route_ext.response_policy,
                             static_cache: Some(&snap.static_cache),
                         },
@@ -4764,6 +4815,7 @@ impl ProxyHttp for NginoraProxy {
 
         // Enable Pingora retry buffering when `proxy_next_upstream` may replay body on retry.
         if let Some(r_ext) = route_ext
+            && r_ext.proxy_request_buffering
             && !r_ext.retry_policy.disabled
             && !ctx.valid_h1_upgrade_requested
             && r_ext
@@ -5276,6 +5328,8 @@ impl ProxyHttp for NginoraProxy {
             && r_ext
                 .retry_policy
                 .can_retry_method(&session.req_header().method)
+            && (r_ext.proxy_request_buffering
+                || (!request_may_have_body(session.req_header()) && ctx.body_bytes_received == 0))
             && !session.as_downstream().retry_buffer_truncated()
             && has_remaining_retry_budget(&snap, ctx, &r_ext.retry_policy)
         {
@@ -5455,10 +5509,9 @@ impl ProxyHttp for NginoraProxy {
                         }
                         let new_body = Bytes::from(ret.body.unwrap_or_default());
                         if !new_body.is_empty() {
-                            let _ = upstream_response.insert_header(
-                                header::CONTENT_TYPE,
-                                &snap.config.http.default_type,
-                            );
+                            let default_ct = Self::active_mime_scope(&snap, ctx).2;
+                            let _ =
+                                upstream_response.insert_header(header::CONTENT_TYPE, default_ct);
                         }
                         let _ = upstream_response.set_content_length(new_body.len());
                         ctx.intercepted_error_active = true;
@@ -5646,10 +5699,11 @@ impl ProxyHttp for NginoraProxy {
                 && resp_status != 304
             {
                 upstream_response.remove_header(&header::CONTENT_LENGTH);
-                if upstream_response
-                    .headers
-                    .get(header::TRANSFER_ENCODING)
-                    .is_none()
+                if (policy.chunked_transfer_encoding || session.as_downstream().is_http2())
+                    && upstream_response
+                        .headers
+                        .get(header::TRANSFER_ENCODING)
+                        .is_none()
                 {
                     upstream_response.set_version(http::Version::HTTP_11);
                     let _ = upstream_response.insert_header(header::TRANSFER_ENCODING, "chunked");
@@ -5768,6 +5822,23 @@ impl ProxyHttp for NginoraProxy {
             ctx.stream_compressor = policy
                 .negotiate_compression(upstream_response, accept_enc, known_cl)
                 .and_then(|enc| StreamCompressor::new(enc, policy.comp_level_for(enc, &comp_ext)));
+        }
+
+        if !policy.chunked_transfer_encoding && !session.as_downstream().is_http2() {
+            upstream_response.remove_header(&header::TRANSFER_ENCODING);
+            let has_body = !is_head_req
+                && resp_status >= 200
+                && resp_status != 204
+                && resp_status != 304
+                && resp_status != 101;
+            if has_body
+                && upstream_response
+                    .headers
+                    .get(header::CONTENT_LENGTH)
+                    .is_none()
+            {
+                session.as_downstream_mut().set_keepalive(None);
+            }
         }
 
         Ok(())
@@ -7295,9 +7366,19 @@ const fn format_http_version(v: http::Version) -> &'static str {
     }
 }
 
+const fn non_zero_timeout(d: Duration) -> Option<Duration> {
+    if d.is_zero() { None } else { Some(d) }
+}
+
+fn request_may_have_body(req: &RequestHeader) -> bool {
+    parse_content_length_u64(req).is_some_and(|n| n > 0)
+        || req.headers.contains_key(header::TRANSFER_ENCODING)
+}
+
 fn resolve_nginx_return_content_type<'a>(
     uri: &str,
     mime_types: &'a std::collections::BTreeMap<String, String>,
+    mime_types_explicit: bool,
     default_type: &'a str,
 ) -> &'a str {
     let last_segment = uri.rsplit('/').next().unwrap_or(uri);
@@ -7305,10 +7386,10 @@ fn resolve_nginx_return_content_type<'a>(
         && !ext.is_empty()
     {
         let lower = ext.to_ascii_lowercase();
-        if !mime_types.is_empty() {
-            if let Some(found) = mime_types.get(&lower) {
-                return found.as_str();
-            }
+        if let Some(found) = mime_types.get(&lower) {
+            return found.as_str();
+        }
+        if mime_types_explicit || !mime_types.is_empty() {
             return default_type;
         }
         match lower.as_str() {
@@ -7366,6 +7447,12 @@ fn evaluate_retry_eligibility(session: &Session, ctx: &NginoraCtx, err: &Error) 
     }
 
     if session.as_downstream().retry_buffer_truncated() {
+        return false;
+    }
+
+    if !route_ext.proxy_request_buffering
+        && (request_may_have_body(session.req_header()) || ctx.body_bytes_received > 0)
+    {
         return false;
     }
 

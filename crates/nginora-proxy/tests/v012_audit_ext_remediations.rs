@@ -875,6 +875,88 @@ async fn cache_with_req_enforces_vary_authorization_set_cookie_and_key_rotation(
             .is_none()
     );
 
+    // A missing field and a present empty field are distinct Vary states.
+    let mut vary_mode_resp = ResponseHeader::build(200, None)?;
+    vary_mode_resp.insert_header("Vary", "X-Mode")?;
+    let missing_mode = HeaderMap::new();
+    let mut empty_mode = HeaderMap::new();
+    empty_mode.insert("X-Mode", HeaderValue::from_static(""));
+    zone.store_buffered_with_req(
+        "GET:/vary-empty-distinction",
+        &missing_mode,
+        &vary_mode_resp,
+        &[Bytes::from_static(b"MISSING")],
+        Duration::from_secs(60),
+    )
+    .await;
+    assert!(
+        zone.lookup_buffered_with_req("GET:/vary-empty-distinction", &missing_mode)
+            .await
+            .is_some()
+    );
+    assert!(
+        zone.lookup_buffered_with_req("GET:/vary-empty-distinction", &empty_mode)
+            .await
+            .is_none()
+    );
+    zone.store_buffered_with_req(
+        "GET:/vary-empty-distinction",
+        &empty_mode,
+        &vary_mode_resp,
+        &[Bytes::from_static(b"EMPTY")],
+        Duration::from_secs(60),
+    )
+    .await;
+    let empty_hit = zone
+        .lookup_buffered_with_req("GET:/vary-empty-distinction", &empty_mode)
+        .await
+        .ok_or("expected empty-field variant cache hit")?;
+    assert_eq!(
+        empty_hit.1.first().map(Bytes::as_ref),
+        Some(b"EMPTY".as_slice())
+    );
+    let missing_hit = zone
+        .lookup_buffered_with_req("GET:/vary-empty-distinction", &missing_mode)
+        .await
+        .ok_or("expected missing-field variant cache hit")?;
+    assert_eq!(
+        missing_hit.1.first().map(Bytes::as_ref),
+        Some(b"MISSING".as_slice())
+    );
+
+    // Invalid or empty Vary members cannot be represented in a cache key and must not be stored.
+    let mut invalid_vary = ResponseHeader::build(200, None)?;
+    invalid_vary.insert_header("Vary", "Accept-Encoding, invalid name")?;
+    zone.store_buffered_with_req(
+        "GET:/invalid-vary",
+        &gzip_req,
+        &invalid_vary,
+        &[Bytes::from_static(b"must-not-cache")],
+        Duration::from_secs(60),
+    )
+    .await;
+    assert!(
+        zone.lookup_buffered_with_req("GET:/invalid-vary", &gzip_req)
+            .await
+            .is_none()
+    );
+
+    let mut empty_vary = ResponseHeader::build(200, None)?;
+    empty_vary.insert_header("Vary", "Accept-Encoding,")?;
+    zone.store_buffered_with_req(
+        "GET:/empty-vary",
+        &gzip_req,
+        &empty_vary,
+        &[Bytes::from_static(b"must-not-cache")],
+        Duration::from_secs(60),
+    )
+    .await;
+    assert!(
+        zone.lookup_buffered_with_req("GET:/empty-vary", &gzip_req)
+            .await
+            .is_none()
+    );
+
     // 4. Oversized entry (> memory_limit and max_disk_size) is rejected without caching/OOM.
     let big = Bytes::from(vec![b'X'; 512 * 1024]);
     zone.store_buffered_with_req(

@@ -1,0 +1,207 @@
+# Declarative Nginx Behavioral Conformance Fixture
+# v0.1.6: Zylno drop-in parity (`types { }`, `default_type`, per-location `gzip*`,
+# `send_timeout`, `client_body_timeout`, `proxy_request_buffering`, `chunked_transfer_encoding`,
+# and `NGN-E0103` look-around auto-hints).
+
+suite: v016-zylno-dropin-parity
+description: >
+  Verifies v0.1.6 drop-in Nginx parity directives:
+  - Empty `types { }` + `default_type "text/markdown; charset=utf-8";` inside a location
+    overrides `http`-level MIME types and `default_type` without leaking to sibling locations
+  - Per-location `gzip off;` vs inherited `gzip on;` and `gzip_types` overrides
+  - `send_timeout`, `client_body_timeout`, `proxy_request_buffering off;`, and
+    `chunked_transfer_encoding off;` accepted and routing cleanly
+  - PCRE negative lookahead in `location ~` rejected with `NGN-E0103`.
+requirements:
+  - FR-021
+  - FR-022
+diff_nginx: false
+
+upstreams:
+  text_up:
+    protocol: http1
+    mode: static_status
+    status: 200
+    body: "compressible-payload-0123456789-abcdefghijklmnopqrstuvwxyz-0123456789"
+    headers:
+      Content-Type: "text/plain"
+  json_up:
+    protocol: http1
+    mode: static_status
+    status: 200
+    body: "{\"payload\":\"compressible-json-0123456789-abcdefghijklmnopqrstuvwxyz-0123456789\"}"
+    headers:
+      Content-Type: "application/json"
+  custom_up:
+    protocol: http1
+    mode: static_status
+    status: 200
+    body: "custom-mime-payload-0123456789-abcdefghijklmnopqrstuvwxyz-0123456789"
+    headers:
+      Content-Type: "application/vnd.custom"
+  echo_up:
+    protocol: http1
+    mode: echo_json
+
+compile_error_cases:
+  - id: dotfile-negative-lookahead-rejected-with-ngn-e0103
+    expected_code: "NGN-E0103"
+    diff_nginx_also_fails: false
+    nginx_conf: |
+      worker_processes 1;
+      events { worker_connections 1024; }
+      http {
+          server {
+              listen 127.0.0.1:8080;
+              location ~ /\.(?!well-known) {
+                  deny all;
+              }
+          }
+      }
+
+nginx_conf: |
+  worker_processes 1;
+  events { worker_connections 1024; }
+
+  http {
+      types {
+          text/html html;
+          text/plain txt;
+      }
+      default_type text/plain;
+      charset utf-8;
+      gzip on;
+      gzip_min_length 10;
+      gzip_types text/plain application/json;
+      send_timeout 60s;
+      client_body_timeout 30s;
+
+      server {
+          listen {{listener.http.addr}} default_server;
+          server_name dropin.example.test;
+
+          location = /docs/index {
+              types { }
+              default_type "text/markdown; charset=utf-8";
+              return 200 "# Hello";
+          }
+
+          location = /sibling/index {
+              return 200 "plain-sibling";
+          }
+
+          location /compressed/ {
+              proxy_pass http://{{upstream.text_up.addr}};
+          }
+
+          location /uncompressed/ {
+              gzip off;
+              proxy_pass http://{{upstream.text_up.addr}};
+          }
+
+          location /custom-types/match {
+              gzip_types application/vnd.custom;
+              proxy_pass http://{{upstream.custom_up.addr}};
+          }
+
+          location /custom-types/skip-json {
+              gzip_types application/vnd.custom;
+              proxy_pass http://{{upstream.json_up.addr}};
+          }
+
+          location /stream-opts/ {
+              send_timeout 15s;
+              client_body_timeout 10s;
+              proxy_request_buffering off;
+              chunked_transfer_encoding off;
+              proxy_pass http://{{upstream.echo_up.addr}};
+          }
+      }
+  }
+
+cases:
+  - id: location-empty-types-overrides-default-type-without-duplicate-charset
+    request:
+      method: GET
+      host: dropin.example.test
+      raw_uri: /docs/index
+    expect:
+      status: 200
+      headers_exact:
+        content-type: "text/markdown; charset=utf-8"
+      body_exact: "# Hello"
+
+  - id: sibling-location-retains-http-default-type
+    request:
+      method: GET
+      host: dropin.example.test
+      raw_uri: /sibling/index
+    expect:
+      status: 200
+      headers_exact:
+        content-type: "text/plain; charset=utf-8"
+      body_exact: "plain-sibling"
+
+  - id: location-inherits-http-gzip-on
+    request:
+      method: GET
+      host: dropin.example.test
+      raw_uri: /compressed/item
+      headers:
+        Accept-Encoding: "gzip"
+    expect:
+      status: 200
+      headers_exact:
+        content-encoding: "gzip"
+
+  - id: location-gzip-off-overrides-http-gzip-on
+    request:
+      method: GET
+      host: dropin.example.test
+      raw_uri: /uncompressed/item
+      headers:
+        Accept-Encoding: "gzip"
+    expect:
+      status: 200
+      headers_absent:
+        - content-encoding
+      body_exact: "compressible-payload-0123456789-abcdefghijklmnopqrstuvwxyz-0123456789"
+
+  - id: location-gzip-types-override-compresses-custom-mime
+    request:
+      method: GET
+      host: dropin.example.test
+      raw_uri: /custom-types/match
+      headers:
+        Accept-Encoding: "gzip"
+    expect:
+      status: 200
+      headers_exact:
+        content-encoding: "gzip"
+
+  - id: location-gzip-types-override-skips-parent-json-mime
+    request:
+      method: GET
+      host: dropin.example.test
+      raw_uri: /custom-types/skip-json
+      headers:
+        Accept-Encoding: "gzip"
+    expect:
+      status: 200
+      headers_absent:
+        - content-encoding
+      body_exact: "{\"payload\":\"compressible-json-0123456789-abcdefghijklmnopqrstuvwxyz-0123456789\"}"
+
+  - id: streaming-directives-accepted-and-route-cleanly
+    request:
+      method: POST
+      host: dropin.example.test
+      raw_uri: /stream-opts/upload
+      body: "hello-stream"
+    expect:
+      status: 200
+      upstream_received:
+        upstream: echo_up
+        method: POST
+        raw_uri: /stream-opts/upload
+        body_exact: "hello-stream"

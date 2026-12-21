@@ -15,6 +15,22 @@ as defined in [docs/BUILD_AND_RELEASE.md](docs/BUILD_AND_RELEASE.md#9-versioning
 
 ---
 
+## [0.1.6] - 2026-12-21
+
+### Added
+- **Scoped `send_timeout` & `chunked_transfer_encoding` (`http` / `server` / `location`)**: Added Tier-1 soft-reloadable `send_timeout` (default `60s`) and `chunked_transfer_encoding` (default `on`) with full inheritance across `http`, `server`, `location`, and nested `location` blocks (`chunked_transfer_encoding off;` applies to HTTP/1.1 close-delimited responses such as SSE and is a no-op on HTTP/2 & HTTP/3).
+- **Scoped `proxy_request_buffering` (`http` / `server` / `location`)**: Added Tier-1 soft-reloadable `proxy_request_buffering` (default `on`). When `off`, streaming uploads disable retry buffering and body-bearing `proxy_next_upstream` replays while preserving `NGN-SEC-009` bounded prefix WAF inspection on inspectable MIME types.
+- **Scoped MIME, Charset & Body Timeout Directives (`http` / `server` / `location`)**: Extended `default_type`, `types {}`, `charset` (including `charset off;`), and `client_body_timeout` to `server` and `location` scopes with full inheritance; empty `types { }` cleanly clears inherited and built-in MIME mappings so all files fall back to `default_type`.
+- **Scoped Compression Field-Level Inheritance (`http` / `server` / `location`)**: Extended `gzip`, `gzip_types`, `gzip_min_length`, `gzip_comp_level`, `gzip_vary`, `brotli`, and `zstd` to `server` and `location` scopes with field-level inheritance (`http → server → location → nested location`).
+- **Pattern-Aware `NGN-E0103` PCRE Look-Around Auto-Hints & Docs**: Upgraded linear-time regex validation diagnostics (`NGN-E0103`) to detect PCRE look-ahead, look-behind, and backreferences and emit actionable rewrite hints (including the drop-in `location ^~ /.well-known/` + `location ~ /\.` Nginx-precedence replacement for `/\.(?!well-known)`), filtered individually invalid patterns before aggregate `RegexSet` validation to suppress duplicate unspanned errors, and documented migration examples in [docs/CONFIG_SYNTAX_AND_NGINX_COMPAT.md](docs/CONFIG_SYNTAX_AND_NGINX_COMPAT.md#46-regular-expression-engine--migrating-pcre-look-around-patterns).
+
+### Security
+- **FD-Pinned `O_NOFOLLOW` & TOCTOU-Free Filesystem Hardening**: Replaced path-based file operations with `rustix` FD-pinned `O_NOFOLLOW` verification across ACME storage, WebDAV (`PUT`/`MKCOL`/`COPY`/`MOVE`/`DELETE`), L2 disk cache, static file serving and `StaticFileCache` inode/mtime revalidation, SSI includes, `.htaccess`, TLS PEM/CA loaders, `.htpasswd`/`auth_jwt_key_file`, and Wasm module loaders—rejecting symlinks, FIFOs, and oversized files without blocking.
+- **Bounded Memory, Concurrency & Cardinality Guards**: Enforced HTTP/3 QUIC `128 MiB` aggregate body-buffer cap with `512` max connections, `16` concurrent request/uni streams per connection, and strict HTTP/1.1 & HTTP/3 response framing; capped `autoindex` enumeration at 4,096 entries (`NGN-SEC-076`); added strict FastCGI `Content-Length` enforcement; bounded ACME HTTP-01 challenge registry capacity/payload size; hardened Admin `AuthFailureLimiter`, `ClusterReplayCache`, and `HMAC` replay-cache saturation handling with transactional cluster tombstone caps; and added `RuntimeOverlay` plus consistent-hash peer/weight cardinality limits.
+- **Dependency & Supply-Chain Hardening**: Upgraded `hickory-resolver` to `0.26.2` (preserving per-nameserver ports) and `prometheus` to `0.14`, pinned explicit `version = "0.1.6"` on internal workspace path dependencies, and updated `deny.toml` to v2 (`unsound = "all"`).
+
+---
+
 ## [0.1.4] - 2026-12-16
 
 ### Added

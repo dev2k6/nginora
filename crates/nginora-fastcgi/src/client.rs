@@ -277,6 +277,7 @@ impl FastCgiClient {
     where
         B: FastCgiBodyStream,
     {
+        validate_request_content_length(params, None)?;
         let request_head =
             encode_request_head(DEFAULT_REQUEST_ID, params, false, options.keep_conn)?;
 
@@ -296,8 +297,14 @@ impl FastCgiClient {
             .await
             {
                 Ok(()) => {
-                    return start_streaming_body_on_conn(conn, body, DEFAULT_REQUEST_ID, options)
-                        .await;
+                    return start_streaming_body_on_conn(
+                        conn,
+                        body,
+                        DEFAULT_REQUEST_ID,
+                        request_content_length(params)?,
+                        options,
+                    )
+                    .await;
                 }
                 Err(err) if was_reused && attempt == 0 => {
                     conn.release(false).await;
@@ -330,6 +337,7 @@ impl FastCgiClient {
     where
         B: FastCgiBodyStream,
     {
+        validate_request_content_length(params, None)?;
         let request_head =
             encode_request_head(DEFAULT_REQUEST_ID, params, false, options.keep_conn)?;
         let attempt_limit = if policy.disabled {
@@ -404,7 +412,14 @@ impl FastCgiClient {
             }
 
             if let Some(conn) = head_sent_conn {
-                return start_streaming_body_on_conn(conn, body, DEFAULT_REQUEST_ID, options).await;
+                return start_streaming_body_on_conn(
+                    conn,
+                    body,
+                    DEFAULT_REQUEST_ID,
+                    request_content_length(params)?,
+                    options,
+                )
+                .await;
             }
 
             if let Some(err) = ep_err {
@@ -483,6 +498,7 @@ impl FastCgiClient {
         body: &[u8],
         options: FastCgiRequestOptions,
     ) -> Result<FastCgiResponseStream, FastCgiError> {
+        validate_request_content_length(params, Some(body.len() as u64))?;
         let request_head = encode_request_head(
             DEFAULT_REQUEST_ID,
             params,
@@ -522,6 +538,8 @@ impl FastCgiClient {
                         request_id: DEFAULT_REQUEST_ID,
                         read_timeout: options.read_timeout,
                         keep_conn: options.keep_conn,
+                        expected_content_length: response_content_length(&head),
+                        body_bytes_seen: 0,
                         head,
                         pending_body: if pending_body.is_empty() {
                             None
@@ -602,6 +620,8 @@ pub struct FastCgiResponseStream {
     read_timeout: Duration,
     keep_conn: bool,
     head: FastCgiResponseHeaders,
+    expected_content_length: Option<u64>,
+    body_bytes_seen: u64,
     pending_body: Option<Bytes>,
     stderr: BytesMut,
     end_request: Option<EndRequestBody>,
@@ -671,6 +691,7 @@ impl FastCgiResponseStream {
         if let Some(chunk) = self.pending_body.take()
             && !chunk.is_empty()
         {
+            self.record_body_chunk(chunk.len()).await?;
             return Ok(Some(chunk));
         }
 
@@ -679,6 +700,10 @@ impl FastCgiResponseStream {
         }
 
         if self.end_request.is_some() {
+            if let Some(err) = self.body_length_error() {
+                self.discard_conn().await;
+                return Err(err);
+            }
             self.finished = true;
             self.release_conn_if_complete().await;
             return Ok(None);
@@ -715,6 +740,7 @@ impl FastCgiResponseStream {
             match record.header.record_type {
                 RecordType::Stdout => {
                     if !record.content.is_empty() {
+                        self.record_body_chunk(record.content.len()).await?;
                         return Ok(Some(record.content));
                     }
                     // Empty FCGI_STDOUT marks end of stdout; continue reading until FCGI_END_REQUEST.
@@ -734,6 +760,10 @@ impl FastCgiResponseStream {
 
                     match end.protocol_status {
                         ProtocolStatus::RequestComplete => {
+                            if let Some(err) = self.body_length_error() {
+                                self.discard_conn().await;
+                                return Err(err);
+                            }
                             self.release_conn_if_complete().await;
                             return Ok(None);
                         }
@@ -762,6 +792,37 @@ impl FastCgiResponseStream {
                 }
             }
         }
+    }
+
+    async fn record_body_chunk(&mut self, chunk_len: usize) -> Result<(), FastCgiError> {
+        let chunk_len = u64::try_from(chunk_len).map_err(|_| {
+            FastCgiError::Protocol("FastCGI response body chunk length overflow".to_owned())
+        })?;
+        let next_len = self.body_bytes_seen.checked_add(chunk_len).ok_or_else(|| {
+            FastCgiError::Protocol("FastCGI response body length overflow".to_owned())
+        })?;
+        if self
+            .expected_content_length
+            .is_some_and(|expected| next_len > expected)
+        {
+            self.discard_conn().await;
+            return Err(FastCgiError::Protocol(
+                "FastCGI response body exceeded Content-Length".to_owned(),
+            ));
+        }
+        self.body_bytes_seen = next_len;
+        Ok(())
+    }
+
+    fn body_length_error(&self) -> Option<FastCgiError> {
+        self.expected_content_length
+            .filter(|expected| *expected != self.body_bytes_seen)
+            .map(|expected| {
+                FastCgiError::Protocol(format!(
+                    "FastCGI response body length mismatch (declared {expected}, received {})",
+                    self.body_bytes_seen
+                ))
+            })
     }
 
     async fn release_conn_if_complete(&mut self) {
@@ -934,10 +995,60 @@ async fn write_head_and_check_reused(
     }
 }
 
+fn validate_request_content_length(
+    params: &[(String, String)],
+    actual_body_len: Option<u64>,
+) -> Result<(), FastCgiError> {
+    let mut declared = None;
+    for (name, value) in params {
+        if !name.eq_ignore_ascii_case("CONTENT_LENGTH") {
+            continue;
+        }
+        if value.is_empty() {
+            if declared.replace(None).is_some() {
+                return Err(FastCgiError::Protocol(
+                    "duplicate FastCGI CONTENT_LENGTH parameter".to_owned(),
+                ));
+            }
+            continue;
+        }
+        if !value.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(FastCgiError::Protocol(
+                "invalid FastCGI CONTENT_LENGTH parameter".to_owned(),
+            ));
+        }
+        let parsed = value
+            .parse::<u64>()
+            .map_err(|_| FastCgiError::Protocol("FastCGI CONTENT_LENGTH overflow".to_owned()))?;
+        if declared.replace(Some(parsed)).is_some() {
+            return Err(FastCgiError::Protocol(
+                "duplicate FastCGI CONTENT_LENGTH parameter".to_owned(),
+            ));
+        }
+    }
+    if let (Some(Some(declared)), Some(actual)) = (declared, actual_body_len)
+        && declared != actual
+    {
+        return Err(FastCgiError::Protocol(format!(
+            "FastCGI CONTENT_LENGTH {declared} does not match body length {actual}"
+        )));
+    }
+    Ok(())
+}
+
+fn request_content_length(params: &[(String, String)]) -> Result<Option<u64>, FastCgiError> {
+    validate_request_content_length(params, None)?;
+    Ok(params
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("CONTENT_LENGTH"))
+        .and_then(|(_, value)| value.parse::<u64>().ok()))
+}
+
 async fn start_streaming_body_on_conn<B>(
     mut conn: PooledConnection,
     body: B,
     request_id: u16,
+    expected_body_len: Option<u64>,
     options: FastCgiRequestOptions,
 ) -> Result<FastCgiResponseStream, FastCgiError>
 where
@@ -955,12 +1066,29 @@ where
     let send_timeout = options.send_timeout;
     let stdin_handle = tokio::spawn(async move {
         let mut body = body;
+        let mut body_len = 0u64;
         while let Some(chunk_res) = poll_body_chunk(&mut body).await {
             match chunk_res {
                 Ok(chunk) => {
                     if chunk.is_empty() {
                         continue;
                     }
+                    body_len = match body_len.checked_add(chunk.len() as u64) {
+                        Some(total)
+                            if expected_body_len.is_none_or(|expected| total <= expected) =>
+                        {
+                            total
+                        }
+                        _ => {
+                            return StdinOutcome {
+                                write_half: None,
+                                error: Some(FastCgiError::Protocol(
+                                    "streamed FastCGI body exceeds CONTENT_LENGTH".to_owned(),
+                                )),
+                                broken_pipe_after_head: false,
+                            };
+                        }
+                    };
                     match tokio::time::timeout(
                         send_timeout,
                         write_stream_records_async(
@@ -999,6 +1127,16 @@ where
                     };
                 }
             }
+        }
+
+        if expected_body_len.is_some_and(|expected| expected != body_len) {
+            return StdinOutcome {
+                write_half: None,
+                error: Some(FastCgiError::Protocol(
+                    "streamed FastCGI body is shorter than CONTENT_LENGTH".to_owned(),
+                )),
+                broken_pipe_after_head: false,
+            };
         }
 
         match tokio::time::timeout(send_timeout, async {
@@ -1092,6 +1230,8 @@ where
                         request_id,
                         read_timeout: options.read_timeout,
                         keep_conn: options.keep_conn,
+                        expected_content_length: response_content_length(&head),
+                        body_bytes_seen: 0,
                         head,
                         pending_body: None,
                         stderr,
@@ -1112,6 +1252,8 @@ where
                             request_id,
                             read_timeout: options.read_timeout,
                             keep_conn: options.keep_conn,
+                            expected_content_length: response_content_length(&head),
+                            body_bytes_seen: 0,
                             head,
                             pending_body: if body_prefix.is_empty() {
                                 None
@@ -1376,6 +1518,13 @@ async fn collect_bounded_response(
             .protocol_status()
             .unwrap_or(ProtocolStatus::RequestComplete),
     })
+}
+
+fn response_content_length(head: &FastCgiResponseHeaders) -> Option<u64> {
+    head.headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+        .and_then(|(_, value)| value.parse::<u64>().ok())
 }
 
 fn append_stderr(dst: &mut BytesMut, chunk: &[u8]) {

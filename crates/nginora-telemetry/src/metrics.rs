@@ -977,7 +977,7 @@ impl MetricsRegistry {
         encoder.encode(&families, &mut buffer)?;
 
         for desc in &METRIC_DESCRIPTORS {
-            let present = families.iter().any(|mf| mf.get_name() == desc.name);
+            let present = families.iter().any(|mf| mf.name() == desc.name);
             if !present {
                 buffer.extend_from_slice(b"# HELP ");
                 buffer.extend_from_slice(desc.name.as_bytes());

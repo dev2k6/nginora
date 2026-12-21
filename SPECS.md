@@ -186,15 +186,24 @@ The table below defines the **10 concrete Nginx gaps** Nginora is explicitly eng
 - **NFR-002**: All bounded queues, buffers, header counts, URI lengths, and body inspection buffers MUST enforce explicit upper bounds (default: max header block `32k`, max header count `100`, max URI `8k`, `client_max_body_size 1m`).
 - **NFR-003**: Upstream failures MUST isolate cleanly via passive + active health checks and per-upstream connection caps (`max_conns`).
 - **NFR-004**: Control Plane failures (Redis down, ACME CA unreachable, OTel collector down) MUST degrade gracefully without halting Data Plane traffic forwarding.
+- Each upstream is capped at 1,024 peers. Consistent-hash primary peer weights may sum to at most
+  4,096, bounding Pingora Ketama's 160-points-per-weight ring and preventing integer overflow.
 
 ### 5.2 Security
 - **NFR-005**: Zero `unsafe` Rust code in any `nginora-*` crate (`#![forbid(unsafe_code)]`).
+- Runtime overlay cardinality is bounded to 4,096 WAF bans, 1,024 dynamic upstream peers,
+  8,192 server overrides, and 256 WAF mode overrides. Updates to existing keys remain allowed
+  at capacity; additions over a cap fail validation before snapshot compilation.
+- HTTP-01 challenge maps and replication state are capped at 4,096 live challenges, with
+  4 KiB maximum key authorizations; cluster ban and ACME revocation tombstones are capped at
+  8,192 entries and reject peer timestamps more than 60 seconds in the future.
 
 #### Intentional Security Divergences from Stock Nginx (`AGENTS.md` Invariant #7)
 Every intentional behavioral divergence from stock `nginx:stable` is explicitly registered in the Differential Testing allowlist ([docs/TESTING_STRATEGY.md](docs/TESTING_STRATEGY.md#41-execution-protocol)):
 - **`NGN-SEC-035` (Unconditional Canonical Root Containment)**: Static file serving (`root`/`alias`) ALWAYS enforces canonical root containment (`403 Forbidden` if a symlink resolves outside the configured root directory), even when `disable_symlinks off;` is explicitly configured. Symlinks targeting files *inside* the root behave identically to Nginx under both `disable_symlinks on;` (`403`) and `disable_symlinks off;` (`200`).
 - **`NGN-SEC-019` (Strict Oversized Request-Line / Header Limits)**: Requests exceeding `large_client_header_buffers` URI or header limits return RFC 9110 `414 URI Too Long` / `431 Request Header Fields Too Large` rather than stock Nginx's generic `400`/`414` behavior.
 - **`NGN-SEC-005` (Default SSRF Protection on Dynamic `proxy_pass`)**: Variable-based `proxy_pass http://$var;` targets enforce default `upstream_deny_cidrs` blocking loopback (`127.0.0.0/8`, `::1/128`), link-local/cloud metadata (`169.254.0.0/16`, `fe80::/10`), IPv4-mapped IPv6 (`::ffff:0:0/96`), and `unix:` sockets (`502 Bad Gateway`) unless explicitly opted out via `upstream_deny_cidrs off;`.
+- **`NGN-SEC-076` (Bounded Autoindex Enumeration)**: Directory listings stop with a local error after 4,096 visible regular files/directories. This bounds memory and CPU for an operator-enabled `autoindex` on adversarially large directories.
 - **Safe `if` & `add_header ... inherit;`**: `if` executes as an ordered guard without discarding parent `proxy_pass`/`try_files`/`add_header` settings, and `add_header ... inherit;` merges parent headers cleanly.
 - **NFR-006**: Strict RFC 9112/9113 HTTP framing validation; reject ambiguous `Content-Length` + `Transfer-Encoding` combinations, bare CR/LF header injection, and invalid HTTP/2 pseudo-headers with `400 Bad Request`.
 - **NFR-007**: Enforce `CVE-2026-2833` invariant: reject or defer connection upgrade streaming until upstream returns `101 Switching Protocols`.

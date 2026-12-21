@@ -320,7 +320,9 @@ impl HtaccessCache {
             let mut out = Vec::with_capacity(dirs_to_check.len());
             for (dir, base_url) in dirs_to_check {
                 let ht_path = dir.join(".htaccess");
-                let meta = std::fs::metadata(&ht_path).ok().filter(|m| m.is_file());
+                let meta = std::fs::symlink_metadata(&ht_path)
+                    .ok()
+                    .filter(|m| !m.file_type().is_symlink() && m.is_file());
                 let (exists, mtime, len) = match meta {
                     Some(m) => (true, m.modified().ok(), m.len()),
                     None => (false, None, 0),
@@ -459,7 +461,7 @@ impl HtaccessCache {
     ) -> Option<Arc<HtpasswdVerifier>> {
         let p_meta = path.to_path_buf();
         let root_owned = canon_root.to_path_buf();
-        let (canon_auth, meta) = tokio::task::spawn_blocking(move || {
+        let (canon_auth, metadata) = tokio::task::spawn_blocking(move || {
             let canon = std::fs::canonicalize(&p_meta).ok()?;
             if !canon.starts_with(&root_owned) {
                 return None;
@@ -468,7 +470,7 @@ impl HtaccessCache {
             if !m.is_file() {
                 return None;
             }
-            Some((canon, (m.modified().ok(), m.len())))
+            Some((canon, m))
         })
         .await
         .ok()
@@ -476,8 +478,8 @@ impl HtaccessCache {
 
         if let Ok(guard) = self.htpasswd.lock()
             && let Some(entry) = guard.get(&canon_auth)
-            && entry.mtime == meta.0
-            && entry.len == meta.1
+            && entry.mtime == metadata.modified().ok()
+            && entry.len == metadata.len()
             && entry.verifier.realm() == realm
         {
             return Some(Arc::clone(&entry.verifier));
@@ -485,8 +487,10 @@ impl HtaccessCache {
 
         let p_read = canon_auth.clone();
         let realm_owned = realm.to_owned();
+        let expected_metadata = metadata.clone();
         let verifier = tokio::task::spawn_blocking(move || {
-            HtpasswdVerifier::from_file_blocking(realm_owned, &p_read).ok()
+            HtpasswdVerifier::from_file_blocking_verified(realm_owned, &p_read, &expected_metadata)
+                .ok()
         })
         .await
         .ok()
@@ -503,8 +507,8 @@ impl HtaccessCache {
             guard.insert(
                 canon_auth,
                 CachedHtpasswd {
-                    mtime: meta.0,
-                    len: meta.1,
+                    mtime: metadata.modified().ok(),
+                    len: metadata.len(),
                     verifier: Arc::clone(&verifier),
                 },
             );
@@ -962,11 +966,43 @@ fn strip_rule_base<'a>(uri: &'a str, base_dir: &str) -> &'a str {
 
 fn load_dir_htaccess_sync(dir: &Path) -> Option<ParsedHtaccess> {
     let path = dir.join(".htaccess");
-    let meta = std::fs::metadata(&path).ok()?;
-    if !meta.is_file() || meta.len() > MAX_HTACCESS_FILE_BYTES {
+    let expected = std::fs::symlink_metadata(&path).ok()?;
+    if expected.file_type().is_symlink()
+        || !expected.is_file()
+        || expected.len() > MAX_HTACCESS_FILE_BYTES
+    {
         return None;
     }
-    let content = std::fs::read_to_string(&path).ok()?;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC);
+    }
+    let mut file = options.open(&path).ok()?;
+    let opened = file.metadata().ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if opened.dev() != expected.dev() || opened.ino() != expected.ino() {
+            return None;
+        }
+    }
+    #[cfg(not(unix))]
+    if opened.len() != expected.len() || opened.modified().ok() != expected.modified().ok() {
+        return None;
+    }
+    if !opened.is_file() || opened.len() > MAX_HTACCESS_FILE_BYTES {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(opened.len()).ok()?);
+    let mut limited = std::io::Read::take(&mut file, MAX_HTACCESS_FILE_BYTES + 1);
+    std::io::Read::read_to_end(&mut limited, &mut bytes).ok()?;
+    if bytes.len() as u64 > MAX_HTACCESS_FILE_BYTES {
+        return None;
+    }
+    let content = String::from_utf8(bytes).ok()?;
     Some(parse_htaccess(&content, dir))
 }
 
@@ -1618,6 +1654,40 @@ mod tests {
             })
             .await;
         assert!(matches!(ok, HtaccessOutcome::Proceed { .. }));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn htaccess_symlink_is_not_loaded() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TestDir::new()?;
+        let root = dir.path();
+        let outside = root
+            .parent()
+            .ok_or("test temp dir has no parent")?
+            .join(format!(
+                "nginora-htaccess-outside-{}-{}.conf",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)?
+                    .as_nanos()
+            ));
+        fs::write(&outside, "Require all denied\n")?;
+        std::os::unix::fs::symlink(&outside, root.join(".htaccess"))?;
+
+        let cache = HtaccessCache::new();
+        let effective = cache
+            .resolve_for_uri(
+                root,
+                "/private",
+                &HtaccessConfig {
+                    enabled: true,
+                    ..HtaccessConfig::default()
+                },
+            )
+            .await;
+        assert!(effective.is_empty());
+        let _ = fs::remove_file(outside);
         Ok(())
     }
 }

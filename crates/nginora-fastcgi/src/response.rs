@@ -7,6 +7,7 @@ use crate::protocol::ProtocolStatus;
 
 /// Default maximum CGI response header block size (`64 KiB`).
 pub const DEFAULT_MAX_HEADER_BYTES: usize = 64 * 1024;
+const MAX_ACCEL_REDIRECT_DECODE_PASSES: usize = 8;
 
 /// Parsed `X-Accel-Buffering` upstream control header (`yes` / `no`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -453,41 +454,67 @@ fn validate_x_accel_redirect(value: &str) -> Result<(), FastCgiError> {
         ));
     }
 
-    // Reject percent-encoded traversal (`%2e%2e`), encoded backslashes (`%5c`), or NUL (`%00`).
-    let bytes = path_part.as_bytes();
-    let mut decoded = Vec::with_capacity(bytes.len());
-    let mut i = 0_usize;
-    while i < bytes.len() {
-        let Some(&b) = bytes.get(i) else {
-            break;
-        };
-        if b == b'%'
-            && let (Some(&h1), Some(&h2)) = (
-                bytes.get(i.saturating_add(1)),
-                bytes.get(i.saturating_add(2)),
-            )
-            && let (Some(n1), Some(n2)) = (hex_nibble(h1), hex_nibble(h2))
+    // Decode repeatedly because URI normalization may see nested escapes (for example `%252e`).
+    let mut decoded = path_part.as_bytes().to_vec();
+    let mut decode_passes = 0_usize;
+    loop {
+        let decoded_str = std::str::from_utf8(&decoded).map_err(|_| {
+            FastCgiError::HeaderParse("X-Accel-Redirect path is not valid UTF-8".to_owned())
+        })?;
+        if decoded_str.starts_with("//")
+            || decoded_str
+                .split(['/', '\\'])
+                .any(|segment| segment == "..")
         {
-            let dec = (n1 << 4) | n2;
-            if dec == 0 || dec == b'\\' {
-                return Err(FastCgiError::HeaderParse(
-                    "X-Accel-Redirect path contains disallowed encoded NUL or backslash".to_owned(),
-                ));
-            }
-            decoded.push(dec);
-            i = i.saturating_add(3);
-            continue;
+            return Err(FastCgiError::HeaderParse(
+                "X-Accel-Redirect decoded path contains disallowed traversal or scheme-relative prefix"
+                    .to_owned(),
+            ));
         }
-        decoded.push(b);
-        i = i.saturating_add(1);
-    }
+        if !decoded.contains(&b'%') {
+            break;
+        }
+        if decode_passes >= MAX_ACCEL_REDIRECT_DECODE_PASSES {
+            return Err(FastCgiError::HeaderParse(
+                "X-Accel-Redirect has excessive nested percent encoding".to_owned(),
+            ));
+        }
+        decode_passes = decode_passes.saturating_add(1);
 
-    let decoded_str = String::from_utf8_lossy(&decoded);
-    if decoded_str.starts_with("//") || decoded_str.split(['/', '\\']).any(|seg| seg == "..") {
-        return Err(FastCgiError::HeaderParse(
-            "X-Accel-Redirect decoded path contains disallowed traversal or scheme-relative prefix"
-                .to_owned(),
-        ));
+        let mut next = Vec::with_capacity(decoded.len());
+        let mut i = 0_usize;
+        let mut did_decode = false;
+        while let Some(&byte) = decoded.get(i) {
+            if byte == b'%' {
+                let (Some(&h1), Some(&h2)) = (decoded.get(i + 1), decoded.get(i + 2)) else {
+                    return Err(FastCgiError::HeaderParse(
+                        "malformed percent escape in X-Accel-Redirect path".to_owned(),
+                    ));
+                };
+                let (Some(n1), Some(n2)) = (hex_nibble(h1), hex_nibble(h2)) else {
+                    return Err(FastCgiError::HeaderParse(
+                        "malformed percent escape in X-Accel-Redirect path".to_owned(),
+                    ));
+                };
+                let value = (n1 << 4) | n2;
+                if value == 0 || value == b'\\' {
+                    return Err(FastCgiError::HeaderParse(
+                        "X-Accel-Redirect path contains disallowed encoded NUL or backslash"
+                            .to_owned(),
+                    ));
+                }
+                next.push(value);
+                i += 3;
+                did_decode = true;
+            } else {
+                next.push(byte);
+                i += 1;
+            }
+        }
+        if !did_decode {
+            break;
+        }
+        decoded = next;
     }
 
     Ok(())

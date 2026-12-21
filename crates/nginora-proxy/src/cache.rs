@@ -62,6 +62,7 @@ pub const MAX_TRACKED_CACHE_KEYS: usize = 65_536;
 /// so RCU writes stay O(1) instead of cloning 65k entries per insert.
 const KEY_INDEX_SHARDS: usize = 512;
 const SHARD_MAX_TRACKED_KEYS: usize = MAX_TRACKED_CACHE_KEYS / KEY_INDEX_SHARDS;
+const MAX_TRACKED_DISK_CACHE_ENTRIES: usize = 65_536;
 
 /// Number of independent LRU shards in `pingora_cache::eviction::lru::Manager`.
 pub const CACHE_LRU_SHARDS: usize = 16;
@@ -611,20 +612,47 @@ impl DiskLruState {
                 entry_id,
             },
         );
-        let mut total = disk_bytes.fetch_add(size_bytes, Ordering::AcqRel) + size_bytes;
-        let mut victims = Vec::new();
-        if let Some(cap) = max_disk_size {
-            while total > cap {
-                let Some((&oldest_seq, oldest_hash)) = self.order.iter().next() else {
-                    break;
-                };
-                let hash_owned = oldest_hash.clone();
-                self.order.remove(&oldest_seq);
-                if let Some(victim) = self.by_hash.remove(&hash_owned) {
-                    total = total.saturating_sub(victim.size_bytes);
-                    disk_bytes.fetch_sub(victim.size_bytes, Ordering::AcqRel);
-                    victims.push(victim.path);
+        let mut previous = disk_bytes.load(Ordering::Acquire);
+        let overflowed = loop {
+            let next = previous.saturating_add(size_bytes);
+            match disk_bytes.compare_exchange_weak(
+                previous,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    break size_bytes > u64::MAX - previous;
                 }
+                Err(observed) => previous = observed,
+            }
+        };
+        let mut total = if overflowed {
+            let exact_saturated = self
+                .by_hash
+                .values()
+                .fold(0_u64, |sum, entry| sum.saturating_add(entry.size_bytes));
+            disk_bytes.store(exact_saturated, Ordering::Release);
+            exact_saturated
+        } else {
+            previous.saturating_add(size_bytes)
+        };
+        let mut victims = Vec::new();
+        loop {
+            let over_byte_cap = max_disk_size.is_some_and(|cap| total > cap);
+            let over_entry_cap = self.by_hash.len() > MAX_TRACKED_DISK_CACHE_ENTRIES;
+            if !over_byte_cap && !over_entry_cap {
+                break;
+            }
+            let Some((&oldest_seq, oldest_hash)) = self.order.iter().next() else {
+                break;
+            };
+            let hash_owned = oldest_hash.clone();
+            self.order.remove(&oldest_seq);
+            if let Some(victim) = self.by_hash.remove(&hash_owned) {
+                total = total.saturating_sub(victim.size_bytes);
+                disk_bytes.fetch_sub(victim.size_bytes, Ordering::AcqRel);
+                victims.push(victim.path);
             }
         }
         victims
@@ -710,6 +738,18 @@ impl HybridCacheStorage {
         disk_root: Option<PathBuf>,
         max_disk_size: Option<u64>,
     ) -> Self {
+        let disk_root = disk_root.and_then(|root| match std::fs::symlink_metadata(&root) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+                tracing::warn!(path = %root.display(), "disabling cache disk root that is not a real directory");
+                None
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Some(root),
+            Ok(_) => Some(root),
+            Err(err) => {
+                tracing::warn!(path = %root.display(), error = %err, "disabling inaccessible cache disk root");
+                None
+            }
+        });
         let storage = Self {
             memory_limit: memory_limit.max(1),
             disk_root,
@@ -763,12 +803,22 @@ impl HybridCacheStorage {
     }
 
     fn rehydrate_disk_index_sync(&self, root: &Path) {
+        if std::fs::symlink_metadata(root).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            tracing::warn!(path = %root.display(), "refusing symlink as cache disk root");
+            return;
+        }
         if let Err(err) = std::fs::create_dir_all(root) {
             tracing::warn!(path = %root.display(), error = %err, "failed to create cache disk directory");
             return;
         }
+        set_private_dir_mode(root);
         let mut discovered: Vec<(SystemTime, String, PathBuf, u64, u64)> = Vec::new();
-        scan_cache_dir_recursive(root, &mut discovered);
+        scan_cache_dir_recursive(
+            root,
+            &mut discovered,
+            Some(MAX_TRACKED_DISK_CACHE_ENTRIES),
+            0,
+        );
         discovered.sort_by_key(|(mtime, _, _, _, _)| *mtime);
 
         let mut evicted_paths = Vec::new();
@@ -827,7 +877,7 @@ impl HybridCacheStorage {
         };
         if let Some(ref root) = self.disk_root {
             let mut extra = Vec::new();
-            scan_cache_dir_recursive(root, &mut extra);
+            scan_cache_dir_recursive(root, &mut extra, None, 0);
             for (_, _, p, _, _) in extra {
                 if !paths.contains(&p) {
                     paths.push(p);
@@ -851,17 +901,30 @@ fn sharded_cache_path(root: &Path, combined_bin: &[u8; 16]) -> (String, PathBuf)
 }
 
 #[cfg(feature = "cache")]
-fn scan_cache_dir_recursive(dir: &Path, out: &mut Vec<(SystemTime, String, PathBuf, u64, u64)>) {
+fn scan_cache_dir_recursive(
+    dir: &Path,
+    out: &mut Vec<(SystemTime, String, PathBuf, u64, u64)>,
+    max_entries: Option<usize>,
+    depth: usize,
+) {
+    if max_entries.is_some_and(|limit| out.len() >= limit) {
+        return;
+    }
     let Ok(rd) = std::fs::read_dir(dir) else {
         return;
     };
     for entry in rd.flatten() {
         let path = entry.path();
-        let Ok(meta) = entry.metadata() else {
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
             continue;
         };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
         if meta.is_dir() {
-            scan_cache_dir_recursive(&path, out);
+            if depth < 2 {
+                scan_cache_dir_recursive(&path, out, max_entries, depth + 1);
+            }
             continue;
         }
         if !meta.is_file() {
@@ -877,16 +940,20 @@ fn scan_cache_dir_recursive(dir: &Path, out: &mut Vec<(SystemTime, String, PathB
         if let Some(sha_hex) = fname.strip_suffix(".cache")
             && sha_hex.len() == 64
         {
-            let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
-            let entry_id = read_disk_entry_id(&path).unwrap_or(0);
-            out.push((mtime, sha_hex.to_owned(), path, meta.len(), entry_id));
+            if max_entries.is_some_and(|limit| out.len() >= limit) {
+                return;
+            }
+            if let Some(entry_id) = read_disk_entry_id(&path) {
+                let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
+                out.push((mtime, sha_hex.to_owned(), path, meta.len(), entry_id));
+            }
         }
     }
 }
 
 #[cfg(feature = "cache")]
 fn read_disk_entry_id(path: &Path) -> Option<u64> {
-    let mut file = std::fs::File::open(path).ok()?;
+    let mut file = open_regular_cache_file(path).ok()?;
     let mut hdr = [0_u8; DISK_CACHE_HEADER_LEN];
     file.read_exact(&mut hdr).ok()?;
     if hdr.get(0..8) != Some(DISK_CACHE_MAGIC.as_slice()) {
@@ -929,7 +996,7 @@ struct ParsedDiskHeader {
 
 #[cfg(feature = "cache")]
 fn read_disk_header_sync(path: &Path) -> Result<ParsedDiskHeader, ()> {
-    let mut file = std::fs::File::open(path).map_err(|_| ())?;
+    let mut file = open_regular_cache_file(path).map_err(|_| ())?;
     let file_meta = file.metadata().map_err(|_| ())?;
     let total_file_len = file_meta.len();
     let mut hdr = [0_u8; DISK_CACHE_HEADER_LEN];
@@ -973,6 +1040,25 @@ fn read_disk_header_sync(path: &Path) -> Result<ParsedDiskHeader, ()> {
         body_len,
         total_file_len,
     })
+}
+
+#[cfg(feature = "cache")]
+fn open_regular_cache_file(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK | nix::libc::O_CLOEXEC);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "cache entry is not a regular file",
+        ));
+    }
+    Ok(file)
 }
 
 #[cfg(feature = "cache")]
@@ -1160,7 +1246,7 @@ impl HandleHit for DiskHitHandler {
         let path = self.path.clone();
 
         let chunk = tokio::task::spawn_blocking(move || -> std::io::Result<Vec<u8>> {
-            let mut file = std::fs::File::open(&path)?;
+            let mut file = open_regular_cache_file(&path)?;
             file.seek(SeekFrom::Start(read_pos))?;
             let mut buf = vec![0_u8; to_read];
             let mut filled = 0;
@@ -1441,7 +1527,7 @@ impl Storage for HybridCacheStorage {
                 .saturating_add(parsed.body_len);
             let small_body =
                 if weight <= memory_limit && parsed.body_len <= DISK_L1_PROMOTE_MAX_BYTES {
-                    let mut f = std::fs::File::open(&disk_path_for_read).map_err(|_| true)?;
+                    let mut f = open_regular_cache_file(&disk_path_for_read).map_err(|_| true)?;
                     f.seek(SeekFrom::Start(parsed.body_offset))
                         .map_err(|_| true)?;
                     let mut body = vec![0_u8; parsed.body_len];
@@ -1669,7 +1755,7 @@ impl Storage for HybridCacheStorage {
                 let mut meta = CacheMeta::deserialize(&parsed.internal, &parsed.header)?;
                 meta.expire_at(now);
                 let serialized = meta.serialize()?;
-                let mut f = std::fs::File::open(&disk_path)
+                let mut f = open_regular_cache_file(&disk_path)
                     .or_err(ErrorType::InternalError, "open cache file for expire")?;
                 f.seek(SeekFrom::Start(parsed.body_offset))
                     .or_err(ErrorType::InternalError, "seek cache body for expire")?;
@@ -1739,7 +1825,7 @@ impl Storage for HybridCacheStorage {
                     let Ok(parsed) = read_disk_header_sync(&disk_path_clone) else {
                         return Ok(None);
                     };
-                    let mut f = std::fs::File::open(&disk_path_clone)
+                    let mut f = open_regular_cache_file(&disk_path_clone)
                         .or_err(ErrorType::InternalError, "open cache file for update_meta")?;
                     f.seek(SeekFrom::Start(parsed.body_offset))
                         .or_err(ErrorType::InternalError, "seek cache body for update_meta")?;
@@ -2678,8 +2764,14 @@ pub fn is_rfc9111_response_cacheable(resp: &ResponseHeader) -> bool {
         let Ok(vary_str) = vary_val.to_str() else {
             return false;
         };
-        if vary_str.split(',').any(|tok| tok.trim() == "*") {
-            return false;
+        for tok in vary_str.split(',') {
+            let name = tok.trim();
+            // RFC 9110 field names are tokens. Empty/invalid members cannot be safely
+            // represented in the secondary cache key, so fail closed instead of storing
+            // a response whose requested variance we may silently ignore.
+            if name == "*" || http::header::HeaderName::from_bytes(name.as_bytes()).is_err() {
+                return false;
+            }
         }
     }
 
@@ -2822,7 +2914,10 @@ fn extract_vary_header_names(resp_headers: &http::HeaderMap) -> Vec<String> {
         if let Ok(vary_str) = vary_val.to_str() {
             for tok in vary_str.split(',') {
                 let trimmed = tok.trim();
-                if !trimmed.is_empty() && trimmed != "*" {
+                if !trimmed.is_empty()
+                    && trimmed != "*"
+                    && http::header::HeaderName::from_bytes(trimmed.as_bytes()).is_ok()
+                {
                     vary_names.insert(trimmed.to_ascii_lowercase());
                 }
             }
@@ -2842,12 +2937,10 @@ fn compute_vary_hash_from_names(
     let mut builder = pingora_cache::VarianceBuilder::new();
     for hdr_name in vary_names {
         let mut combined = Vec::new();
-        let mut first = true;
-        for val in req_headers.get_all(hdr_name.as_str()) {
-            if !first {
-                combined.push(0x1f);
-            }
-            first = false;
+        let values = req_headers.get_all(hdr_name.as_str());
+        combined.extend_from_slice(&(values.iter().count() as u64).to_be_bytes());
+        for val in values.iter() {
+            combined.extend_from_slice(&(val.as_bytes().len() as u64).to_be_bytes());
             combined.extend_from_slice(val.as_bytes());
         }
         builder.add_owned_name_value(hdr_name.clone(), combined);
@@ -2952,6 +3045,69 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[cfg(all(feature = "cache", unix))]
+    #[test]
+    fn cache_disk_root_and_entries_reject_symlinks() -> Result<(), Box<dyn std::error::Error>> {
+        let base = TestTempDir::new("symlink_root")?;
+        let outside = TestTempDir::new("symlink_outside")?;
+        let outside_file = outside.path().join("outside.cache");
+        std::fs::write(&outside_file, b"outside")?;
+        let entry_link = base.path().join("entry.cache");
+        std::os::unix::fs::symlink(&outside_file, &entry_link)?;
+        assert!(open_regular_cache_file(&entry_link).is_err());
+        let scan_root = base.path().join("scan");
+        std::fs::create_dir(&scan_root)?;
+        std::os::unix::fs::symlink(outside.path(), scan_root.join("ab"))?;
+        let mut discovered = Vec::new();
+        scan_cache_dir_recursive(&scan_root, &mut discovered, None, 0);
+        assert!(discovered.is_empty());
+
+        let root_link = base.path().join("root-link");
+        std::os::unix::fs::symlink(outside.path(), &root_link)?;
+        let storage = HybridCacheStorage::new(1024, Some(root_link), Some(4096));
+        assert!(storage.disk_root.is_none());
+        Ok(())
+    }
+
+    #[cfg(feature = "cache")]
+    #[test]
+    fn disk_lru_tracking_is_bounded_and_byte_accounting_is_overflow_safe() {
+        let mut lru = DiskLruState::default();
+        let bytes = AtomicU64::new(0);
+        let mut evicted = 0_usize;
+        for index in 0..=MAX_TRACKED_DISK_CACHE_ENTRIES {
+            let hash = format!("{index:064x}");
+            evicted += lru
+                .record_write(
+                    hash.clone(),
+                    PathBuf::from(hash),
+                    1,
+                    index as u64,
+                    &bytes,
+                    None,
+                )
+                .len();
+        }
+        assert_eq!(lru.by_hash.len(), MAX_TRACKED_DISK_CACHE_ENTRIES);
+        assert_eq!(evicted, 1);
+        assert_eq!(
+            bytes.load(Ordering::Acquire),
+            MAX_TRACKED_DISK_CACHE_ENTRIES as u64
+        );
+
+        let saturated = AtomicU64::new(u64::MAX - 2);
+        let mut overflow_guard = DiskLruState::default();
+        let _ = overflow_guard.record_write(
+            "overflow".to_owned(),
+            PathBuf::new(),
+            10,
+            1,
+            &saturated,
+            None,
+        );
+        assert_eq!(saturated.load(Ordering::Acquire), 10);
     }
 
     #[cfg(feature = "cache")]

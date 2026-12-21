@@ -585,7 +585,12 @@ impl InstantAcmeClient {
 
             match &config.challenge {
                 AcmeChallenge::Http01 => {
-                    self.http01.insert(token.clone(), key_auth.as_str());
+                    self.http01
+                        .try_insert(token.clone(), key_auth.as_str())
+                        .map_err(|reason| AcmeError::OrderFailed {
+                            domains: ident_display.clone(),
+                            reason: reason.to_owned(),
+                        })?;
                     cleanups.push(CleanupItem::Http01 { token });
                 }
                 AcmeChallenge::TlsAlpn01 => {
@@ -797,7 +802,12 @@ impl AcmeOrderClient for MockAcmeCaClient {
 
                     match &acme_config.challenge {
                         AcmeChallenge::Http01 => {
-                            self.http01.insert(token.clone(), &key_auth);
+                            self.http01
+                                .try_insert(token.clone(), &key_auth)
+                                .map_err(|reason| AcmeError::OrderFailed {
+                                    domains: domain.clone(),
+                                    reason: reason.to_owned(),
+                                })?;
                             cleanups.push(CleanupItem::Http01 {
                                 token: token.clone(),
                             });

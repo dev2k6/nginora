@@ -14,6 +14,7 @@
 //!   `tls-rustls`.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::io::Read;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -64,6 +65,12 @@ pub const MAX_SHA_CRYPT_ROUNDS: u32 = 100_000;
 
 /// Maximum password length accepted by [`HtpasswdVerifier`] (`NGN-AUDIT-017`).
 pub const MAX_HTPASSWD_PASSWORD_BYTES: usize = 4_096;
+
+/// Maximum `.htpasswd` file size accepted by the file-loading APIs.
+pub const MAX_HTPASSWD_FILE_BYTES: usize = 1024 * 1024;
+
+/// Maximum size of a PEM/JWK file loaded by `auth_jwt_key_file`.
+const MAX_JWT_KEY_FILE_BYTES: usize = 1024 * 1024;
 
 /// Maximum concurrent password KDF verifications offloaded to `spawn_blocking`.
 const MAX_HTPASSWD_KDF_CONCURRENCY: usize = 16;
@@ -1046,7 +1053,74 @@ impl HtpasswdVerifier {
         path: impl AsRef<Path>,
     ) -> Result<Self, AuthError> {
         let path_ref = path.as_ref();
-        let content = std::fs::read_to_string(path_ref).map_err(|err| AuthError::Io {
+        let canonical = std::fs::canonicalize(path_ref).map_err(|err| AuthError::Io {
+            path: path_ref.display().to_string(),
+            message: err.to_string(),
+        })?;
+        let expected = std::fs::metadata(&canonical).map_err(|err| AuthError::Io {
+            path: canonical.display().to_string(),
+            message: err.to_string(),
+        })?;
+        Self::from_file_blocking_verified(realm, &canonical, &expected)
+    }
+
+    pub(crate) fn from_file_blocking_verified(
+        realm: impl Into<String>,
+        path: &Path,
+        expected: &std::fs::Metadata,
+    ) -> Result<Self, AuthError> {
+        let path_ref = path;
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC);
+        }
+        let mut file = options.open(path_ref).map_err(|err| AuthError::Io {
+            path: path_ref.display().to_string(),
+            message: err.to_string(),
+        })?;
+        let opened = file.metadata().map_err(|err| AuthError::Io {
+            path: path_ref.display().to_string(),
+            message: err.to_string(),
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if opened.dev() != expected.dev() || opened.ino() != expected.ino() {
+                return Err(AuthError::Io {
+                    path: path_ref.display().to_string(),
+                    message: "htpasswd file changed after validation".to_owned(),
+                });
+            }
+        }
+        #[cfg(not(unix))]
+        if opened.len() != expected.len() || opened.modified().ok() != expected.modified().ok() {
+            return Err(AuthError::Io {
+                path: path_ref.display().to_string(),
+                message: "htpasswd file changed after validation".to_owned(),
+            });
+        }
+        if !opened.is_file() || opened.len() > MAX_HTPASSWD_FILE_BYTES as u64 {
+            return Err(AuthError::Io {
+                path: path_ref.display().to_string(),
+                message: "htpasswd file is not regular or exceeds the 1 MiB limit".to_owned(),
+            });
+        }
+        let mut bytes = Vec::with_capacity(opened.len() as usize);
+        let mut limited = std::io::Read::take(&mut file, (MAX_HTPASSWD_FILE_BYTES + 1) as u64);
+        std::io::Read::read_to_end(&mut limited, &mut bytes).map_err(|err| AuthError::Io {
+            path: path_ref.display().to_string(),
+            message: err.to_string(),
+        })?;
+        if bytes.len() > MAX_HTPASSWD_FILE_BYTES {
+            return Err(AuthError::Io {
+                path: path_ref.display().to_string(),
+                message: "htpasswd file exceeds the 1 MiB limit".to_owned(),
+            });
+        }
+        let content = String::from_utf8(bytes).map_err(|err| AuthError::Io {
             path: path_ref.display().to_string(),
             message: err.to_string(),
         })?;
@@ -2155,9 +2229,45 @@ impl JwtAuthenticator {
             });
         }
         if let Some(key_file) = &cfg.key_file {
-            let content = std::fs::read_to_string(key_file).map_err(|err| AuthError::Io {
+            let mut options = std::fs::OpenOptions::new();
+            options.read(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.custom_flags(nix::libc::O_NONBLOCK | nix::libc::O_CLOEXEC);
+            }
+            let file = options.open(key_file).map_err(|err| AuthError::Io {
                 path: key_file.clone(),
                 message: err.to_string(),
+            })?;
+            let metadata = file.metadata().map_err(|err| AuthError::Io {
+                path: key_file.clone(),
+                message: err.to_string(),
+            })?;
+            if !metadata.is_file() || metadata.len() > MAX_JWT_KEY_FILE_BYTES as u64 {
+                return Err(AuthError::Io {
+                    path: key_file.clone(),
+                    message: format!(
+                        "JWT key file must be a regular file no larger than {MAX_JWT_KEY_FILE_BYTES} bytes"
+                    ),
+                });
+            }
+            let mut bytes = Vec::with_capacity(usize::try_from(metadata.len()).unwrap_or(0));
+            file.take((MAX_JWT_KEY_FILE_BYTES as u64).saturating_add(1))
+                .read_to_end(&mut bytes)
+                .map_err(|err| AuthError::Io {
+                    path: key_file.clone(),
+                    message: err.to_string(),
+                })?;
+            if bytes.len() > MAX_JWT_KEY_FILE_BYTES {
+                return Err(AuthError::Io {
+                    path: key_file.clone(),
+                    message: format!("JWT key file exceeds {MAX_JWT_KEY_FILE_BYTES} bytes"),
+                });
+            }
+            let content = String::from_utf8(bytes).map_err(|err| AuthError::Io {
+                path: key_file.clone(),
+                message: format!("JWT key file is not valid UTF-8: {err}"),
             })?;
             let mut loaded =
                 parse_key_material_with_policy(&content, allow_oct || required_alg.is_none())?;
@@ -3466,18 +3576,8 @@ impl HmacReplayCache {
         if self.entries.get(&digest).is_some_and(|&exp| exp > now) {
             return false;
         }
-        while self.entries.len() >= MAX_HMAC_REPLAY_ENTRIES {
-            if let Some((oldest_key, oldest_exp)) = self.order.pop_front() {
-                if self
-                    .entries
-                    .get(&oldest_key)
-                    .is_some_and(|&exp| exp == oldest_exp)
-                {
-                    self.entries.remove(&oldest_key);
-                }
-            } else {
-                break;
-            }
+        if self.entries.len() >= MAX_HMAC_REPLAY_ENTRIES {
+            return false;
         }
         let exp = now + ttl;
         self.entries.insert(digest, exp);
@@ -3715,6 +3815,31 @@ mod tests {
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
     #[test]
+    fn hmac_replay_cache_saturation_never_evicts_live_digest() {
+        let mut cache = HmacReplayCache::default();
+        let now = Instant::now();
+        let ttl = Duration::from_secs(120);
+        for idx in 0..MAX_HMAC_REPLAY_ENTRIES {
+            let mut digest = [0u8; 32];
+            if let Some(prefix) = digest.get_mut(..8) {
+                prefix.copy_from_slice(&(idx as u64).to_le_bytes());
+            }
+            assert!(cache.check_and_insert(digest, now, ttl));
+        }
+        let mut overflow = [0u8; 32];
+        if let Some(prefix) = overflow.get_mut(..8) {
+            prefix.copy_from_slice(&(MAX_HMAC_REPLAY_ENTRIES as u64).to_le_bytes());
+        }
+        assert!(!cache.check_and_insert(overflow, now, ttl));
+        let mut original = [0u8; 32];
+        if let Some(prefix) = original.get_mut(..8) {
+            prefix.copy_from_slice(&0_u64.to_le_bytes());
+        }
+        assert!(!cache.check_and_insert(original, now, ttl));
+        assert!(cache.check_and_insert(overflow, now + ttl, ttl));
+    }
+
+    #[test]
     fn htpasswd_verifies_apr1_sha_ssha_sha256_sha512_and_bcrypt_vectors() -> TestResult {
         // Official OpenBSD / Apache / Drepper test vectors
         let htpasswd = "\
@@ -3810,6 +3935,18 @@ bcrypt_2b_72:$2b$05$puP8MvtWSQeqBStujVF1HeU5K/ifBlfFAkOsf7Mp7buorHaLfisM.
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn htpasswd_file_loader_rejects_oversized_file() -> TestResult {
+        let dir = TestTempDir::new("htpasswd_size")?;
+        let path = dir.path().join("htpasswd");
+        std::fs::write(&path, vec![b'x'; MAX_HTPASSWD_FILE_BYTES + 1])?;
+        assert!(matches!(
+            HtpasswdVerifier::from_file_blocking("realm", &path),
+            Err(AuthError::Io { .. })
+        ));
+        Ok(())
     }
 
     #[tokio::test]
@@ -4070,6 +4207,25 @@ bcrypt_2b_72:$2b$05$puP8MvtWSQeqBStujVF1HeU5K/ifBlfFAkOsf7Mp7buorHaLfisM.
             signing_input.as_bytes(),
             &sig_bytes
         ));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn jwt_key_loader_rejects_fifo_without_blocking() -> TestResult {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TestTempDir::new("jwt-key-fifo")?;
+        let fifo = dir.path().join("key.pem");
+        nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::from_bits_truncate(0o600))?;
+        let cfg = AuthJwtConfig {
+            realm: Some("test".to_owned()),
+            key_file: Some(fifo.display().to_string()),
+            ..AuthJwtConfig::default()
+        };
+        let started = Instant::now();
+        assert!(JwtAuthenticator::from_config_blocking(&cfg).is_err());
+        assert!(started.elapsed() < Duration::from_secs(1));
+        let _ = std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700));
         Ok(())
     }
 

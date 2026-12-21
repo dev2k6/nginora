@@ -990,6 +990,10 @@ const fn default_cluster_sync_interval() -> DurationSpec {
     DurationSpec::from_secs(5)
 }
 
+const fn default_send_timeout() -> DurationSpec {
+    DurationSpec::from_secs(60)
+}
+
 fn default_proxy_cache_methods() -> Vec<String> {
     vec!["GET".to_owned(), "HEAD".to_owned()]
 }
@@ -1530,6 +1534,9 @@ pub struct HttpConfig {
     pub default_type: String,
     /// MIME type mappings (`types {}`: extension -> mime type).
     pub mime_types: BTreeMap<String, String>,
+    /// Whether `types { ... }` (including empty `types { }`) was explicitly declared at `http` scope.
+    #[serde(default)]
+    pub mime_types_explicit: bool,
     /// Optional `charset` value.
     pub charset: Option<String>,
     /// Whether to emit server version tokens (`server_tokens`).
@@ -1546,6 +1553,15 @@ pub struct HttpConfig {
     pub client_header_timeout: DurationSpec,
     /// Client body read timeout (`client_body_timeout`).
     pub client_body_timeout: DurationSpec,
+    /// Downstream response write timeout (`send_timeout`).
+    #[serde(default = "default_send_timeout")]
+    pub send_timeout: DurationSpec,
+    /// Request body buffering toggle before forwarding upstream (`proxy_request_buffering`).
+    #[serde(default = "default_true")]
+    pub proxy_request_buffering: bool,
+    /// Enable chunked transfer encoding on HTTP/1.1 responses (`chunked_transfer_encoding`).
+    #[serde(default = "default_true")]
+    pub chunked_transfer_encoding: bool,
     /// Maximum client request body size (`client_max_body_size`; `0` disables check).
     pub client_max_body_size: SizeBytes,
     /// Maximum large client request header buffer budget (`large_client_header_buffers`).
@@ -1726,6 +1742,7 @@ impl Default for HttpConfig {
         Self {
             default_type: "text/plain".to_owned(),
             mime_types: BTreeMap::new(),
+            mime_types_explicit: false,
             charset: None,
             server_tokens: false,
             log_formats: BTreeMap::new(),
@@ -1734,6 +1751,9 @@ impl Default for HttpConfig {
             keepalive_requests: 1000,
             client_header_timeout: DurationSpec::from_secs(60),
             client_body_timeout: DurationSpec::from_secs(60),
+            send_timeout: default_send_timeout(),
+            proxy_request_buffering: true,
+            chunked_transfer_encoding: true,
             client_max_body_size: SizeBytes(1024 * 1024),
             large_client_header_buffers: LargeClientHeaderBuffers::default(),
             http2_max_concurrent_streams: default_http2_max_concurrent_streams(),
@@ -2289,6 +2309,30 @@ pub struct ServerConfig {
     /// HTTP trailer fields appended after chunked responses (`add_trailer`).
     #[serde(default)]
     pub add_trailers: Vec<AddTrailerDirective>,
+    /// Server-scoped downstream response write timeout (`send_timeout`).
+    #[serde(default)]
+    pub send_timeout: Option<DurationSpec>,
+    /// Server-scoped client body read timeout (`client_body_timeout`).
+    #[serde(default)]
+    pub client_body_timeout: Option<DurationSpec>,
+    /// Server-scoped request body buffering toggle (`proxy_request_buffering`).
+    #[serde(default)]
+    pub proxy_request_buffering: Option<bool>,
+    /// Server-scoped chunked transfer encoding toggle (`chunked_transfer_encoding`).
+    #[serde(default)]
+    pub chunked_transfer_encoding: Option<bool>,
+    /// Server-scoped default MIME type (`default_type`).
+    #[serde(default)]
+    pub default_type: Option<String>,
+    /// Server-scoped MIME type mappings (`types {}`); `Some(empty)` clears inherited and built-in types.
+    #[serde(default)]
+    pub mime_types: Option<BTreeMap<String, String>>,
+    /// Server-scoped compression settings (`gzip*`, `brotli`, `zstd`).
+    #[serde(default)]
+    pub compression: Option<CompressionConfig>,
+    /// Server-scoped charset override (`None` = inherit, `Some(None)` = `charset off;`).
+    #[serde(default)]
+    pub charset: Option<Option<String>>,
 }
 
 impl Default for ServerConfig {
@@ -2359,6 +2403,14 @@ impl Default for ServerConfig {
             htaccess: HtaccessConfig::default(),
             dav: DavConfig::default(),
             add_trailers: Vec::new(),
+            send_timeout: None,
+            client_body_timeout: None,
+            proxy_request_buffering: None,
+            chunked_transfer_encoding: None,
+            default_type: None,
+            mime_types: None,
+            compression: None,
+            charset: None,
         }
     }
 }
@@ -2568,6 +2620,30 @@ pub struct LocationConfig {
     /// HTTP trailer fields appended after chunked responses (`add_trailer`).
     #[serde(default)]
     pub add_trailers: Vec<AddTrailerDirective>,
+    /// Location-scoped downstream response write timeout (`send_timeout`).
+    #[serde(default)]
+    pub send_timeout: Option<DurationSpec>,
+    /// Location-scoped client body read timeout (`client_body_timeout`).
+    #[serde(default)]
+    pub client_body_timeout: Option<DurationSpec>,
+    /// Location-scoped request body buffering toggle (`proxy_request_buffering`).
+    #[serde(default)]
+    pub proxy_request_buffering: Option<bool>,
+    /// Location-scoped chunked transfer encoding toggle (`chunked_transfer_encoding`).
+    #[serde(default)]
+    pub chunked_transfer_encoding: Option<bool>,
+    /// Location-scoped default MIME type (`default_type`).
+    #[serde(default)]
+    pub default_type: Option<String>,
+    /// Location-scoped MIME type mappings (`types {}`); `Some(empty)` clears inherited and built-in types.
+    #[serde(default)]
+    pub mime_types: Option<BTreeMap<String, String>>,
+    /// Location-scoped compression settings (`gzip*`, `brotli`, `zstd`).
+    #[serde(default)]
+    pub compression: Option<CompressionConfig>,
+    /// Location-scoped charset override (`None` = inherit, `Some(None)` = `charset off;`).
+    #[serde(default)]
+    pub charset: Option<Option<String>>,
 }
 
 impl Default for LocationConfig {
@@ -2653,6 +2729,14 @@ impl Default for LocationConfig {
             htaccess: HtaccessConfig::default(),
             dav: DavConfig::default(),
             add_trailers: Vec::new(),
+            send_timeout: None,
+            client_body_timeout: None,
+            proxy_request_buffering: None,
+            chunked_transfer_encoding: None,
+            default_type: None,
+            mime_types: None,
+            compression: None,
+            charset: None,
         }
     }
 }
@@ -3228,6 +3312,54 @@ pub struct RuntimeOverlay {
     pub dynamic_servers: BTreeMap<String, Vec<DynamicUpstreamServer>>,
     /// Emergency WAF mode overrides keyed by scope (`"http"`, `"server:<name>"`, etc.).
     pub waf_mode_overrides: BTreeMap<String, WafMode>,
+}
+
+/// Maximum active WAF bans retained in a runtime overlay.
+pub const MAX_OVERLAY_IP_BANS: usize = 4_096;
+/// Maximum dynamically added upstream peers across all upstreams.
+pub const MAX_OVERLAY_DYNAMIC_SERVERS: usize = 1_024;
+/// Maximum server state overrides across all upstreams.
+pub const MAX_OVERLAY_SERVER_OVERRIDES: usize = 8_192;
+/// Maximum emergency WAF mode scopes.
+pub const MAX_OVERLAY_WAF_MODE_OVERRIDES: usize = 256;
+/// Maximum configured peers in one upstream, bounding pool and load-balancer compilation work.
+pub const MAX_UPSTREAM_PEERS: usize = 1_024;
+/// Maximum summed primary peer weight for a consistent-hash ring (160 points per weight).
+pub const MAX_CONSISTENT_HASH_TOTAL_WEIGHT: u64 = 4_096;
+
+/// Validates peer and consistent-hash limits for a fully merged runtime configuration.
+pub fn validate_upstream_runtime_limits(
+    upstreams: &BTreeMap<String, UpstreamConfig>,
+) -> Result<(), String> {
+    for (name, upstream) in upstreams {
+        if upstream.servers.len() > MAX_UPSTREAM_PEERS {
+            return Err(format!(
+                "upstream '{name}' has {} peers; maximum is {MAX_UPSTREAM_PEERS}",
+                upstream.servers.len()
+            ));
+        }
+        if matches!(
+            upstream.lb,
+            LbAlgorithm::Hash {
+                consistent: true,
+                ..
+            }
+        ) {
+            let total_weight = upstream
+                .servers
+                .iter()
+                .filter(|server| !server.backup)
+                .fold(0_u64, |total, server| {
+                    total.saturating_add(u64::from(server.weight))
+                });
+            if total_weight > MAX_CONSISTENT_HASH_TOTAL_WEIGHT {
+                return Err(format!(
+                    "consistent-hash upstream '{name}' primary weight sum {total_weight} exceeds {MAX_CONSISTENT_HASH_TOTAL_WEIGHT}"
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 impl RuntimeOverlay {

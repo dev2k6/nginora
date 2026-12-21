@@ -29,7 +29,7 @@ nginora-admin = { workspace = true, features = ["default"] }
 nginora-ast.workspace = true
 nginora-cli.workspace = true
 nginora-config.workspace = true
-nginora-conformance = { path = "crates/nginora-conformance" }
+nginora-conformance = { path = "crates/nginora-conformance", version = "0.1.6" }
 nginora-fastcgi.workspace = true
 nginora-proxy = { workspace = true, features = ["default"] }
 nginora-router.workspace = true
@@ -69,7 +69,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.5"
+version = "0.1.6"
 edition = "2024"
 rust-version = "1.88"
 license = "Apache-2.0"
@@ -98,16 +98,16 @@ strip = "none"
 
 [workspace.dependencies]
 # Internal workspace crates
-nginora-ast = { path = "crates/nginora-ast" }
-nginora-config = { path = "crates/nginora-config" }
-nginora-router = { path = "crates/nginora-router" }
-nginora-waf = { path = "crates/nginora-waf" }
-nginora-acme = { path = "crates/nginora-acme" }
-nginora-fastcgi = { path = "crates/nginora-fastcgi" }
-nginora-telemetry = { path = "crates/nginora-telemetry" }
-nginora-proxy = { path = "crates/nginora-proxy", default-features = false }
-nginora-admin = { path = "crates/nginora-admin", default-features = false }
-nginora-cli = { path = "crates/nginora-cli" }
+nginora-ast = { path = "crates/nginora-ast", version = "0.1.6" }
+nginora-config = { path = "crates/nginora-config", version = "0.1.6" }
+nginora-router = { path = "crates/nginora-router", version = "0.1.6" }
+nginora-waf = { path = "crates/nginora-waf", version = "0.1.6" }
+nginora-acme = { path = "crates/nginora-acme", version = "0.1.6" }
+nginora-fastcgi = { path = "crates/nginora-fastcgi", version = "0.1.6" }
+nginora-telemetry = { path = "crates/nginora-telemetry", version = "0.1.6" }
+nginora-proxy = { path = "crates/nginora-proxy", version = "0.1.6", default-features = false }
+nginora-admin = { path = "crates/nginora-admin", version = "0.1.6", default-features = false }
+nginora-cli = { path = "crates/nginora-cli", version = "0.1.6" }
 
 # Cloudflare Pingora (>= 0.9.1 security floor)
 pingora-core = { version = "0.9.1", default-features = false }
@@ -168,11 +168,11 @@ futures = "0.3"
 flate2 = "1"
 brotli = "7"
 zstd = "0.13"
-hickory-resolver = "0.25"
+hickory-resolver = "0.26.2"
 reqwest = { version = "0.12", default-features = false, features = ["json", "http2", "rustls-tls"] }
 
 # Observability
-prometheus = "0.13"
+prometheus = "0.14"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "fmt"] }
 

@@ -1631,7 +1631,7 @@ fn validate_regex_ir(
             DiagnosticCode::E0103,
             format!("invalid regular expression '{pattern}' in '{directive}': {err}"),
             None,
-            None,
+            Some(crate::lower::regex_error_help(pattern, directive, &err)),
         ));
     }
 }
@@ -1700,10 +1700,21 @@ fn check_aggregate_regex_sets(config: &NginoraConfig, diagnostics: &mut Vec<Diag
         }
     }
     for (addr, patterns) in vhost_patterns_by_listen {
-        if let Err(err) = regex::RegexSetBuilder::new(&patterns)
-            .size_limit(MAX_REGEX_SET_SIZE_LIMIT)
-            .dfa_size_limit(MAX_REGEX_SET_DFA_SIZE_LIMIT)
-            .build()
+        let valid_patterns: Vec<String> = patterns
+            .into_iter()
+            .filter(|p| {
+                regex::RegexBuilder::new(p)
+                    .size_limit(MAX_REGEX_SIZE_LIMIT)
+                    .dfa_size_limit(MAX_REGEX_DFA_SIZE_LIMIT)
+                    .build()
+                    .is_ok()
+            })
+            .collect();
+        if !valid_patterns.is_empty()
+            && let Err(err) = regex::RegexSetBuilder::new(&valid_patterns)
+                .size_limit(MAX_REGEX_SET_SIZE_LIMIT)
+                .dfa_size_limit(MAX_REGEX_SET_DFA_SIZE_LIMIT)
+                .build()
         {
             diagnostics.push(Diagnostic::error(
                 DiagnosticCode::E0103,
@@ -1733,8 +1744,18 @@ fn check_aggregate_regex_sets(config: &NginoraConfig, diagnostics: &mut Vec<Diag
                     stack.push((&loc.nested_locations, depth.saturating_add(1)));
                 }
             }
-            if !patterns.is_empty()
-                && let Err(err) = regex::RegexSetBuilder::new(&patterns)
+            let valid_patterns: Vec<String> = patterns
+                .into_iter()
+                .filter(|p| {
+                    regex::RegexBuilder::new(p)
+                        .size_limit(MAX_REGEX_SIZE_LIMIT)
+                        .dfa_size_limit(MAX_REGEX_DFA_SIZE_LIMIT)
+                        .build()
+                        .is_ok()
+                })
+                .collect();
+            if !valid_patterns.is_empty()
+                && let Err(err) = regex::RegexSetBuilder::new(&valid_patterns)
                     .size_limit(MAX_REGEX_SET_SIZE_LIMIT)
                     .dfa_size_limit(MAX_REGEX_SET_DFA_SIZE_LIMIT)
                     .build()
@@ -1792,6 +1813,14 @@ fn validate_upstream_map(
     upstreams: &BTreeMap<String, UpstreamConfig>,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
+    if let Err(message) = crate::validate_upstream_runtime_limits(upstreams) {
+        diagnostics.push(Diagnostic::error(
+            DiagnosticCode::E0103,
+            message,
+            None,
+            None,
+        ));
+    }
     for (up_name, up) in upstreams {
         if up.servers.is_empty() {
             diagnostics.push(Diagnostic::error(

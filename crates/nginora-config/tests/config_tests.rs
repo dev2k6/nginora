@@ -9,18 +9,84 @@ use nginora_config::{
     AuthHmacConfig, AuthJwtConfig, AutoindexFormat, ClusterConfig, CompileOptions, ConfigDiff,
     DavMethod, DiagnosticCode, DisableSymlinks, DurationSpec, DynamicUpstreamServer, GeoConfig,
     IfCondition, IpBanEntry, JsChallengeConfig, LargeClientHeaderBuffers, LbAlgorithm,
-    LocationConfig, LocationModifier, MAX_CONFIG_FILE_BYTES, MAX_GLOB_MATCHES, MapConfig,
-    NginoraConfig, OnBodyLimit, ProxyRedirectRule, RateLimitBackendConfig, RateSpec, ReloadTier,
-    RuntimeOverlay, SatisfyMode, SecretString, ServerConfig, ServerOverrideState, Severity,
-    SizeBytes, StaticCompressionMode, StreamConfig, StreamListenConfig, StreamServerConfig,
+    LocationConfig, LocationModifier, MAX_CONFIG_FILE_BYTES, MAX_CONSISTENT_HASH_TOTAL_WEIGHT,
+    MAX_GLOB_MATCHES, MAX_UPSTREAM_PEERS, MapConfig, NginoraConfig, OnBodyLimit, ProxyRedirectRule,
+    RateLimitBackendConfig, RateSpec, ReloadTier, RuntimeOverlay, SatisfyMode, SecretString,
+    ServerConfig, ServerOverrideState, Severity, SizeBytes, StaticCompressionMode, StreamConfig,
+    StreamListenConfig, StreamServerConfig, UpstreamConfig, UpstreamServerConfig,
     UpstreamServerOverride, WafConfig, WafMode, WafRuleset, WorkerProcesses, audit_file, audit_str,
     compile_from_str, compile_from_str_with_options, default_upstream_deny_cidrs, validate_file,
-    validate_file_with_options, validate_ir,
+    validate_file_with_options, validate_ir, validate_upstream_runtime_limits,
 };
 use proptest::prelude::*;
 use tempfile::TempDir;
 
 type TestResult = Result<(), String>;
+
+#[test]
+fn consistent_hash_and_upstream_peer_limits_reject_overflow_inputs() -> TestResult {
+    let too_heavy = UpstreamConfig {
+        name: "heavy".to_owned(),
+        lb: LbAlgorithm::Hash {
+            key: "$request_uri".to_owned(),
+            consistent: true,
+        },
+        servers: vec![UpstreamServerConfig {
+            addr: "127.0.0.1:9000".to_owned(),
+            weight: u32::MAX,
+            ..UpstreamServerConfig::default()
+        }],
+        ..UpstreamConfig::default()
+    };
+    assert!(
+        validate_upstream_runtime_limits(&std::collections::BTreeMap::from([(
+            "heavy".to_owned(),
+            too_heavy,
+        )]))
+        .is_err()
+    );
+
+    let too_many = UpstreamConfig {
+        name: "many".to_owned(),
+        servers: (0..=MAX_UPSTREAM_PEERS)
+            .map(|idx| UpstreamServerConfig {
+                addr: format!("127.0.0.1:{}", 9000 + idx),
+                weight: 1,
+                ..UpstreamServerConfig::default()
+            })
+            .collect(),
+        ..UpstreamConfig::default()
+    };
+    assert!(
+        validate_upstream_runtime_limits(&std::collections::BTreeMap::from([(
+            "many".to_owned(),
+            too_many,
+        )]))
+        .is_err()
+    );
+
+    let valid = UpstreamConfig {
+        name: "valid".to_owned(),
+        lb: LbAlgorithm::Hash {
+            key: "$request_uri".to_owned(),
+            consistent: true,
+        },
+        servers: vec![UpstreamServerConfig {
+            addr: "127.0.0.1:9000".to_owned(),
+            weight: u32::try_from(MAX_CONSISTENT_HASH_TOTAL_WEIGHT).map_err(|e| e.to_string())?,
+            ..UpstreamServerConfig::default()
+        }],
+        ..UpstreamConfig::default()
+    };
+    assert!(
+        validate_upstream_runtime_limits(&std::collections::BTreeMap::from([(
+            "valid".to_owned(),
+            valid,
+        )]))
+        .is_ok()
+    );
+    Ok(())
+}
 
 #[test]
 fn reference_nginora_conf_compiles_and_passes_strict_audit() -> TestResult {
@@ -660,7 +726,7 @@ fn runtime_overlay_deterministic_merge_expiry_and_atomic_0600_persistence() -> T
         expires_at_unix: Some(2_000),
         reason: "credential stuffing".to_owned(),
         created_by: "uid:0".to_owned(),
-    });
+    })?;
     overlay.upsert_ip_ban(IpBanEntry {
         cidr: "203.0.113.9/32"
             .parse::<IpNet>()
@@ -668,7 +734,7 @@ fn runtime_overlay_deterministic_merge_expiry_and_atomic_0600_persistence() -> T
         expires_at_unix: Some(500),
         reason: "old ban".to_owned(),
         created_by: "uid:0".to_owned(),
-    });
+    })?;
 
     overlay.add_dynamic_server(
         "api",
@@ -685,8 +751,8 @@ fn runtime_overlay_deterministic_merge_expiry_and_atomic_0600_persistence() -> T
             weight: Some(1),
             state: ServerOverrideState::Down,
         },
-    );
-    overlay.set_waf_mode_override("server:api.example.com:location:/login", WafMode::Block);
+    )?;
+    overlay.set_waf_mode_override("server:api.example.com:location:/login", WafMode::Block)?;
 
     let effective = overlay.apply(&base, 1_000);
     assert_eq!(
@@ -737,6 +803,122 @@ fn runtime_overlay_deterministic_merge_expiry_and_atomic_0600_persistence() -> T
 
     let loaded = RuntimeOverlay::load_from_file(&overlay_path).map_err(|e| e.to_string())?;
     assert_eq!(loaded, overlay);
+    Ok(())
+}
+
+#[test]
+fn runtime_overlay_cardinality_limits_are_enforced() -> TestResult {
+    let mut dynamic = RuntimeOverlay::default();
+    for idx in 0..nginora_config::MAX_OVERLAY_DYNAMIC_SERVERS {
+        let addr = format!(
+            "10.{}.{}.{}:8080",
+            (idx >> 16) & 255,
+            (idx >> 8) & 255,
+            idx & 255
+        );
+        dynamic.add_dynamic_server(
+            "api",
+            DynamicUpstreamServer {
+                addr,
+                weight: 1,
+                backup: false,
+            },
+        )?;
+    }
+    assert!(
+        dynamic
+            .add_dynamic_server(
+                "api",
+                DynamicUpstreamServer {
+                    addr: "192.0.2.1:8080".to_owned(),
+                    weight: 1,
+                    backup: false,
+                }
+            )
+            .is_err()
+    );
+    assert!(
+        dynamic
+            .add_dynamic_server(
+                "api",
+                DynamicUpstreamServer {
+                    addr: "10.0.0.0:8080".to_owned(),
+                    weight: 2,
+                    backup: true,
+                }
+            )
+            .is_ok()
+    );
+
+    let mut overrides = RuntimeOverlay::default();
+    for idx in 0..nginora_config::MAX_OVERLAY_SERVER_OVERRIDES {
+        overrides.set_server_override(
+            "api",
+            format!("peer-{idx}"),
+            UpstreamServerOverride::default(),
+        )?;
+    }
+    assert!(
+        overrides
+            .set_server_override("api", "overflow", UpstreamServerOverride::default())
+            .is_err()
+    );
+    assert!(
+        overrides
+            .set_server_override("api", "peer-0", UpstreamServerOverride::default())
+            .is_ok()
+    );
+
+    let mut modes = RuntimeOverlay::default();
+    for idx in 0..nginora_config::MAX_OVERLAY_WAF_MODE_OVERRIDES {
+        modes.set_waf_mode_override(format!("scope-{idx}"), WafMode::Block)?;
+    }
+    assert!(
+        modes
+            .set_waf_mode_override("overflow", WafMode::Block)
+            .is_err()
+    );
+    assert!(modes.set_waf_mode_override("scope-0", WafMode::Off).is_ok());
+
+    let mut overlay = RuntimeOverlay::default();
+    for idx in 0..nginora_config::MAX_OVERLAY_IP_BANS {
+        let addr = format!(
+            "10.{}.{}.{}",
+            (idx >> 16) & 255,
+            (idx >> 8) & 255,
+            idx & 255
+        );
+        overlay.upsert_ip_ban(IpBanEntry {
+            cidr: format!("{addr}/32")
+                .parse::<IpNet>()
+                .map_err(|err| err.to_string())?,
+            expires_at_unix: None,
+            reason: String::new(),
+            created_by: String::new(),
+        })?;
+    }
+    assert_eq!(overlay.ip_bans.len(), nginora_config::MAX_OVERLAY_IP_BANS);
+    let overflow = IpBanEntry {
+        cidr: "192.0.2.1/32"
+            .parse::<IpNet>()
+            .map_err(|err| err.to_string())?,
+        expires_at_unix: None,
+        reason: String::new(),
+        created_by: String::new(),
+    };
+    assert!(overlay.upsert_ip_ban(overflow).is_err());
+    overlay.ip_bans.insert(
+        "192.0.2.1/32".to_owned(),
+        IpBanEntry {
+            cidr: "192.0.2.1/32"
+                .parse::<IpNet>()
+                .map_err(|err| err.to_string())?,
+            expires_at_unix: None,
+            reason: String::new(),
+            created_by: String::new(),
+        },
+    );
+    assert!(overlay.validate_limits().is_err());
     Ok(())
 }
 
@@ -1137,12 +1319,13 @@ fn sec_019_023_025_029_043_047_058_059_waf_headers_geo_redis_and_overlay() -> Te
             .any(|d| d.code == DiagnosticCode::W0220 && d.severity == Severity::Warning)
     );
 
-    // NGN-SEC-058: set_real_ip_from / real_ip_header / gzip inside server or location rejected (NGN-E0101)
+    // NGN-SEC-058: set_real_ip_from / real_ip_header inside server or location (and gzip in main) rejected (NGN-E0101);
+    // gzip in server/location is supported since v0.1.6.
     for misplaced in [
         "http { server { listen 80; set_real_ip_from 10.0.0.0/8; } }",
         "http { server { listen 80; real_ip_header X-Forwarded-For; } }",
         "http { server { listen 80; location / { set_real_ip_from 10.0.0.0/8; } } }",
-        "http { server { listen 80; location / { gzip on; } } }",
+        "gzip on;",
     ] {
         let Err(errs) = compile_from_str(misplaced) else {
             return Err(format!("expected NGN-E0101 for: {misplaced}"));
@@ -1234,7 +1417,7 @@ fn sec_019_023_025_029_043_047_058_059_waf_headers_geo_redis_and_overlay() -> Te
 
     // NGN-SEC-023 & NGN-SEC-059: RuntimeOverlay 4-tier specificity + explicit child mode preservation
     let mut http_overlay = RuntimeOverlay::default();
-    http_overlay.set_waf_mode_override("http", WafMode::Block);
+    http_overlay.set_waf_mode_override("http", WafMode::Block)?;
     let merged_http = http_overlay.apply(&out.config, 1_000);
     let m_srv = merged_http.http.servers.first().ok_or("m_srv")?;
     assert_eq!(
@@ -1262,8 +1445,8 @@ fn sec_019_023_025_029_043_047_058_059_waf_headers_geo_redis_and_overlay() -> Te
     );
 
     let mut prec_overlay = RuntimeOverlay::default();
-    prec_overlay.set_waf_mode_override("server:api.example.com", WafMode::Off);
-    prec_overlay.set_waf_mode_override("location:/admin", WafMode::Block);
+    prec_overlay.set_waf_mode_override("server:api.example.com", WafMode::Off)?;
+    prec_overlay.set_waf_mode_override("location:/admin", WafMode::Block)?;
     let merged_prec = prec_overlay.apply(&out.config, 1_000);
     let p_srv = merged_prec.http.servers.first().ok_or("p_srv")?;
     assert_eq!(
@@ -2892,6 +3075,535 @@ fn stream_map_directive_validation_and_namespace_isolation() -> TestResult {
     }
     "#;
     assert!(compile_from_str(bad_rx_conf).is_err());
+
+    Ok(())
+}
+
+#[test]
+fn stage1_timeouts_buffering_chunked_inheritance_and_tier1_diff() -> TestResult {
+    // Defaults when omitted
+    let defaults = compile_from_str("http { server { listen 80; location / { return 200; } } }")
+        .map_err(|d| format!("{d:?}"))?
+        .config;
+    assert_eq!(defaults.http.send_timeout, DurationSpec::from_secs(60));
+    assert!(defaults.http.proxy_request_buffering);
+    assert!(defaults.http.chunked_transfer_encoding);
+    assert!(!defaults.http.mime_types_explicit);
+    let def_srv = defaults.http.servers.first().ok_or("def_srv")?;
+    assert_eq!(def_srv.send_timeout, None);
+    assert_eq!(def_srv.client_body_timeout, None);
+    assert_eq!(def_srv.proxy_request_buffering, None);
+    assert_eq!(def_srv.chunked_transfer_encoding, None);
+    let def_loc = def_srv.locations.first().ok_or("def_loc")?;
+    assert_eq!(def_loc.send_timeout, None);
+    assert_eq!(def_loc.proxy_request_buffering, None);
+    assert_eq!(def_loc.chunked_transfer_encoding, None);
+
+    // Declared across http -> server -> location -> nested location
+    let conf = r#"
+    http {
+        send_timeout 120s;
+        proxy_request_buffering off;
+        chunked_transfer_encoding off;
+        server {
+            listen 80;
+            location /inherit {
+                proxy_pass http://127.0.0.1:8080;
+            }
+            location /override {
+                send_timeout 300s;
+                proxy_request_buffering on;
+                chunked_transfer_encoding on;
+                proxy_pass http://127.0.0.1:8080;
+                location /override/nested {
+                    send_timeout 45s;
+                    proxy_pass http://127.0.0.1:8080;
+                }
+            }
+        }
+    }
+    "#;
+    let cfg = compile_from_str(conf).map_err(|d| format!("{d:?}"))?.config;
+    assert_eq!(cfg.http.send_timeout, DurationSpec::from_secs(120));
+    assert!(!cfg.http.proxy_request_buffering);
+    assert!(!cfg.http.chunked_transfer_encoding);
+
+    let srv = cfg.http.servers.first().ok_or("srv")?;
+    assert_eq!(srv.send_timeout, None);
+    assert_eq!(srv.proxy_request_buffering, None);
+    assert_eq!(srv.chunked_transfer_encoding, None);
+
+    let loc_inherit = srv
+        .locations
+        .iter()
+        .find(|l| l.pattern == "/inherit")
+        .ok_or("loc_inherit")?;
+    assert_eq!(loc_inherit.send_timeout, None);
+    assert_eq!(loc_inherit.proxy_request_buffering, None);
+    assert_eq!(loc_inherit.chunked_transfer_encoding, None);
+
+    let loc_override = srv
+        .locations
+        .iter()
+        .find(|l| l.pattern == "/override")
+        .ok_or("loc_override")?;
+    assert_eq!(
+        loc_override.send_timeout,
+        Some(DurationSpec::from_secs(300))
+    );
+    assert_eq!(loc_override.proxy_request_buffering, Some(true));
+    assert_eq!(loc_override.chunked_transfer_encoding, Some(true));
+
+    let nested = loc_override.nested_locations.first().ok_or("nested")?;
+    assert_eq!(nested.send_timeout, Some(DurationSpec::from_secs(45)));
+    assert_eq!(nested.proxy_request_buffering, None);
+    assert_eq!(nested.chunked_transfer_encoding, None);
+
+    // Invalid argument values produce NGN-E0103
+    for bad in [
+        "http { send_timeout bogus; }",
+        "http { proxy_request_buffering maybe; }",
+        "http { chunked_transfer_encoding invalid; }",
+        "http { server { listen 80; location / { send_timeout notatime; } } }",
+    ] {
+        let errs = compile_from_str(bad)
+            .err()
+            .ok_or_else(|| format!("expected error for {bad}"))?;
+        assert!(
+            errs.iter().any(|d| d.code == DiagnosticCode::E0103),
+            "expected NGN-E0103 for {bad}, got {errs:?}"
+        );
+    }
+
+    // Misplaced in main produces NGN-E0101
+    for misplaced in [
+        "send_timeout 30s;",
+        "proxy_request_buffering off;",
+        "chunked_transfer_encoding off;",
+    ] {
+        let errs = compile_from_str(misplaced)
+            .err()
+            .ok_or_else(|| format!("expected error for {misplaced}"))?;
+        assert!(
+            errs.iter().any(|d| d.code == DiagnosticCode::E0101),
+            "expected NGN-E0101 for {misplaced}, got {errs:?}"
+        );
+    }
+
+    // All new Stage 1 fields are Tier-1 soft-reloadable
+    let diff = ConfigDiff::classify(&defaults, &cfg);
+    assert_eq!(diff.tier, ReloadTier::Tier1Soft, "diff: {diff:?}");
+    assert!(diff.tier2_reasons.is_empty());
+
+    // Changing only new server/location fields (types, default_type, charset, compression, client_body_timeout) is also Tier-1
+    let mut tweaked = defaults.clone();
+    tweaked.http.mime_types_explicit = true;
+    tweaked.http.send_timeout = DurationSpec::from_secs(90);
+    tweaked.http.proxy_request_buffering = false;
+    tweaked.http.chunked_transfer_encoding = false;
+    let s = tweaked.http.servers.first_mut().ok_or("s")?;
+    s.default_type = Some("application/octet-stream".to_owned());
+    s.charset = Some(Some("utf-8".to_owned()));
+    s.client_body_timeout = Some(DurationSpec::from_secs(30));
+    s.mime_types = Some(std::collections::BTreeMap::new());
+    let l = s.locations.first_mut().ok_or("l")?;
+    l.charset = Some(None);
+    l.compression = Some(nginora_config::CompressionConfig::default());
+    let diff2 = ConfigDiff::classify(&defaults, &tweaked);
+    assert_eq!(diff2.tier, ReloadTier::Tier1Soft, "diff2: {diff2:?}");
+
+    Ok(())
+}
+
+#[test]
+fn stage1_types_default_type_charset_timeout_and_compression_in_server_and_location() -> TestResult
+{
+    let conf = r#"
+    http {
+        default_type application/octet-stream;
+        charset utf-8;
+        types {
+            text/plain txt log;
+        }
+        types {
+            application/json json;
+        }
+        gzip on;
+        gzip_comp_level 5;
+        gzip_min_length 512;
+        gzip_vary on;
+        gzip_types text/plain application/json;
+        brotli on;
+        zstd on;
+
+        server {
+            listen 80;
+            default_type text/html;
+            charset iso-8859-1;
+            client_body_timeout 45s;
+            types {
+                text/css CSS;
+            }
+            types {
+                application/javascript js;
+            }
+            gzip_comp_level 7;
+
+            location /inherit_srv {
+                proxy_pass http://127.0.0.1:8080;
+            }
+
+            location /clear_types {
+                types { }
+                default_type "text/markdown; charset=utf-8";
+                charset off;
+                client_body_timeout 120s;
+                gzip off;
+                return 200 "hello";
+
+                location /clear_types/nested {
+                    brotli off;
+                    zstd off;
+                    return 200 "nested";
+                }
+            }
+        }
+    }
+    "#;
+
+    let out = compile_from_str(conf).map_err(|d| format!("compile failed: {d:?}"))?;
+    assert!(
+        !out.diagnostics
+            .iter()
+            .any(|d| d.code == DiagnosticCode::E0101),
+        "unexpected NGN-E0101: {:?}",
+        out.diagnostics
+    );
+
+    let http = &out.config.http;
+    assert!(http.mime_types_explicit);
+    assert_eq!(
+        http.mime_types.get("txt").map(String::as_str),
+        Some("text/plain")
+    );
+    assert_eq!(
+        http.mime_types.get("log").map(String::as_str),
+        Some("text/plain")
+    );
+    assert_eq!(
+        http.mime_types.get("json").map(String::as_str),
+        Some("application/json")
+    );
+    assert_eq!(http.default_type, "application/octet-stream");
+    assert_eq!(http.charset.as_deref(), Some("utf-8"));
+    assert!(http.compression.gzip);
+    assert_eq!(http.compression.gzip_comp_level, 5);
+    assert_eq!(http.compression.gzip_min_length, 512);
+    assert!(http.compression.gzip_vary);
+    assert!(http.compression.brotli);
+    assert!(http.compression.zstd);
+
+    let srv = http.servers.first().ok_or("srv")?;
+    assert_eq!(srv.default_type.as_deref(), Some("text/html"));
+    assert_eq!(srv.charset, Some(Some("iso-8859-1".to_owned())));
+    assert_eq!(srv.client_body_timeout, Some(DurationSpec::from_secs(45)));
+    let srv_types = srv.mime_types.as_ref().ok_or("srv mime_types")?;
+    // Server types{} replaced http types{}, and two server types{} blocks merged.
+    assert!(!srv_types.contains_key("txt"));
+    assert_eq!(srv_types.get("css").map(String::as_str), Some("text/css"));
+    assert_eq!(
+        srv_types.get("js").map(String::as_str),
+        Some("application/javascript")
+    );
+    let srv_comp = srv.compression.as_ref().ok_or("srv compression")?;
+    // Field-level override preserves parent compression fields
+    assert!(srv_comp.gzip);
+    assert_eq!(srv_comp.gzip_comp_level, 7);
+    assert_eq!(srv_comp.gzip_min_length, 512);
+    assert!(srv_comp.gzip_vary);
+    assert!(srv_comp.brotli);
+    assert!(srv_comp.zstd);
+
+    let loc_inherit = srv
+        .locations
+        .iter()
+        .find(|l| l.pattern == "/inherit_srv")
+        .ok_or("loc_inherit")?;
+    assert_eq!(loc_inherit.default_type, None);
+    assert_eq!(loc_inherit.mime_types, None);
+    assert_eq!(loc_inherit.charset, None);
+    assert_eq!(loc_inherit.client_body_timeout, None);
+    assert_eq!(loc_inherit.compression, None);
+
+    let loc_clear = srv
+        .locations
+        .iter()
+        .find(|l| l.pattern == "/clear_types")
+        .ok_or("loc_clear")?;
+    assert_eq!(
+        loc_clear.mime_types,
+        Some(std::collections::BTreeMap::new())
+    );
+    assert_eq!(
+        loc_clear.default_type.as_deref(),
+        Some("text/markdown; charset=utf-8")
+    );
+    assert_eq!(loc_clear.charset, Some(None));
+    assert_eq!(
+        loc_clear.client_body_timeout,
+        Some(DurationSpec::from_secs(120))
+    );
+    let loc_comp = loc_clear.compression.as_ref().ok_or("loc_comp")?;
+    assert!(!loc_comp.gzip);
+    assert_eq!(loc_comp.gzip_comp_level, 7);
+    assert_eq!(loc_comp.gzip_min_length, 512);
+    assert!(loc_comp.brotli);
+    assert!(loc_comp.zstd);
+
+    let nested = loc_clear.nested_locations.first().ok_or("nested")?;
+    let nested_comp = nested.compression.as_ref().ok_or("nested_comp")?;
+    assert!(!nested_comp.gzip);
+    assert_eq!(nested_comp.gzip_comp_level, 7);
+    assert!(!nested_comp.brotli);
+    assert!(!nested_comp.zstd);
+
+    // Empty `types { }` at http scope marks mime_types_explicit = true cleanly
+    let empty_http = compile_from_str("http { types { } }").map_err(|d| format!("{d:?}"))?;
+    assert!(empty_http.config.http.mime_types_explicit);
+    assert!(empty_http.config.http.mime_types.is_empty());
+    assert!(empty_http.diagnostics.is_empty());
+
+    Ok(())
+}
+
+#[test]
+fn stage1_lookaround_regex_emits_tailored_miette_hint_without_duplicate_aggregate_error()
+-> TestResult {
+    // 1. Dotfile / well-known negative lookahead idiom
+    let dotfile_conf = r#"
+    http {
+        server {
+            listen 80;
+            location ~ /\.(?!well-known) {
+                deny all;
+            }
+        }
+    }
+    "#;
+    let Err(fail) = compile_from_str_with_options(dotfile_conf, &CompileOptions::default()) else {
+        return Err("expected lookahead regex error".to_owned());
+    };
+    let e0103s: Vec<_> = fail
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == DiagnosticCode::E0103)
+        .collect();
+    assert_eq!(
+        e0103s.len(),
+        1,
+        "expected exactly 1 NGN-E0103 (no duplicate unspanned aggregate error), got {e0103s:?}"
+    );
+    let rendered = fail.render_miette();
+    assert!(rendered.contains("NGN-E0103"), "rendered:\n{rendered}");
+    assert!(
+        rendered.contains("location ^~ /.well-known/"),
+        "rendered:\n{rendered}"
+    );
+    assert!(
+        rendered.contains("location ~ /\\."),
+        "rendered:\n{rendered}"
+    );
+    assert!(
+        rendered.contains("docs/CONFIG_SYNTAX_AND_NGINX_COMPAT.md"),
+        "rendered:\n{rendered}"
+    );
+
+    // 2. General negative lookahead in location
+    let general_neg = r#"
+    http {
+        server {
+            listen 80;
+            location ~ ^/api/(?!health$) {
+                proxy_pass http://127.0.0.1:8080;
+            }
+        }
+    }
+    "#;
+    let Err(fail_neg) = compile_from_str_with_options(general_neg, &CompileOptions::default())
+    else {
+        return Err("expected general negative lookahead error".to_owned());
+    };
+    assert_eq!(fail_neg.diagnostics.len(), 1);
+    let rendered_neg = fail_neg.render_miette();
+    assert!(
+        rendered_neg.contains("location ^~ /health$"),
+        "rendered:\n{rendered_neg}"
+    );
+    assert!(
+        rendered_neg.contains("docs/CONFIG_SYNTAX_AND_NGINX_COMPAT.md"),
+        "rendered:\n{rendered_neg}"
+    );
+
+    // 3. Positive lookahead and negative lookbehind
+    for pat in ["^/api/(?=v[0-9]+)", "(?<!foo)bar"] {
+        let conf = format!("http {{ server {{ listen 80; location ~ {pat} {{ return 200; }} }} }}");
+        let Err(f) = compile_from_str_with_options(&conf, &CompileOptions::default()) else {
+            return Err(format!("expected look-around error for {pat}"));
+        };
+        assert_eq!(
+            f.diagnostics.len(),
+            1,
+            "unexpected dup for {pat}: {:?}",
+            f.diagnostics
+        );
+        let r = f.render_miette();
+        assert!(r.contains("look-around"), "rendered:\n{r}");
+        assert!(
+            r.contains("docs/CONFIG_SYNTAX_AND_NGINX_COMPAT.md"),
+            "rendered:\n{r}"
+        );
+    }
+
+    // 4. validate_ir path uses regex_error_help and avoids duplicate aggregate error
+    let mut ir = NginoraConfig::default();
+    let mut srv = ServerConfig::default();
+    let loc = LocationConfig {
+        modifier: LocationModifier::RegexCaseSensitive,
+        pattern: "/\\.(?!well-known)".to_owned(),
+        ..LocationConfig::default()
+    };
+    srv.locations.push(loc);
+    ir.http.servers.push(srv);
+    let ir_diags = validate_ir(&ir);
+    assert_eq!(ir_diags.len(), 1, "ir_diags: {ir_diags:?}");
+    let help = ir_diags
+        .first()
+        .and_then(|d| d.help.as_deref())
+        .ok_or("missing help")?;
+    assert!(help.contains("location ^~ /.well-known/"), "help: {help}");
+
+    Ok(())
+}
+
+#[test]
+fn stage1_zylno_prod_style_multi_snippet_config_compiles_cleanly() -> TestResult {
+    let dir = TempDir::new().map_err(|e| e.to_string())?;
+    let snippets = dir.path().join("snippets");
+    std::fs::create_dir_all(&snippets).map_err(|e| e.to_string())?;
+
+    std::fs::write(
+        snippets.join("sse.conf"),
+        r#"
+        proxy_http_version 1.1;
+        proxy_buffering off;
+        proxy_request_buffering off;
+        chunked_transfer_encoding on;
+        send_timeout 3600s;
+        proxy_read_timeout 3600s;
+        "#,
+    )
+    .map_err(|e| e.to_string())?;
+
+    std::fs::write(
+        snippets.join("document.conf"),
+        r#"
+        types { }
+        default_type "text/markdown; charset=utf-8";
+        "#,
+    )
+    .map_err(|e| e.to_string())?;
+
+    let prod_conf = dir.path().join("prod.conf");
+    std::fs::write(
+        &prod_conf,
+        r#"
+        http {
+            gzip on;
+            gzip_comp_level 6;
+            gzip_vary on;
+            gzip_types text/plain text/css application/json;
+            send_timeout 60s;
+
+            server {
+                listen 80;
+                server_name app.zylno.test;
+
+                location ^~ /.well-known/ {
+                    root /var/www/acme;
+                }
+
+                location /events {
+                    include snippets/sse.conf;
+                    proxy_pass http://127.0.0.1:8080;
+                }
+
+                location /upload {
+                    client_max_body_size 52m;
+                    client_body_timeout 60s;
+                    proxy_request_buffering off;
+                    gzip off;
+                    proxy_pass http://127.0.0.1:8080;
+                }
+
+                location /docs/ {
+                    include snippets/document.conf;
+                    root /var/www/docs;
+                }
+            }
+        }
+        "#,
+    )
+    .map_err(|e| e.to_string())?;
+
+    let out = validate_file(&prod_conf).map_err(|e| format!("{e:?}"))?;
+    let errs: Vec<_> = out
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == Severity::Error)
+        .collect();
+    assert!(errs.is_empty(), "unexpected errors: {errs:?}");
+
+    let srv = out.config.http.servers.first().ok_or("srv")?;
+
+    let sse = srv
+        .locations
+        .iter()
+        .find(|l| l.pattern == "/events")
+        .ok_or("sse")?;
+    assert_eq!(sse.proxy_buffering, Some(false));
+    assert_eq!(sse.proxy_request_buffering, Some(false));
+    assert_eq!(sse.chunked_transfer_encoding, Some(true));
+    assert_eq!(sse.send_timeout, Some(DurationSpec::from_secs(3600)));
+
+    let upload = srv
+        .locations
+        .iter()
+        .find(|l| l.pattern == "/upload")
+        .ok_or("upload")?;
+    assert_eq!(
+        upload.client_max_body_size,
+        Some(SizeBytes(52 * 1024 * 1024))
+    );
+    assert_eq!(
+        upload.client_body_timeout,
+        Some(DurationSpec::from_secs(60))
+    );
+    assert_eq!(upload.proxy_request_buffering, Some(false));
+    let up_comp = upload.compression.as_ref().ok_or("up_comp")?;
+    assert!(!up_comp.gzip);
+    assert_eq!(up_comp.gzip_comp_level, 6);
+    assert!(up_comp.gzip_vary);
+
+    let docs = srv
+        .locations
+        .iter()
+        .find(|l| l.pattern == "/docs/")
+        .ok_or("docs")?;
+    assert_eq!(docs.mime_types, Some(std::collections::BTreeMap::new()));
+    assert_eq!(
+        docs.default_type.as_deref(),
+        Some("text/markdown; charset=utf-8")
+    );
 
     Ok(())
 }

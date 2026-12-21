@@ -5,7 +5,7 @@
 //! (`NGN-SEC-050`).
 
 use std::fmt;
-use std::fs::File;
+use std::fs::OpenOptions;
 use std::io::Read;
 use std::net::IpAddr;
 #[cfg(unix)]
@@ -383,9 +383,40 @@ impl JsChallengeEngine {
                     "js_challenge secret_file exceeds maximum size of {MAX_CHALLENGE_SECRET_FILE_BYTES} bytes"
                 )));
             }
-            let file = File::open(secret_path).map_err(|e| {
+            let mut options = OpenOptions::new();
+            options.read(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.custom_flags(
+                    nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK | nix::libc::O_CLOEXEC,
+                );
+            }
+            let file = options.open(secret_path).map_err(|e| {
                 WafError::InvalidSecret(format!("failed opening js_challenge secret_file: {e}"))
             })?;
+            let opened = file.metadata().map_err(|e| {
+                WafError::InvalidSecret(format!("failed inspecting js_challenge secret_file: {e}"))
+            })?;
+            if !opened.is_file() {
+                return Err(WafError::InvalidSecret(
+                    "js_challenge secret_file must be a regular file".to_owned(),
+                ));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if opened.dev() != meta.dev() || opened.ino() != meta.ino() {
+                    return Err(WafError::InvalidSecret(
+                        "js_challenge secret_file changed during validation".to_owned(),
+                    ));
+                }
+            }
+            if opened.len() > MAX_CHALLENGE_SECRET_FILE_BYTES as u64 {
+                return Err(WafError::InvalidSecret(format!(
+                    "js_challenge secret_file exceeds maximum size of {MAX_CHALLENGE_SECRET_FILE_BYTES} bytes"
+                )));
+            }
             let mut raw = String::new();
             let read_cap = (MAX_CHALLENGE_SECRET_FILE_BYTES as u64).saturating_add(1);
             file.take(read_cap).read_to_string(&mut raw).map_err(|e| {

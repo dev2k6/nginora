@@ -23,9 +23,9 @@ pub mod x509;
 
 pub use challenge::{
     ACME_HTTP01_PREFIX, ACME_TLS_ALPN_NAME, ACME_TLS_ALPN_PROTOCOL, Alpn01ChallengeMap,
-    Alpn01ValidationCert, Http01ChallengeMap, ID_PE_ACME_IDENTIFIER_OID, extract_http01_token,
-    generate_tls_alpn01_cert, generate_tls_alpn01_cert_async, is_valid_acme_token,
-    normalize_sni_domain,
+    Alpn01ValidationCert, Http01ChallengeMap, ID_PE_ACME_IDENTIFIER_OID, MAX_HTTP01_CHALLENGES,
+    extract_http01_token, generate_tls_alpn01_cert, generate_tls_alpn01_cert_async,
+    is_valid_acme_token, normalize_sni_domain,
 };
 pub use client::{
     AcmeHttpClientFactory, AcmeOrderClient, ExternalAccountBindingConfig, InstantAcmeClient,

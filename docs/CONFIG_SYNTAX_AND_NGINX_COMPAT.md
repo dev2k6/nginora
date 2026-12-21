@@ -190,6 +190,32 @@ Nginx's `if` directive inside `location` creates an implicit pseudo-location tha
 - Execution model: `if` executes strictly as an ordered guard predicate during the rewrite/policy phase of the **same** matched `location` without creating a hidden sub-location or discarding parent `try_files`/`proxy_pass` settings.
 - Unsupported side-effecting block directives inside `if` (e.g., nesting `proxy_pass` inside `if`) fail validation with `NGN-E0130` and recommend a clean `map` + upstream variable or dedicated `location`.
 
+### 4.6 Regular Expression Engine & Migrating PCRE Look-Around Patterns
+Nginora uses Rust's linear-time `regex` crate (NFA/DFA with guaranteed $O(n)$ matching) rather than PCRE backtracking across `server_name`, `location ~`/`~*`, `rewrite`, `map`, and WAF rules. This eliminates ReDoS attack surfaces by construction, at the intentional trade-off of rejecting non-regular PCRE constructs—look-ahead (`(?=...)`, `(?!...)`), look-behind (`(?<=...)`, `(?<!...)`), and backreferences—at config load time with **`NGN-E0103`** and a **pattern-aware auto-hint** (without duplicate unspanned aggregate regex errors).
+
+#### Migrating Negative Look-Ahead Dotfile Exclusions (`/\.(?!well-known)`)
+The most common real-world Nginx look-ahead blocks dotfiles while exempting ACME/security endpoints under `/.well-known/`. Rewrite it using Nginx's 5-tier `location` precedence (§4.3):
+
+```nginx
+# Before (PCRE negative lookahead — rejected with NGN-E0103 + auto-hint):
+# location ~ /\.(?!well-known) { deny all; }
+
+# After (exact Nginx 5-tier precedence — linear-time, ReDoS-free):
+location ^~ /.well-known/ {
+    allow all;
+}
+location ~ /\. {
+    deny all;
+}
+```
+
+**Why this works**: In §4.3 Step 3, a preferential prefix (`^~`) immediately short-circuits regex evaluation when it is the longest matching prefix. Any request under `/.well-known/` matches `location ^~ /.well-known/` and stops **before** `location ~ /\.` is ever tested, while all other dotfiles (`.env`, `.git`, `.htaccess`) fall through to `location ~ /\.` and are denied.
+
+#### General Pattern for `(?!...)` Exclusions
+- **Prefix exclusions**: Split the excluded path into a `location ^~ /excluded-prefix/` block (placing the allow/proxy behavior inside it), followed by the broader `location ~` regex block.
+- **Exact-path exclusions**: Use `location = /exact-path` (§4.3 Step 1, evaluated before both prefix and regex locations) followed by the broader `location ~` block.
+- **Positive look-around / backreferences**: Replace with explicit character classes, capture groups tested via `map`/`if`, or split into dedicated `location` blocks so every rule compiles in guaranteed linear time.
+
 ---
 
 ## 5. Built-in Nginx Variables Reference
@@ -211,15 +237,15 @@ All variables are resolved via a zero-allocation `VarId` enum (`64` built-in var
 
 ## 6. Nginx Directive Compatibility Matrix
 
-> For the detailed code-verified `v0.1.5` audit (including all 35 `NGN-*` codes, 17 Prometheus metrics, and 33+ Admin API / Dashboard routes), see [COMPATIBILITY_REPORT.md](COMPATIBILITY_REPORT.md).
+> For the detailed code-verified `v0.1.6` audit (including all 35 `NGN-*` codes, 17 Prometheus metrics, and 33+ Admin API / Dashboard routes), see [COMPATIBILITY_REPORT.md](COMPATIBILITY_REPORT.md).
 
 - **Tier 1 (Full Parity)**: Parsed, validated, compiled, and verified by conformance + differential tests against `nginx:stable`.
 - **Tier 2 (Extended)**: Full Nginx behavior PLUS Nginora enhancements (backward compatible).
 - **Tier 3 (Compat No-Op)**: Accepted cleanly without breaking drop-in `nginx.conf` files; emits info diagnostic (`NGN-I0301`) explaining Pingora handles it automatically.
 - **Unsupported**: Rejected cleanly with `NGN-E0199` + exact migration hint.
-- **`v0.1.5` Status Badges**: `Supported` (implemented & tested), `Partial` (core implemented; listed buffer/legacy sub-directives currently Tier-3 compat no-ops), `Compat No-Op` (`NGN-I0301`), `Unsupported` (`NGN-E0199`).
+- **`v0.1.6` Status Badges**: `Supported` (implemented & tested), `Partial` (core implemented; listed buffer/legacy sub-directives currently Tier-3 compat no-ops), `Compat No-Op` (`NGN-I0301`), `Unsupported` (`NGN-E0199`).
 
-| Context | Directive | Tier | `v0.1.5` Status | Notes / Nginora Behavior |
+| Context | Directive | Tier | `v0.1.6` Status | Notes / Nginora Behavior |
 | :--- | :--- | :-: | :-: | :--- |
 | `main` | `worker_processes` | Tier 1 | **Supported** | Integer or `auto` → sets Pingora `threads` |
 | `main` | `user` | Tier 1 | **Supported** | Drops privileges after binding ports |
@@ -232,11 +258,13 @@ All variables are resolved via a zero-allocation `VarId` enum (`64` built-in var
 | `main` | `load_module` | Unsupported | **Unsupported** | `NGN-E0199`: C `.so` modules unsupported; use native Nginora blocks or `wasm_filter` |
 | `events` | `worker_connections` | Tier 1 | **Supported** | Maps to per-listener max concurrent connections budget |
 | `events` | `use`, `multi_accept`, `accept_mutex` | Tier 3 | **Compat No-Op** | Accepted (`NGN-I0301`); Tokio epoll/kqueue handles natively |
-| `http` | `default_type`, `types {}`, `charset` | Tier 1 | **Supported** | MIME table (`text/plain` default + C Nginx `ngx_http_core_default_types` parity) & response charset |
+| `http` / `server` / `location` | `default_type`, `types {}`, `charset` | Tier 1 | **Supported** | MIME table (`text/plain` default + C Nginx `ngx_http_core_default_types` parity) & response charset (`charset off;` supported); an empty `types { }` clears the inherited & built-in MIME table so all files fall back to `default_type` |
 | `http` | `log_format`, `access_log` | Tier 2 | **Supported** | Classic Nginx templates + `format=json` + `syslog:server=...` + `SIGUSR1` reopen + scoped per-server/location registry |
 | `http` | `keepalive_timeout`, `keepalive_requests` | Tier 1 | **Supported** | Downstream HTTP keepalive control |
-| `http` | `client_max_body_size`, `client_header_timeout`, `client_body_timeout`, `large_client_header_buffers`, `client_header_buffer_size`, `client_body_buffer_size` | Tier 1 | **Partial** | `client_max_body_size`, timeouts, and `large_client_header_buffers` (`414`/`431` per `NGN-SEC-019`) enforced in Data Plane; `client_header_buffer_size`/`client_body_buffer_size` accepted as Tier-3 `NGN-I0301` |
-| `http` | `gzip`, `gzip_types`, `gzip_min_length`, `gzip_comp_level`, `gzip_vary`, `gzip_static`, `gzip_proxied`, `gzip_http_version`, `gzip_buffers`, `gzip_disable`, `brotli`, `brotli_static`, `brotli_comp_level`, `zstd`, `zstd_static`, `zstd_comp_level` | Tier 2 | **Partial** | Streaming Gzip, Brotli, and Zstd negotiation + pre-compressed `*_static` (`off`/`on`/`always`) & quality levels active; `gzip_proxied`/`gzip_http_version`/`gzip_buffers`/`gzip_disable` accepted as Tier-3 `NGN-I0301` |
+| `http` | `client_max_body_size`, `client_header_timeout`, `large_client_header_buffers`, `client_header_buffer_size`, `client_body_buffer_size` | Tier 1 | **Partial** | `client_max_body_size`, `client_header_timeout`, and `large_client_header_buffers` (`414`/`431` per `NGN-SEC-019`) enforced in Data Plane; `client_header_buffer_size`/`client_body_buffer_size` accepted as Tier-3 `NGN-I0301` |
+| `http` / `server` / `location` | `client_body_timeout`, `send_timeout`, `chunked_transfer_encoding` | Tier 1 | **Supported** | Inheritable per-scope timeouts & framing control; `chunked_transfer_encoding off;` applies to HTTP/1.1 close-delimited responses (e.g., SSE) and is a no-op on HTTP/2 & HTTP/3 |
+| `http` / `server` / `location` | `gzip`, `gzip_types`, `gzip_min_length`, `gzip_comp_level`, `gzip_vary`, `brotli`, `zstd` | Tier 2 | **Supported** | Streaming Gzip, Brotli, and Zstd negotiation with field-level inheritance (`http → server → location → nested location`) |
+| `http` | `gzip_static`, `brotli_static`, `brotli_comp_level`, `zstd_static`, `zstd_comp_level`, `gzip_proxied`, `gzip_http_version`, `gzip_buffers`, `gzip_disable` | Tier 2 | **Partial** | Pre-compressed `*_static` (`off`/`on`/`always`) & quality levels active; `gzip_proxied`/`gzip_http_version`/`gzip_buffers`/`gzip_disable` accepted as Tier-3 `NGN-I0301` |
 | `http` | `merge_slashes`, `http2_max_concurrent_streams`, `underscores_in_headers`, `absolute_redirect`, `port_in_redirect`, `server_name_in_redirect` | Tier 1 | **Supported** | All 6 directives lowered and enforced in Data Plane (`absolute_redirect`, `port_in_redirect`, `server_name_in_redirect` govern `Location` generation) |
 | `http` | `map`, `geo`, `split_clients` | Tier 1 | **Supported** | Exact, wildcard, regex, CIDR, and MurmurHash3 percentage lookup tables (`NGN-E0135` cycle check); unsupported `geo` sub-directives (`proxy`, `ranges`, `include`, `proxy_recursive`, `delete`) fail closed with `NGN-E0199` |
 | `http` | `limit_req_zone`, `limit_req`, `limit_req_status`, `limit_req_dry_run` | Tier 2 | **Supported** | Shared cross-thread OS-CSPRNG-seeded exact sharded GCRA + pure-Rust RESP2 `RedisRateLimitClient` (`rate_limit_backend`); static validator preserves `NGN-E0150` / `NGN-W0220` policy checks |
@@ -255,6 +283,7 @@ All variables are resolved via a zero-allocation `VarId` enum (`64` built-in var
 | `server` | `ssl_certificate`, `ssl_certificate_key`, `ssl_protocols`, `ssl_ciphers`, `ssl_prefer_server_ciphers`, `ssl_client_certificate`, `ssl_verify_client`, `ssl_verify_depth`, `ssl_stapling`, `ssl_reject_handshake` | Tier 1 | **Supported** | Dynamic SNI via `ArcSwap<CertStore>`; OCSP stapling & cipher server preference supported on both `tls-openssl` and `tls-rustls` |
 | `server` / `location` | `stub_status` | Tier 1 | **Supported** | Nginx-compatible plain-text active connections & request counters (`Active connections`, `accepts handled requests`, `Reading`/`Writing`/`Waiting`) |
 | `server` / `location` | `location` (`=`, `^~`, `~`, `~*`, prefix, `@named`, nested) | Tier 2 | **Supported** | Exact 5-tier Nginx precedence + nested regex precedence + opt-in `~matchit` parameterized routes |
+| `http` / `server` / `location` | `proxy_request_buffering` | Tier 1 | **Supported** | Default `on`. When `off`, enables streaming uploads with retry buffering and body-bearing `proxy_next_upstream` replays disabled, while `NGN-SEC-009` bounded prefix WAF inspection remains active on inspectable MIME types |
 | `server` / `location` | `proxy_pass`, `proxy_http_version`, `proxy_set_header`, `proxy_hide_header`, `proxy_pass_header`, `proxy_redirect`, `proxy_cookie_domain`, `proxy_cookie_path`, `proxy_cookie_flags`, `proxy_buffering`, `proxy_intercept_errors`, `proxy_ignore_client_abort`, `proxy_pass_request_body`, `proxy_pass_request_headers`, `proxy_protocol`, `proxy_connect_timeout`, `proxy_read_timeout`, `proxy_send_timeout`, `proxy_next_upstream`, `proxy_next_upstream_tries`, `proxy_next_upstream_timeout`, `sub_filter`, `sub_filter_once`, `sub_filter_types` | Tier 2 | **Partial** | Full 16-case `proxy_pass`, HTTP/2 upstream, `ProxyRedirectRule` (`off`/`default`/exact/`~`/`~*` regex), `proxy_cookie_*`, streaming `sub_filter*`, outbound `proxy_protocol` v1/v2, `proxy_pass_request_body`/`headers`, timeouts, retries & `proxy_intercept_errors` enforced; `proxy_ignore_client_abort` accepted as Tier-3 `NGN-I0301` |
 | `server` / `location` | `proxy_ssl_verify`, `proxy_ssl_trusted_certificate`, `proxy_ssl_server_name`, `proxy_ssl_name`, `proxy_ssl_certificate`, `proxy_ssl_certificate_key` | Tier 1 | **Supported** | Upstream TLS & mTLS |
 | `server` / `location` | `grpc_pass`, `grpc_set_header`, `grpc_connect_timeout`, `grpc_read_timeout`, `grpc_send_timeout`, `grpc_next_upstream`, `grpc_ssl_verify`, `grpc_ssl_trusted_certificate`, `grpc_ssl_server_name`, `grpc_ssl_name`, `grpc_ssl_certificate`, `grpc_ssl_certificate_key` | Tier 1 | **Supported** | Full native HTTP/2 gRPC with trailers, retries, headers, and upstream gRPC TLS/mTLS |
@@ -440,7 +469,7 @@ All sensitive fields (`SecretString`) serialize as `"[REDACTED]"` in `dump` and 
 | Code Range | Category | Examples |
 | :--- | :--- | :--- |
 | `NGN-E0001` – `NGN-E0099` | Lexer / Parser / Include | `NGN-E0001` Unterminated string; `NGN-E0002` Missing semicolon `;`; `NGN-E0003` Unclosed block `{`; `NGN-E0004` Included file not found; `NGN-E0005` Circular `include` detected; `NGN-E0006` Include nesting depth exceeds limit (`16`) |
-| `NGN-E0100` – `NGN-E0199` | Semantic / Context / Type | `NGN-E0101` Directive not allowed in context; `NGN-E0102` Invalid argument count; `NGN-E0103` Invalid duration/size/CIDR/regex; `NGN-E0104` Unknown directive; `NGN-E0110` Duplicate `default_server`; `NGN-E0120` `proxy_pass` URI in regex location; `NGN-E0121` `proxy_pass` URI in named location; `NGN-E0130` Unsupported directive inside `if`; `NGN-E0135` Circular `map`/`geo` variable dependency cycle; `NGN-E0140` Plaintext non-loopback `admin_api` forbidden; `NGN-E0145` ACME `challenge http-01` enabled without a plaintext port-80 listener; `NGN-E0150` `rate_limit_backend` `on_error=fail_closed` static validation guard; `NGN-E0199` Unsupported / fail-closed Nginx directive (`load_module`, unsupported `geo` sub-directives, `uwsgi_pass`, `scgi_pass`, `mail`, Lua, Perl) with migration guide |
+| `NGN-E0100` – `NGN-E0199` | Semantic / Context / Type | `NGN-E0101` Directive not allowed in context; `NGN-E0102` Invalid argument count; `NGN-E0103` Invalid duration/size/CIDR/regex (includes pattern-aware PCRE look-around/backreference auto-hint, e.g., `location ^~ /.well-known/` rewrite — see §4.6); `NGN-E0104` Unknown directive; `NGN-E0110` Duplicate `default_server`; `NGN-E0120` `proxy_pass` URI in regex location; `NGN-E0121` `proxy_pass` URI in named location; `NGN-E0130` Unsupported directive inside `if`; `NGN-E0135` Circular `map`/`geo` variable dependency cycle; `NGN-E0140` Plaintext non-loopback `admin_api` forbidden; `NGN-E0145` ACME `challenge http-01` enabled without a plaintext port-80 listener; `NGN-E0150` `rate_limit_backend` `on_error=fail_closed` static validation guard; `NGN-E0199` Unsupported / fail-closed Nginx directive (`load_module`, unsupported `geo` sub-directives, `uwsgi_pass`, `scgi_pass`, `mail`, Lua, Perl) with migration guide |
 | `NGN-W0200` – `NGN-W0299` | Compatibility & Safety Lints (`audit` / `--strict`) | `NGN-W0201` Child `add_header` wipes inherited parent headers (suggest `inherit`); `NGN-W0202` Child `proxy_set_header` wipes inherited parent headers; `NGN-W0205` `proxy_pass` trailing-slash mismatch may corrupt paths; `NGN-W0210` `ssl_protocols` includes deprecated TLS < 1.2; `NGN-W0215` Unreachable shadowed regex `location`; `NGN-W0220` `rate_limit_backend` `on_error=fail_open` falls back to local per-node GCRA (fatal under `--strict`) |
 | `NGN-I0300` – `NGN-I0399` | Informational Compat Notices | `NGN-I0301` Tier-3 Nginx directive accepted as Pingora-managed no-op |
 | `NGN-E0400` – `NGN-E0500` | Lifecycle, Reload & Admin API Errors | `NGN-E0400` Malformed Admin API request; `NGN-E0401` Listener or process binding changed during `SIGHUP` reload (requires Tier-2 upgrade) / Admin API `401 Unauthorized`; `NGN-E0402` Tier-2 `upgrade_sock` FD handoff failed (old process preserved); `NGN-E0403` Admin API RBAC `403 Forbidden`; `NGN-E0404` Admin API resource `404 Not Found`; `NGN-E0409` `If-Match` epoch conflict (`409`); `NGN-E0422` Admin payload/audit validation error (`422`); `NGN-E0429` ACME manual renewal queue full; `NGN-E0500` Internal Control Plane error (`500`) |

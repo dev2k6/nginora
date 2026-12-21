@@ -1,5 +1,5 @@
 Name:           nginora
-Version:        0.1.5
+Version:        0.1.6
 Release:        1%{?dist}
 Summary:        High-performance Pingora reverse proxy, API gateway, and WAF
 
@@ -106,6 +106,12 @@ fi
 %dir %attr(0750,nginora,adm) %{_localstatedir}/log/nginora
 
 %changelog
+* Mon Dec 21 2026 Nginora Maintainers <maintainers@nginora.io> - 0.1.6-1
+- Add server/location scoping for types {} (including empty types {}), default_type, charset, client_body_timeout, and gzip*/brotli/zstd compression directives
+- Add send_timeout, proxy_request_buffering, and chunked_transfer_encoding directives across http, server, and location scopes (Tier-1 soft-reloadable)
+- Enforce strict StaticFileCache MIME-scope isolation, close-delimited HTTP/1.1 streaming for SSE when chunked_transfer_encoding is off, and body-bearing retry suppression when proxy_request_buffering is off
+- Add pattern-aware NGN-E0103 rewrite auto-hints for PCRE look-around regexes (e.g. /.well-known/) and suppress duplicate aggregate regex errors
+
 * Thu Dec 17 2026 Nginora Maintainers <maintainers@nginora.io> - 0.1.5-1
 - Fix Tier-2 SIGUSR2 zero-downtime binary upgrade after atomic executable replacement (/proc/self/exe '(deleted)')
 - Add full Nginx-compatible map support inside L4 stream {} blocks with static vs dynamic SSRF classification

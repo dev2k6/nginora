@@ -430,7 +430,7 @@ where
         if usize::try_from(meta.len()).ok()? > MAX_SSI_OUTPUT_BYTES {
             return None;
         }
-        let bytes = std::fs::read(&canon_target).ok()?;
+        let bytes = read_ssi_file_verified(&canon_target, &meta).ok()?;
         let text = String::from_utf8(bytes).ok()?;
         let parent_dir = canon_target.parent().unwrap_or(&canon_root).to_path_buf();
         Some((canon_target, parent_dir, text))
@@ -438,6 +438,46 @@ where
     .await
     .ok()
     .flatten()
+}
+
+fn read_ssi_file_verified(path: &Path, expected: &std::fs::Metadata) -> std::io::Result<Vec<u8>> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC);
+    }
+    let mut file = options.open(path)?;
+    let opened = file.metadata()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if opened.dev() != expected.dev() || opened.ino() != expected.ino() {
+            return Err(std::io::Error::other(
+                "SSI include changed after containment validation",
+            ));
+        }
+    }
+    #[cfg(not(unix))]
+    if opened.len() != expected.len() || opened.modified().ok() != expected.modified().ok() {
+        return Err(std::io::Error::other(
+            "SSI include changed after containment validation",
+        ));
+    }
+    if !opened.is_file() || opened.len() > MAX_SSI_OUTPUT_BYTES as u64 {
+        return Err(std::io::Error::other("SSI include exceeds its size limit"));
+    }
+    let mut bytes =
+        Vec::with_capacity(usize::try_from(opened.len()).unwrap_or(MAX_SSI_OUTPUT_BYTES));
+    let mut limited = std::io::Read::take(&mut file, MAX_SSI_OUTPUT_BYTES as u64 + 1);
+    std::io::Read::read_to_end(&mut limited, &mut bytes)?;
+    if bytes.len() > MAX_SSI_OUTPUT_BYTES {
+        return Err(std::io::Error::other(
+            "SSI include grew beyond its size limit",
+        ));
+    }
+    Ok(bytes)
 }
 
 fn handle_control_cmd<F>(
@@ -839,6 +879,21 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ssi_include_open_rejects_replaced_symlink() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TestDir::new()?;
+        let path = dir.path().join("include.html");
+        let outside = dir.path().join("outside.html");
+        fs::write(&path, b"safe")?;
+        fs::write(&outside, b"secret")?;
+        let expected = fs::metadata(&path)?;
+        fs::remove_file(&path)?;
+        std::os::unix::fs::symlink(&outside, &path)?;
+        assert!(read_ssi_file_verified(&path, &expected).is_err());
+        Ok(())
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! AST-to-IR lowering, directive context/arity/type validation, and Nginx inheritance
 //! (`main` -> `http` -> `server` -> `location` -> `nested_location`).
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use ipnet::IpNet;
@@ -187,6 +188,15 @@ struct InheritedProps {
     ssi: SsiConfig,
     htaccess: HtaccessConfig,
     dav: DavConfig,
+    send_timeout: DurationSpec,
+    client_body_timeout: DurationSpec,
+    proxy_request_buffering: Option<bool>,
+    chunked_transfer_encoding: Option<bool>,
+    default_type: String,
+    mime_types: BTreeMap<String, String>,
+    mime_types_explicit: bool,
+    compression: CompressionConfig,
+    charset: Option<String>,
 }
 
 impl Default for InheritedProps {
@@ -273,6 +283,15 @@ impl Default for InheritedProps {
             ssi: SsiConfig::default(),
             htaccess: HtaccessConfig::default(),
             dav: DavConfig::default(),
+            send_timeout: DurationSpec::from_secs(60),
+            client_body_timeout: DurationSpec::from_secs(60),
+            proxy_request_buffering: None,
+            chunked_transfer_encoding: None,
+            default_type: "text/plain".to_owned(),
+            mime_types: BTreeMap::new(),
+            mime_types_explicit: false,
+            compression: CompressionConfig::default(),
+            charset: None,
         }
     }
 }
@@ -301,6 +320,14 @@ struct ScopeOverrideFlags {
     deny_countries: bool,
     allow_asns: bool,
     deny_asns: bool,
+    types_replaced: bool,
+    send_timeout_set: bool,
+    client_body_timeout_set: bool,
+    proxy_request_buffering_set: bool,
+    chunked_transfer_encoding_set: bool,
+    default_type_set: bool,
+    compression_set: bool,
+    charset_set: bool,
 }
 
 impl InheritedProps {
@@ -1804,7 +1831,12 @@ impl<'a> LoweringEngine<'a> {
                 }
                 "types" => {
                     if let Some(type_stmts) = self.require_block(stmt, 0, Some(0)) {
-                        self.lower_types_block(type_stmts, &mut http);
+                        self.lower_types_block(
+                            type_stmts,
+                            &mut http.mime_types,
+                            &mut http.mime_types_explicit,
+                            &mut own_flags.types_replaced,
+                        );
                     }
                 }
                 "map" => {
@@ -1977,6 +2009,23 @@ impl<'a> LoweringEngine<'a> {
                         http.client_body_timeout = d;
                     }
                 }
+                "send_timeout" => {
+                    if let Some(d) = self.parse_duration_directive(stmt) {
+                        http.send_timeout = d;
+                    }
+                }
+                "proxy_request_buffering" => {
+                    if let Some(v) = self.parse_bool_directive(stmt) {
+                        http.proxy_request_buffering = v;
+                        inherited.proxy_request_buffering = Some(v);
+                    }
+                }
+                "chunked_transfer_encoding" => {
+                    if let Some(v) = self.parse_bool_directive(stmt) {
+                        http.chunked_transfer_encoding = v;
+                        inherited.chunked_transfer_encoding = Some(v);
+                    }
+                }
                 "client_max_body_size" => {
                     if let Some(sz) = self.parse_size_directive(stmt) {
                         http.client_max_body_size = sz;
@@ -2032,7 +2081,7 @@ impl<'a> LoweringEngine<'a> {
                 }
                 "gzip" | "gzip_min_length" | "gzip_comp_level" | "gzip_vary" | "gzip_types"
                 | "brotli" | "zstd" => {
-                    self.apply_compression_directive(stmt, &mut http.compression);
+                    let _ = self.apply_compression_directive(stmt, &mut http.compression);
                 }
                 "add_header" => {
                     if let Some(h) = self.parse_add_header(stmt) {
@@ -2128,6 +2177,15 @@ impl<'a> LoweringEngine<'a> {
             .clone_from(&http.proxy_set_headers);
         inherited.waf.clone_from(&http.waf);
         inherited.waf_allow_compressed_explicit = waf_allow_compressed_explicit;
+        inherited.send_timeout = http.send_timeout;
+        inherited.client_body_timeout = http.client_body_timeout;
+        inherited.proxy_request_buffering = Some(http.proxy_request_buffering);
+        inherited.chunked_transfer_encoding = Some(http.chunked_transfer_encoding);
+        inherited.default_type.clone_from(&http.default_type);
+        inherited.mime_types.clone_from(&http.mime_types);
+        inherited.mime_types_explicit = http.mime_types_explicit;
+        inherited.compression.clone_from(&http.compression);
+        inherited.charset.clone_from(&http.charset);
         inherited.sync_to_http(&mut http);
 
         for server_stmt in raw_server_stmts {
@@ -2414,6 +2472,66 @@ impl<'a> LoweringEngine<'a> {
                         srv.http2_max_concurrent_streams = Some(n);
                     }
                 }
+                "types" => {
+                    if let Some(type_stmts) = self.require_block(stmt, 0, Some(0)) {
+                        self.lower_types_block(
+                            type_stmts,
+                            &mut local_inherited.mime_types,
+                            &mut local_inherited.mime_types_explicit,
+                            &mut own_flags.types_replaced,
+                        );
+                    }
+                }
+                "default_type" => {
+                    if self.require_simple(stmt, 1, Some(1))
+                        && let Some(arg) = stmt.args.first()
+                    {
+                        local_inherited.default_type = arg.as_str().to_owned();
+                        own_flags.default_type_set = true;
+                    }
+                }
+                "charset" => {
+                    if self.require_simple(stmt, 1, Some(1))
+                        && let Some(arg) = stmt.args.first()
+                    {
+                        local_inherited.charset = if arg.as_str() == "off" {
+                            None
+                        } else {
+                            Some(arg.as_str().to_owned())
+                        };
+                        own_flags.charset_set = true;
+                    }
+                }
+                "client_body_timeout" => {
+                    if let Some(d) = self.parse_duration_directive(stmt) {
+                        local_inherited.client_body_timeout = d;
+                        own_flags.client_body_timeout_set = true;
+                    }
+                }
+                "send_timeout" => {
+                    if let Some(d) = self.parse_duration_directive(stmt) {
+                        local_inherited.send_timeout = d;
+                        own_flags.send_timeout_set = true;
+                    }
+                }
+                "proxy_request_buffering" => {
+                    if let Some(v) = self.parse_bool_directive(stmt) {
+                        local_inherited.proxy_request_buffering = Some(v);
+                        own_flags.proxy_request_buffering_set = true;
+                    }
+                }
+                "chunked_transfer_encoding" => {
+                    if let Some(v) = self.parse_bool_directive(stmt) {
+                        local_inherited.chunked_transfer_encoding = Some(v);
+                        own_flags.chunked_transfer_encoding_set = true;
+                    }
+                }
+                "gzip" | "gzip_min_length" | "gzip_comp_level" | "gzip_vary" | "gzip_types"
+                | "brotli" | "zstd" => {
+                    if self.apply_compression_directive(stmt, &mut local_inherited.compression) {
+                        own_flags.compression_set = true;
+                    }
+                }
                 name if is_inheritable_location_directive(name) => {
                     self.apply_inheritable_prop_with_flags(
                         stmt,
@@ -2490,6 +2608,30 @@ impl<'a> LoweringEngine<'a> {
         );
         srv.waf = own_waf;
         local_inherited.sync_to_server(&mut srv);
+        if own_flags.types_replaced {
+            srv.mime_types = Some(local_inherited.mime_types.clone());
+        }
+        if own_flags.send_timeout_set {
+            srv.send_timeout = Some(local_inherited.send_timeout);
+        }
+        if own_flags.client_body_timeout_set {
+            srv.client_body_timeout = Some(local_inherited.client_body_timeout);
+        }
+        if own_flags.proxy_request_buffering_set {
+            srv.proxy_request_buffering = local_inherited.proxy_request_buffering;
+        }
+        if own_flags.chunked_transfer_encoding_set {
+            srv.chunked_transfer_encoding = local_inherited.chunked_transfer_encoding;
+        }
+        if own_flags.default_type_set {
+            srv.default_type = Some(local_inherited.default_type.clone());
+        }
+        if own_flags.compression_set {
+            srv.compression = Some(local_inherited.compression.clone());
+        }
+        if own_flags.charset_set {
+            srv.charset = Some(local_inherited.charset.clone());
+        }
 
         local_inherited.add_headers.clone_from(&srv.add_headers);
         local_inherited.add_trailers.clone_from(&srv.add_trailers);
@@ -2868,6 +3010,66 @@ impl<'a> LoweringEngine<'a> {
                 "error_log" => {
                     let _ = self.parse_error_log(stmt);
                 }
+                "types" => {
+                    if let Some(type_stmts) = self.require_block(stmt, 0, Some(0)) {
+                        self.lower_types_block(
+                            type_stmts,
+                            &mut local_inherited.mime_types,
+                            &mut local_inherited.mime_types_explicit,
+                            &mut own_flags.types_replaced,
+                        );
+                    }
+                }
+                "default_type" => {
+                    if self.require_simple(stmt, 1, Some(1))
+                        && let Some(arg) = stmt.args.first()
+                    {
+                        local_inherited.default_type = arg.as_str().to_owned();
+                        own_flags.default_type_set = true;
+                    }
+                }
+                "charset" => {
+                    if self.require_simple(stmt, 1, Some(1))
+                        && let Some(arg) = stmt.args.first()
+                    {
+                        local_inherited.charset = if arg.as_str() == "off" {
+                            None
+                        } else {
+                            Some(arg.as_str().to_owned())
+                        };
+                        own_flags.charset_set = true;
+                    }
+                }
+                "client_body_timeout" => {
+                    if let Some(d) = self.parse_duration_directive(stmt) {
+                        local_inherited.client_body_timeout = d;
+                        own_flags.client_body_timeout_set = true;
+                    }
+                }
+                "send_timeout" => {
+                    if let Some(d) = self.parse_duration_directive(stmt) {
+                        local_inherited.send_timeout = d;
+                        own_flags.send_timeout_set = true;
+                    }
+                }
+                "proxy_request_buffering" => {
+                    if let Some(v) = self.parse_bool_directive(stmt) {
+                        local_inherited.proxy_request_buffering = Some(v);
+                        own_flags.proxy_request_buffering_set = true;
+                    }
+                }
+                "chunked_transfer_encoding" => {
+                    if let Some(v) = self.parse_bool_directive(stmt) {
+                        local_inherited.chunked_transfer_encoding = Some(v);
+                        own_flags.chunked_transfer_encoding_set = true;
+                    }
+                }
+                "gzip" | "gzip_min_length" | "gzip_comp_level" | "gzip_vary" | "gzip_types"
+                | "brotli" | "zstd" => {
+                    if self.apply_compression_directive(stmt, &mut local_inherited.compression) {
+                        own_flags.compression_set = true;
+                    }
+                }
                 name if is_inheritable_location_directive(name) => {
                     self.apply_inheritable_prop_with_flags(
                         stmt,
@@ -2942,6 +3144,30 @@ impl<'a> LoweringEngine<'a> {
         );
         loc.waf = own_waf;
         local_inherited.sync_to_location(&mut loc);
+        if own_flags.types_replaced {
+            loc.mime_types = Some(local_inherited.mime_types.clone());
+        }
+        if own_flags.send_timeout_set {
+            loc.send_timeout = Some(local_inherited.send_timeout);
+        }
+        if own_flags.client_body_timeout_set {
+            loc.client_body_timeout = Some(local_inherited.client_body_timeout);
+        }
+        if own_flags.proxy_request_buffering_set {
+            loc.proxy_request_buffering = local_inherited.proxy_request_buffering;
+        }
+        if own_flags.chunked_transfer_encoding_set {
+            loc.chunked_transfer_encoding = local_inherited.chunked_transfer_encoding;
+        }
+        if own_flags.default_type_set {
+            loc.default_type = Some(local_inherited.default_type.clone());
+        }
+        if own_flags.compression_set {
+            loc.compression = Some(local_inherited.compression.clone());
+        }
+        if own_flags.charset_set {
+            loc.charset = Some(local_inherited.charset.clone());
+        }
 
         self.meta.location_checks.push(LocationCheckMeta {
             modifier,
@@ -3449,7 +3675,18 @@ impl<'a> LoweringEngine<'a> {
     // Sub-block Parsers (`types`, `map`, `geo`, `split_clients`, `upstream`, `cache_zone`)
     // ========================================================================
 
-    fn lower_types_block(&mut self, stmts: &[Statement], http: &mut HttpConfig) {
+    fn lower_types_block(
+        &mut self,
+        stmts: &[Statement],
+        target: &mut BTreeMap<String, String>,
+        explicit: &mut bool,
+        scope_replaced: &mut bool,
+    ) {
+        if !*scope_replaced {
+            target.clear();
+            *scope_replaced = true;
+            *explicit = true;
+        }
         for stmt in stmts {
             if stmt.is_block() || stmt.args.is_empty() {
                 self.diagnostics.push(Diagnostic::error(
@@ -3462,8 +3699,7 @@ impl<'a> LoweringEngine<'a> {
             }
             let mime = stmt.name().to_owned();
             for ext_arg in &stmt.args {
-                http.mime_types
-                    .insert(ext_arg.as_str().to_ascii_lowercase(), mime.clone());
+                target.insert(ext_arg.as_str().to_ascii_lowercase(), mime.clone());
             }
         }
     }
@@ -5229,16 +5465,22 @@ impl<'a> LoweringEngine<'a> {
         }
     }
 
-    fn apply_compression_directive(&mut self, stmt: &Statement, comp: &mut CompressionConfig) {
+    fn apply_compression_directive(
+        &mut self,
+        stmt: &Statement,
+        comp: &mut CompressionConfig,
+    ) -> bool {
         match stmt.name() {
             "gzip" => {
                 if let Some(v) = self.parse_bool_directive(stmt) {
                     comp.gzip = v;
+                    return true;
                 }
             }
             "gzip_min_length" => {
                 if let Some(n) = self.parse_usize_directive(stmt) {
                     comp.gzip_min_length = n;
+                    return true;
                 }
             }
             "gzip_comp_level" => {
@@ -5246,7 +5488,10 @@ impl<'a> LoweringEngine<'a> {
                     && let Some(arg) = stmt.args.first()
                 {
                     match arg.as_str().parse::<u32>() {
-                        Ok(lvl) if (1..=9).contains(&lvl) => comp.gzip_comp_level = lvl,
+                        Ok(lvl) if (1..=9).contains(&lvl) => {
+                            comp.gzip_comp_level = lvl;
+                            return true;
+                        }
                         _ => self.diagnostics.push(Diagnostic::error(
                             DiagnosticCode::E0103,
                             format!("invalid gzip_comp_level '{}': expected 1..=9", arg.as_str()),
@@ -5259,25 +5504,30 @@ impl<'a> LoweringEngine<'a> {
             "gzip_vary" => {
                 if let Some(v) = self.parse_bool_directive(stmt) {
                     comp.gzip_vary = v;
+                    return true;
                 }
             }
             "gzip_types" => {
                 if self.require_simple(stmt, 1, None) {
                     comp.gzip_types = stmt.args.iter().map(|a| a.as_str().to_owned()).collect();
+                    return true;
                 }
             }
             "brotli" => {
                 if let Some(v) = self.parse_bool_directive(stmt) {
                     comp.brotli = v;
+                    return true;
                 }
             }
             "zstd" => {
                 if let Some(v) = self.parse_bool_directive(stmt) {
                     comp.zstd = v;
+                    return true;
                 }
             }
             _ => {}
         }
+        false
     }
 
     fn apply_resolver_directive(&mut self, stmt: &Statement, slot: &mut Option<DnsResolverConfig>) {
@@ -7304,10 +7554,85 @@ impl<'a> LoweringEngine<'a> {
                 DiagnosticCode::E0103,
                 format!("invalid regular expression '{pattern}' in '{directive}': {err}"),
                 Some(span),
-                Some("Nginora uses linear-time Rust regex syntax (ReDoS-free NFA/DFA)".to_owned()),
+                Some(regex_error_help(pattern, directive, &err)),
             ));
         }
     }
+}
+
+/// Builds an actionable remediation hint for `NGN-E0103` regex compilation errors,
+/// detecting PCRE look-around and backreferences and suggesting linear-time rewrites.
+pub(crate) fn regex_error_help(pattern: &str, directive: &str, err: &regex::Error) -> String {
+    let err_str = err.to_string();
+    let has_neg_lookahead = pattern.contains("(?!");
+    let has_pos_lookahead = pattern.contains("(?=");
+    let has_lookbehind = pattern.contains("(?<!") || pattern.contains("(?<=");
+    let has_lookaround =
+        err_str.contains("look-around") || has_neg_lookahead || has_pos_lookahead || has_lookbehind;
+    let has_backref = err_str.contains("backreferences");
+
+    if directive == "location" && has_neg_lookahead {
+        if pattern.contains("\\.") && pattern.contains("well-known") {
+            return "Nginora uses linear-time Rust regex (ReDoS-free, no PCRE look-around). Rewrite negative lookahead using Nginx preferential prefix precedence:\n  location ^~ /.well-known/ { ... }\n  location ~ /\\. { deny all; }\nSee docs/CONFIG_SYNTAX_AND_NGINX_COMPAT.md for migration examples.".to_owned();
+        }
+        let excluded =
+            extract_neg_lookahead_inner(pattern).unwrap_or_else(|| "excluded".to_owned());
+        let path_hint = if excluded.starts_with('/') {
+            excluded.clone()
+        } else {
+            format!("/{excluded}")
+        };
+        return format!(
+            "Nginora uses linear-time Rust regex (ReDoS-free, no PCRE look-around). Split negative lookahead '(?!{excluded})' into a higher-precedence 'location ^~ {path_hint}' (or 'location = {path_hint}') block before the regex 'location ~' block.\nSee docs/CONFIG_SYNTAX_AND_NGINX_COMPAT.md for migration examples."
+        );
+    }
+
+    if has_lookaround {
+        return "Nginora uses linear-time Rust regex (ReDoS-free, no PCRE look-around). Rewrite look-ahead/look-behind assertions using separate Nginx location precedence ('=', '^~', '~') or explicit character classes / alternation.\nSee docs/CONFIG_SYNTAX_AND_NGINX_COMPAT.md for migration examples.".to_owned();
+    }
+
+    if has_backref {
+        return "Nginora uses linear-time Rust regex (ReDoS-free, no backreferences). Rewrite backreferences using explicit capture groups, separate location blocks, or 'map' rules.\nSee docs/CONFIG_SYNTAX_AND_NGINX_COMPAT.md for migration examples.".to_owned();
+    }
+
+    "Nginora uses linear-time Rust regex syntax (ReDoS-free NFA/DFA)".to_owned()
+}
+
+fn extract_neg_lookahead_inner(pattern: &str) -> Option<String> {
+    let (_, after) = pattern.split_once("(?!")?;
+    let mut depth: usize = 1;
+    let mut escaped = false;
+    let mut out = String::new();
+    for ch in after.chars() {
+        if escaped {
+            out.push(ch);
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            out.push(ch);
+            continue;
+        }
+        if ch == '(' {
+            depth = depth.saturating_add(1);
+            out.push(ch);
+        } else if ch == ')' {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                let trimmed = out.trim();
+                return if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_owned())
+                };
+            }
+            out.push(ch);
+        } else {
+            out.push(ch);
+        }
+    }
+    None
 }
 
 #[must_use]
@@ -7586,8 +7911,7 @@ fn known_directive_contexts(name: &str) -> Option<&'static str> {
         | "stream"
         | "cluster" => Some("main"),
         "worker_connections" | "use" | "multi_accept" | "accept_mutex" => Some("events"),
-        "types"
-        | "geo"
+        "geo"
         | "split_clients"
         | "cache_zone"
         | "proxy_cache_path"
@@ -7598,23 +7922,13 @@ fn known_directive_contexts(name: &str) -> Option<&'static str> {
         | "rate_limit_backend"
         | "upstream_deny_cidrs"
         | "log_format"
-        | "default_type"
-        | "charset"
         | "client_header_timeout"
-        | "client_body_timeout"
         | "set_real_ip_from"
         | "real_ip_header"
         | "real_ip_recursive"
         | "resolver"
         | "dns_resolver"
-        | "resolver_timeout"
-        | "gzip"
-        | "gzip_min_length"
-        | "gzip_comp_level"
-        | "gzip_vary"
-        | "gzip_types"
-        | "brotli"
-        | "zstd" => Some("http"),
+        | "resolver_timeout" => Some("http"),
         "map" | "upstream" => Some("http or stream"),
         "keepalive_timeout" | "keepalive_requests" => Some("http or upstream"),
         "server" => Some("http, stream, or upstream"),
@@ -7658,7 +7972,21 @@ fn known_directive_contexts(name: &str) -> Option<&'static str> {
         | "disable_symlinks"
         | "error_page"
         | "limit_req"
-        | "limit_conn" => Some("http, server, or location"),
+        | "limit_conn"
+        | "types"
+        | "default_type"
+        | "charset"
+        | "client_body_timeout"
+        | "send_timeout"
+        | "proxy_request_buffering"
+        | "chunked_transfer_encoding"
+        | "gzip"
+        | "gzip_min_length"
+        | "gzip_comp_level"
+        | "gzip_vary"
+        | "gzip_types"
+        | "brotli"
+        | "zstd" => Some("http, server, or location"),
         _ if is_ssl_directive(name) => Some("http, server, or stream server"),
         _ if is_inheritable_location_directive(name) => Some("http, server, or location"),
         _ => None,

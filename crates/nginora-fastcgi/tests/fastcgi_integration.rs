@@ -708,6 +708,33 @@ async fn tcp_mock_roundtrip_large_stdin_stdout_stderr_and_status() -> TestResult
 #[tokio::test]
 async fn tcp_mock_streaming_chunks_and_protocol_errors() -> TestResult {
     let (addr, _accepts, server_task) = spawn_tcp_mock(|req| {
+        match req.params.get("QUERY_STRING").map(String::as_str) {
+            Some("short") => {
+                return MockReply {
+                    stdout_chunks: vec![Bytes::from_static(
+                        b"Content-Length: 5\r\nContent-Type: text/plain\r\n\r\nabc",
+                    )],
+                    stderr: Bytes::new(),
+                    app_status: 0,
+                    protocol_status: ProtocolStatus::RequestComplete,
+                    delay_before_reply: None,
+                    close_after_reply: false,
+                };
+            }
+            Some("long") => {
+                return MockReply {
+                    stdout_chunks: vec![Bytes::from_static(
+                        b"Content-Length: 2\r\nContent-Type: text/plain\r\n\r\nabc",
+                    )],
+                    stderr: Bytes::new(),
+                    app_status: 0,
+                    protocol_status: ProtocolStatus::RequestComplete,
+                    delay_before_reply: None,
+                    close_after_reply: false,
+                };
+            }
+            _ => {}
+        }
         if req.params.get("QUERY_STRING").map(String::as_str) == Some("overload") {
             return MockReply {
                 stdout_chunks: Vec::new(),
@@ -770,6 +797,18 @@ async fn tcp_mock_streaming_chunks_and_protocol_errors() -> TestResult {
     assert_eq!(chunks_seen, 3);
     assert_eq!(collected, b"chunk-1;chunk-2;chunk-3");
     assert_eq!(client.pool().idle_count(&endpoint).await, 1);
+
+    for query in ["short", "long"] {
+        let mismatch = client
+            .execute_with_params(
+                &endpoint,
+                &[("QUERY_STRING".to_owned(), query.to_owned())],
+                b"",
+                FastCgiRequestOptions::default(),
+            )
+            .await;
+        assert!(matches!(mismatch, Err(FastCgiError::Protocol(_))));
+    }
 
     // 2. Backend overloaded -> 503 mapping
     let err = client
@@ -1565,7 +1604,7 @@ async fn streaming_body_multi_megabyte_stdin_and_full_duplex_echo() -> TestResul
         uri: "/upload.php".to_owned(),
         request_uri: "/upload.php".to_owned(),
         document_root: "/var/www/html".to_owned(),
-        content_length: Some(total_bytes as u64),
+        content_length: None,
         ..FastCgiRequestMeta::default()
     };
 
@@ -2017,13 +2056,15 @@ fn audit_050_fastcgi_x_accel_redirect_validation() -> TestResult {
         Some("@fallback_handler")
     );
 
-    let invalid_cases: [&[u8]; 9] = [
+    let invalid_cases: [&[u8]; 11] = [
         b"X-Accel-Redirect: /one\r\nX-Accel-Redirect: /two\r\n\r\n",
         b"X-Accel-Redirect: \r\n\r\n",
         b"X-Accel-Redirect: http://169.254.169.254/latest/meta-data/\r\n\r\n",
         b"X-Accel-Redirect: //evil.com/leak\r\n\r\n",
         b"X-Accel-Redirect: /internal/../etc/passwd\r\n\r\n",
         b"X-Accel-Redirect: /internal/%2e%2e/etc/passwd\r\n\r\n",
+        b"X-Accel-Redirect: /internal/%252e%252e/etc/passwd\r\n\r\n",
+        b"X-Accel-Redirect: /internal/%25252e%25252e/etc/passwd\r\n\r\n",
         b"X-Accel-Redirect: /internal\\evil\r\n\r\n",
         b"X-Accel-Redirect: /internal/path#frag\r\n\r\n",
         b"X-Accel-Redirect: @bad/loc\r\n\r\n",
@@ -2035,6 +2076,15 @@ fn audit_050_fastcgi_x_accel_redirect_validation() -> TestResult {
             String::from_utf8_lossy(raw)
         );
     }
+    let mut deeply_encoded = "%2e%2e".to_owned();
+    for _ in 0..9 {
+        deeply_encoded = deeply_encoded.replace('%', "%25");
+    }
+    let raw = format!("X-Accel-Redirect: /internal/{deeply_encoded}/etc/passwd\r\n\r\n");
+    assert!(matches!(
+        parse_cgi_headers(raw.as_bytes()),
+        Err(FastCgiError::HeaderParse(_))
+    ));
     Ok(())
 }
 

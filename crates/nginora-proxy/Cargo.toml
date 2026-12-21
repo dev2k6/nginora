@@ -42,6 +42,7 @@ hmac.workspace = true
 http.workspace = true
 ipnet.workspace = true
 md-5.workspace = true
+nix.workspace = true
 nginora-acme.workspace = true
 nginora-config.workspace = true
 nginora-fastcgi.workspace = true
@@ -62,6 +63,7 @@ pingora-rustls = { workspace = true, optional = true }
 quinn.workspace = true
 regex.workspace = true
 reqwest.workspace = true
+rustix = { version = "1.1.6", features = ["fs"] }
 rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true

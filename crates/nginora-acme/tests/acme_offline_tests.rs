@@ -19,10 +19,10 @@ use nginora_acme::{
     ACME_TLS_ALPN_PROTOCOL, AcmeChallenge, AcmeConfig, AcmeError, AcmeKeyType, AcmeManager,
     Alpn01ChallengeMap, BoxFuture, CertPersistence, CloudflareDnsProvider, Dns01Provider,
     DnsHttpRequest, DnsHttpResponse, DnsHttpTransport, FnCertUpdateSink, Http01ChallengeMap,
-    InMemoryDns01Provider, IssuedCertificate, MockAcmeCaClient, RenewalBackoff, RenewalConfig,
-    RenewalScheduler, Route53DnsProvider, WebhookDnsProvider, base64url_no_pad, dns01_record_fqdn,
-    extract_http01_token, extract_tls_alpn01_acme_identifier, is_valid_acme_token, sha256_pure,
-    sign_mock_certificate_chain, validate_acme_config,
+    InMemoryDns01Provider, IssuedCertificate, MAX_HTTP01_CHALLENGES, MockAcmeCaClient,
+    RenewalBackoff, RenewalConfig, RenewalScheduler, Route53DnsProvider, WebhookDnsProvider,
+    base64url_no_pad, dns01_record_fqdn, extract_http01_token, extract_tls_alpn01_acme_identifier,
+    is_valid_acme_token, sha256_pure, sign_mock_certificate_chain, validate_acme_config,
 };
 use nginora_config::{
     DiagnosticCode, DurationSpec, ListenConfig, NginoraConfig, SecretString, ServerConfig,
@@ -105,6 +105,22 @@ fn http01_challenge_map_validates_tokens_and_serves_lock_free() -> TestResult {
 
     map.remove("valid_Token-123");
     assert!(map.is_empty());
+    Ok(())
+}
+
+#[test]
+fn http01_challenge_registry_enforces_capacity_and_payload_bounds() -> TestResult {
+    let map = Http01ChallengeMap::new();
+    for idx in 0..MAX_HTTP01_CHALLENGES {
+        map.try_insert(format!("token_{idx}"), "thumbprint")?;
+    }
+    assert_eq!(map.len(), MAX_HTTP01_CHALLENGES);
+    assert!(map.try_insert("overflow_token", "thumbprint").is_err());
+    assert!(map.try_insert("token_0", "updated-thumbprint").is_ok());
+    assert!(map.try_insert("invalid.token", "thumbprint").is_err());
+    assert!(map.try_insert("valid_token", "x".repeat(4097)).is_err());
+    map.remove("token_0");
+    assert!(map.try_insert("overflow_token", "thumbprint").is_ok());
     Ok(())
 }
 

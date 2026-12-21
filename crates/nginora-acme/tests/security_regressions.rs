@@ -382,7 +382,11 @@ async fn sec_070_storage_rejects_symlinks_and_flock_guards_active_leases() -> Te
         Duration::from_secs(30 * 86_400),
         "Symlink Guard CA",
     )?;
-    persistence.save_certificate(cert).await?;
+    persistence.save_certificate(cert.clone()).await?;
+    let outside_store = tmp.path().join("outside_store");
+    CertPersistence::new(&outside_store)
+        .save_certificate(cert)
+        .await?;
 
     // Target secret file with valid 0600 permissions outside the cert dir.
     let external_secret = tmp.path().join("external_0600.pem");
@@ -413,6 +417,19 @@ async fn sec_070_storage_rejects_symlinks_and_flock_guards_active_leases() -> Te
         Err(AcmeError::SymlinkRejected { .. })
     ));
     fs::remove_file(&planted_dir_link)?;
+
+    // Replacing the intermediate `certs` directory with a symlink must not redirect reads
+    // outside the configured storage root.
+    let certs_dir = store_dir.join("certs");
+    let certs_backup = store_dir.join("certs-backup");
+    fs::rename(&certs_dir, &certs_backup)?;
+    symlink(outside_store.join("certs"), &certs_dir)?;
+    assert!(matches!(
+        persistence.load_certificate("sym.example.com").await,
+        Err(AcmeError::SymlinkRejected { .. })
+    ));
+    fs::remove_file(&certs_dir)?;
+    fs::rename(&certs_backup, &certs_dir)?;
 
     // Kernel advisory `Flock` prevents unlinking/stealing an active lease even when `lease_ttl` is 0s!
     let active_lease = persistence

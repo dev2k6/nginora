@@ -128,15 +128,21 @@ where
 
 struct PreparedDavPut {
     file: std::fs::File,
-    tmp_path: PathBuf,
-    target_path: PathBuf,
-    parent_dir: PathBuf,
-    canon_root: PathBuf,
+    parent_fd: std::fs::File,
+    tmp_name: std::ffi::OsString,
+    target_name: std::ffi::OsString,
     existed: bool,
 }
 
-fn cleanup_tmp_file_sync(path: PathBuf) {
-    let _ = std::fs::remove_file(path);
+fn cleanup_tmp_file_sync(parent_fd: &std::fs::File, name: &std::ffi::OsStr) {
+    let _ = rustix::fs::unlinkat(parent_fd, name, rustix::fs::AtFlags::empty());
+}
+
+async fn cleanup_tmp_file(parent_fd: &std::fs::File, name: &std::ffi::OsStr) {
+    let (Ok(parent_fd), name) = (parent_fd.try_clone(), name.to_owned()) else {
+        return;
+    };
+    let _ = tokio::task::spawn_blocking(move || cleanup_tmp_file_sync(&parent_fd, &name)).await;
 }
 
 fn prepare_put_file_sync(
@@ -169,6 +175,7 @@ fn prepare_put_file_sync(
     let Some(parent) = resolved.target_path.parent() else {
         return Err(403);
     };
+    let target_name = resolved.target_path.file_name().ok_or(403_u16)?.to_owned();
     ensure_parent_dir_sync(parent, &resolved.canon_root, disable_symlinks, create_full)?;
 
     let existed = std::fs::symlink_metadata(&resolved.target_path).is_ok();
@@ -177,28 +184,56 @@ fn prepare_put_file_sync(
         .target_path
         .file_name()
         .map_or_else(|| "upload".to_owned(), |n| n.to_string_lossy().into_owned());
-    let tmp_path = parent.join(format!(
+    let tmp_name = std::ffi::OsString::from(format!(
         ".nginora-dav-{}-{}-{seq}.tmp",
         file_name,
         std::process::id()
     ));
 
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
+    let canonical_parent = std::fs::canonicalize(parent).map_err(|_| 403_u16)?;
+    if !canonical_parent.starts_with(&resolved.canon_root) {
+        return Err(403);
+    }
+    let parent_meta = std::fs::metadata(&canonical_parent).map_err(|_| 403_u16)?;
+    if !parent_meta.is_dir() {
+        return Err(403);
+    }
+    let parent_fd = std::fs::File::open(&canonical_parent).map_err(|_| 403_u16)?;
+    let opened_parent_meta = parent_fd.metadata().map_err(|_| 403_u16)?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        opts.mode(access_mode);
+        use std::os::unix::fs::MetadataExt;
+        if parent_meta.dev() != opened_parent_meta.dev()
+            || parent_meta.ino() != opened_parent_meta.ino()
+        {
+            return Err(403);
+        }
     }
-    let file = opts.open(&tmp_path).map_err(|_| 500_u16)?;
-    let parent_dir = parent.to_path_buf();
 
+    #[cfg(unix)]
+    let open_flags = rustix::fs::OFlags::WRONLY
+        | rustix::fs::OFlags::CREATE
+        | rustix::fs::OFlags::EXCL
+        | rustix::fs::OFlags::NOFOLLOW
+        | rustix::fs::OFlags::CLOEXEC;
+    #[cfg(not(unix))]
+    let open_flags = rustix::fs::OFlags::WRONLY
+        | rustix::fs::OFlags::CREATE
+        | rustix::fs::OFlags::EXCL
+        | rustix::fs::OFlags::CLOEXEC;
+    let fd = rustix::fs::openat(
+        &parent_fd,
+        &tmp_name,
+        open_flags,
+        rustix::fs::Mode::from_raw_mode((access_mode & 0o7777) as _),
+    )
+    .map_err(|_| 500_u16)?;
+    let file = std::fs::File::from(fd);
     Ok(PreparedDavPut {
         file,
-        tmp_path,
-        target_path: resolved.target_path,
-        parent_dir,
-        canon_root: resolved.canon_root,
+        parent_fd,
+        tmp_name,
+        target_name,
         existed,
     })
 }
@@ -243,10 +278,9 @@ where
 
     let PreparedDavPut {
         mut file,
-        tmp_path,
-        target_path,
-        parent_dir,
-        canon_root,
+        parent_fd,
+        tmp_name,
+        target_name,
         existed,
     } = match prepared {
         Ok(p) => p,
@@ -257,16 +291,19 @@ where
     if let Some(buffered) = session.as_downstream().get_retry_buffer() {
         if params.max_body_size > 0 && (buffered.len() as u64) > params.max_body_size {
             drop(file);
-            let tmp_del = tmp_path.clone();
-            let _ = tokio::task::spawn_blocking(move || cleanup_tmp_file_sync(tmp_del)).await;
+            cleanup_tmp_file(&parent_fd, &tmp_name).await;
             return emit_dav_error(session, 413, params, resolve_var).await;
         }
-        let tmp_del = tmp_path.clone();
+        let tmp_del_fd = parent_fd.try_clone().or_err(
+            ErrorType::InternalError,
+            "failed to clone WebDAV PUT parent directory handle",
+        )?;
+        let tmp_del_name = tmp_name.clone();
         let write_res = tokio::task::spawn_blocking(move || {
             let res = file.write_all(&buffered);
             if res.is_err() {
                 drop(file);
-                cleanup_tmp_file_sync(tmp_del);
+                cleanup_tmp_file_sync(&tmp_del_fd, &tmp_del_name);
                 Err(500_u16)
             } else {
                 Ok(file)
@@ -284,9 +321,7 @@ where
                 Ok(opt) => opt,
                 Err(err) => {
                     drop(file);
-                    let tmp_del = tmp_path.clone();
-                    let _ =
-                        tokio::task::spawn_blocking(move || cleanup_tmp_file_sync(tmp_del)).await;
+                    cleanup_tmp_file(&parent_fd, &tmp_name).await;
                     return Err(err);
                 }
             };
@@ -296,20 +331,23 @@ where
             let next_len = written_bytes.saturating_add(chunk.len() as u64);
             if params.max_body_size > 0 && next_len > params.max_body_size {
                 drop(file);
-                let tmp_del = tmp_path.clone();
-                let _ = tokio::task::spawn_blocking(move || cleanup_tmp_file_sync(tmp_del)).await;
+                cleanup_tmp_file(&parent_fd, &tmp_name).await;
                 return emit_dav_error(session, 413, params, resolve_var).await;
             }
             written_bytes = next_len;
             if chunk.is_empty() {
                 continue;
             }
-            let tmp_del = tmp_path.clone();
+            let tmp_del_fd = parent_fd.try_clone().or_err(
+                ErrorType::InternalError,
+                "failed to clone WebDAV PUT parent directory handle",
+            )?;
+            let tmp_del_name = tmp_name.clone();
             let write_res = tokio::task::spawn_blocking(move || {
                 let res = file.write_all(&chunk);
                 if res.is_err() {
                     drop(file);
-                    cleanup_tmp_file_sync(tmp_del);
+                    cleanup_tmp_file_sync(&tmp_del_fd, &tmp_del_name);
                     Err(500_u16)
                 } else {
                     Ok(file)
@@ -328,29 +366,26 @@ where
         let sync_ok = file.sync_all();
         drop(file);
         if sync_ok.is_err() {
-            cleanup_tmp_file_sync(tmp_path);
+            cleanup_tmp_file_sync(&parent_fd, &tmp_name);
             return Err(500);
         }
-        let Ok(canon_p) = std::fs::canonicalize(&parent_dir) else {
-            cleanup_tmp_file_sync(tmp_path);
-            return Err(403);
-        };
-        if !canon_p.starts_with(&canon_root) {
-            cleanup_tmp_file_sync(tmp_path);
-            return Err(403);
+        if let Ok(meta) = rustix::fs::statat(
+            &parent_fd,
+            &target_name,
+            rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
+        ) {
+            let kind = rustix::fs::FileType::from_raw_mode(meta.st_mode);
+            if kind == rustix::fs::FileType::Symlink {
+                cleanup_tmp_file_sync(&parent_fd, &tmp_name);
+                return Err(403);
+            }
+            if kind == rustix::fs::FileType::Directory {
+                cleanup_tmp_file_sync(&parent_fd, &tmp_name);
+                return Err(409);
+            }
         }
-        if let Ok(meta) = std::fs::symlink_metadata(&target_path)
-            && (meta.file_type().is_symlink() || meta.is_dir())
-        {
-            cleanup_tmp_file_sync(tmp_path);
-            return Err(if meta.file_type().is_symlink() {
-                403
-            } else {
-                409
-            });
-        }
-        if std::fs::rename(&tmp_path, &target_path).is_err() {
-            cleanup_tmp_file_sync(tmp_path);
+        if rustix::fs::renameat(&parent_fd, &tmp_name, &parent_fd, &target_name).is_err() {
+            cleanup_tmp_file_sync(&parent_fd, &tmp_name);
             return Err(500);
         }
         Ok(if existed { 204 } else { 201 })
@@ -864,34 +899,141 @@ fn put_file_sync(
     Ok(if existed { 204 } else { 201 })
 }
 
+fn open_parent_handle(
+    path: &Path,
+    canon_root: &Path,
+) -> Result<(std::fs::File, std::ffi::OsString), u16> {
+    let parent = path.parent().ok_or(403_u16)?;
+    let name = path.file_name().ok_or(403_u16)?.to_owned();
+    let canonical_parent = std::fs::canonicalize(parent).map_err(|_| 403_u16)?;
+    if !canonical_parent.starts_with(canon_root) {
+        return Err(403);
+    }
+    let before = std::fs::metadata(&canonical_parent).map_err(|_| 403_u16)?;
+    if !before.is_dir() {
+        return Err(403);
+    }
+    let fd = std::fs::File::open(&canonical_parent).map_err(|_| 403_u16)?;
+    let after = fd.metadata().map_err(|_| 403_u16)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if before.dev() != after.dev() || before.ino() != after.ino() {
+            return Err(403);
+        }
+    }
+    Ok((fd, name))
+}
+
 fn delete_target_sync(resolved: &ResolvedDavPath) -> Result<u16, u16> {
     if resolved.target_path == resolved.canon_root {
         return Err(403);
     }
-    let Ok(meta) = std::fs::symlink_metadata(&resolved.target_path) else {
-        return Err(404);
-    };
-    if meta.is_dir() {
-        std::fs::remove_dir_all(&resolved.target_path).map_err(|_| 500_u16)?;
-    } else {
-        std::fs::remove_file(&resolved.target_path).map_err(|_| 500_u16)?;
+    let (parent_fd, name) = open_parent_handle(&resolved.target_path, &resolved.canon_root)?;
+    let meta = rustix::fs::statat(&parent_fd, &name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
+        .map_err(|_| 404_u16)?;
+    if rustix::fs::FileType::from_raw_mode(meta.st_mode) == rustix::fs::FileType::Directory {
+        let dir_fd = rustix::fs::openat(
+            &parent_fd,
+            &name,
+            rustix::fs::OFlags::RDONLY
+                | rustix::fs::OFlags::DIRECTORY
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )
+        .map_err(|_| 403_u16)?;
+        let dir = rustix::fs::Dir::new(dir_fd).map_err(|_| 500_u16)?;
+        let mut dir = dir;
+        while let Some(entry) = dir.read() {
+            let entry = entry.map_err(|_| 500_u16)?;
+            let child = entry.file_name();
+            if child.to_bytes() == b"." || child.to_bytes() == b".." {
+                continue;
+            }
+            if child.to_bytes().to_ascii_lowercase().starts_with(b".ht") {
+                return Err(403);
+            }
+            delete_entry_recursive(&dir, child)?;
+        }
+        rustix::fs::unlinkat(&parent_fd, &name, rustix::fs::AtFlags::REMOVEDIR)
+            .map_err(|_| 500_u16)?;
+        return Ok(204);
     }
+    rustix::fs::unlinkat(&parent_fd, &name, rustix::fs::AtFlags::empty()).map_err(|_| 500_u16)?;
     Ok(204)
 }
 
-fn mkcol_sync(resolved: &ResolvedDavPath, access_mode: u32) -> Result<u16, u16> {
-    if resolved.target_path.exists() {
-        return Err(405);
+fn delete_entry_recursive(parent_fd: &rustix::fs::Dir, child: &std::ffi::CStr) -> Result<(), u16> {
+    let fd = parent_fd.fd().map_err(|_| 500_u16)?;
+    let meta = rustix::fs::statat(fd, child, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
+        .map_err(|_| 404_u16)?;
+    if rustix::fs::FileType::from_raw_mode(meta.st_mode) == rustix::fs::FileType::Directory {
+        let dir_fd = rustix::fs::openat(
+            fd,
+            child,
+            rustix::fs::OFlags::RDONLY
+                | rustix::fs::OFlags::DIRECTORY
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )
+        .map_err(|_| 403_u16)?;
+        let dir = rustix::fs::Dir::new(dir_fd).map_err(|_| 500_u16)?;
+        let mut dir = dir;
+        while let Some(entry) = dir.read() {
+            let entry = entry.map_err(|_| 500_u16)?;
+            let descendant = entry.file_name();
+            if descendant.to_bytes() == b"." || descendant.to_bytes() == b".." {
+                continue;
+            }
+            if descendant
+                .to_bytes()
+                .to_ascii_lowercase()
+                .starts_with(b".ht")
+            {
+                return Err(403);
+            }
+            delete_entry_recursive(&dir, descendant)?;
+        }
+        rustix::fs::unlinkat(fd, child, rustix::fs::AtFlags::REMOVEDIR).map_err(|_| 500_u16)?;
+    } else {
+        rustix::fs::unlinkat(fd, child, rustix::fs::AtFlags::empty()).map_err(|_| 500_u16)?;
     }
+    Ok(())
+}
+
+fn mkcol_sync(resolved: &ResolvedDavPath, access_mode: u32) -> Result<u16, u16> {
     let Some(parent) = resolved.target_path.parent() else {
         return Err(403);
     };
     if !parent.is_dir() {
         return Err(409);
     }
-    std::fs::create_dir(&resolved.target_path).map_err(|_| 500_u16)?;
+    let (parent_fd, name) = open_parent_handle(&resolved.target_path, &resolved.canon_root)?;
+    if rustix::fs::mkdirat(
+        &parent_fd,
+        &name,
+        rustix::fs::Mode::from_raw_mode((access_mode & 0o7777) as _),
+    )
+    .is_err()
+    {
+        let exists =
+            rustix::fs::statat(&parent_fd, &name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW).is_ok();
+        return Err(if exists { 405 } else { 500 });
+    }
     let dir_mode = access_mode | ((access_mode & 0o444) >> 2) | 0o100;
-    let _ = apply_unix_mode(&resolved.target_path, dir_mode);
+    if let Ok(dir_fd) = rustix::fs::openat(
+        &parent_fd,
+        &name,
+        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::NOFOLLOW,
+        rustix::fs::Mode::empty(),
+    ) {
+        let _ = rustix::fs::fchmod(
+            &dir_fd,
+            rustix::fs::Mode::from_raw_mode((dir_mode & 0o7777) as _),
+        );
+    }
     Ok(201)
 }
 
@@ -904,107 +1046,414 @@ fn copy_or_move_sync(
     access_mode: u32,
     disable_symlinks: &DisableSymlinks,
 ) -> Result<u16, u16> {
-    let Ok(src_lstat) = std::fs::symlink_metadata(&src.target_path) else {
-        return Err(404);
-    };
-    if src_lstat.file_type().is_symlink() {
-        return Err(403);
-    }
     if src.target_path == dst.target_path || dst.target_path == dst.canon_root {
         return Err(403);
     }
     if dst.target_path.starts_with(&src.target_path) {
         return Err(403);
     }
-    let dst_lstat = std::fs::symlink_metadata(&dst.target_path).ok();
-    if let Some(ref dl) = dst_lstat
-        && dl.file_type().is_symlink()
+    let (src_parent, src_name) = open_parent_handle(&src.target_path, &src.canon_root)?;
+    let src_stat = rustix::fs::statat(
+        &src_parent,
+        &src_name,
+        rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
+    )
+    .map_err(|_| 404_u16)?;
+    let src_type = rustix::fs::FileType::from_raw_mode(src_stat.st_mode);
+    if src_type == rustix::fs::FileType::Symlink {
+        return Err(403);
+    }
+    if src_type != rustix::fs::FileType::Directory && src_type != rustix::fs::FileType::RegularFile
     {
         return Err(403);
     }
-    let dst_existed = dst_lstat.is_some();
-    if dst_existed && !overwrite {
-        return Err(412);
+    if src_type == rustix::fs::FileType::Directory {
+        validate_tree_at(&src_parent, &src_name)?;
     }
     let Some(dst_parent) = dst.target_path.parent() else {
         return Err(403);
     };
     ensure_parent_dir_sync(dst_parent, &dst.canon_root, disable_symlinks, create_full)?;
-
-    if dst_existed {
-        if dst_lstat.as_ref().is_some_and(|m| m.is_dir()) {
-            std::fs::remove_dir_all(&dst.target_path).map_err(|_| 500_u16)?;
+    let (dst_parent_fd, dst_name) = open_parent_handle(&dst.target_path, &dst.canon_root)?;
+    let dst_stat = rustix::fs::statat(
+        &dst_parent_fd,
+        &dst_name,
+        rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
+    )
+    .ok();
+    if dst_stat.as_ref().is_some_and(|stat| {
+        rustix::fs::FileType::from_raw_mode(stat.st_mode) == rustix::fs::FileType::Symlink
+    }) {
+        return Err(403);
+    }
+    let dst_existed = dst_stat.is_some();
+    if dst_existed && !overwrite {
+        return Err(412);
+    }
+    if let Some(stat) = dst_stat {
+        if rustix::fs::FileType::from_raw_mode(stat.st_mode) == rustix::fs::FileType::Directory {
+            remove_tree_at(&dst_parent_fd, &dst_name)?;
         } else {
-            std::fs::remove_file(&dst.target_path).map_err(|_| 500_u16)?;
+            rustix::fs::unlinkat(&dst_parent_fd, &dst_name, rustix::fs::AtFlags::empty())
+                .map_err(|_| 500_u16)?;
         }
     }
-
-    if src_lstat.is_dir() {
-        copy_dir_recursive(&src.target_path, &dst.target_path, access_mode).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::PermissionDenied {
-                403_u16
-            } else {
-                500_u16
-            }
-        })?;
+    if is_move && rustix::fs::renameat(&src_parent, &src_name, &dst_parent_fd, &dst_name).is_ok() {
+        let moved_stat = rustix::fs::statat(
+            &dst_parent_fd,
+            &dst_name,
+            rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
+        );
+        let moved_matches_source = moved_stat.is_ok_and(|stat| {
+            rustix::fs::FileType::from_raw_mode(stat.st_mode) == src_type
+                && stat.st_dev == src_stat.st_dev
+                && stat.st_ino == src_stat.st_ino
+        });
+        if !moved_matches_source {
+            let _ = rustix::fs::unlinkat(&dst_parent_fd, &dst_name, rustix::fs::AtFlags::empty());
+            return Err(403);
+        }
+        return Ok(if dst_existed { 204 } else { 201 });
+    }
+    if src_type == rustix::fs::FileType::Directory {
+        if let Err(code) = copy_tree_at(
+            &src_parent,
+            &src_name,
+            &dst_parent_fd,
+            &dst_name,
+            access_mode,
+        ) {
+            let _ = remove_tree_at(&dst_parent_fd, &dst_name);
+            return Err(code);
+        }
         if is_move {
-            std::fs::remove_dir_all(&src.target_path).map_err(|_| 500_u16)?;
+            let current = rustix::fs::statat(
+                &src_parent,
+                &src_name,
+                rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
+            )
+            .map_err(|_| 404_u16)?;
+            if current.st_dev != src_stat.st_dev || current.st_ino != src_stat.st_ino {
+                return Err(403);
+            }
+            remove_tree_at(&src_parent, &src_name)?;
         }
     } else {
-        if is_move && std::fs::rename(&src.target_path, &dst.target_path).is_ok() {
-            return Ok(if dst_existed { 204 } else { 201 });
-        }
-        std::fs::copy(&src.target_path, &dst.target_path).map_err(|_| 500_u16)?;
-        let _ = apply_unix_mode(&dst.target_path, access_mode);
+        copy_file_at(
+            &src_parent,
+            &src_name,
+            &dst_parent_fd,
+            &dst_name,
+            access_mode,
+        )?;
         if is_move {
-            std::fs::remove_file(&src.target_path).map_err(|_| 500_u16)?;
+            let current = rustix::fs::statat(
+                &src_parent,
+                &src_name,
+                rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
+            )
+            .map_err(|_| 404_u16)?;
+            if current.st_dev != src_stat.st_dev || current.st_ino != src_stat.st_ino {
+                return Err(403);
+            }
+            rustix::fs::unlinkat(&src_parent, &src_name, rustix::fs::AtFlags::empty())
+                .map_err(|_| 500_u16)?;
         }
     }
     Ok(if dst_existed { 204 } else { 201 })
 }
 
-fn copy_dir_recursive(src: &Path, dst: &Path, access_mode: u32) -> std::io::Result<()> {
-    std::fs::create_dir_all(dst)?;
-    let dir_mode = access_mode | ((access_mode & 0o444) >> 2) | 0o100;
-    apply_unix_mode(dst, dir_mode)?;
-    for entry in std::fs::read_dir(src)? {
-        let entry = entry?;
-        let fname = entry.file_name();
-        if fname
-            .to_string_lossy()
-            .to_ascii_lowercase()
-            .starts_with(".ht")
-        {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "access to .ht* files via WebDAV is forbidden",
-            ));
+fn remove_tree_at(parent: &std::fs::File, name: &std::ffi::OsStr) -> Result<(), u16> {
+    let fd = rustix::fs::openat(
+        parent,
+        name,
+        rustix::fs::OFlags::RDONLY
+            | rustix::fs::OFlags::DIRECTORY
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .map_err(|_| 403_u16)?;
+    let dir = rustix::fs::Dir::new(fd).map_err(|_| 500_u16)?;
+    let mut dir = dir;
+    while let Some(entry) = dir.read() {
+        let entry = entry.map_err(|_| 500_u16)?;
+        let child = entry.file_name();
+        if child.to_bytes() == b"." || child.to_bytes() == b".." {
+            continue;
         }
-        let src_p = entry.path();
-        let meta = std::fs::symlink_metadata(&src_p)?;
-        if meta.file_type().is_symlink() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "symlinks are forbidden inside WebDAV directory COPY/MOVE",
-            ));
+        remove_entry_at(&dir, child)?;
+    }
+    rustix::fs::unlinkat(parent, name, rustix::fs::AtFlags::REMOVEDIR).map_err(|_| 500_u16)
+}
+
+fn remove_entry_at(parent: &rustix::fs::Dir, name: &std::ffi::CStr) -> Result<(), u16> {
+    if name.to_bytes().to_ascii_lowercase().starts_with(b".ht") {
+        return Err(403);
+    }
+    let fd = parent.fd().map_err(|_| 500_u16)?;
+    let stat =
+        rustix::fs::statat(fd, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW).map_err(|_| 404_u16)?;
+    if rustix::fs::FileType::from_raw_mode(stat.st_mode) == rustix::fs::FileType::Directory {
+        let child_fd = rustix::fs::openat(
+            fd,
+            name,
+            rustix::fs::OFlags::RDONLY
+                | rustix::fs::OFlags::DIRECTORY
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )
+        .map_err(|_| 403_u16)?;
+        let child_dir = rustix::fs::Dir::new(child_fd).map_err(|_| 500_u16)?;
+        let mut child_dir = child_dir;
+        while let Some(entry) = child_dir.read() {
+            let entry = entry.map_err(|_| 500_u16)?;
+            let descendant = entry.file_name();
+            if descendant.to_bytes() == b"." || descendant.to_bytes() == b".." {
+                continue;
+            }
+            remove_entry_at(&child_dir, descendant)?;
         }
-        let dst_p = dst.join(fname);
-        if meta.is_dir() {
-            copy_dir_recursive(&src_p, &dst_p, access_mode)?;
-        } else {
-            std::fs::copy(&src_p, &dst_p)?;
-            apply_unix_mode(&dst_p, access_mode)?;
+        rustix::fs::unlinkat(fd, name, rustix::fs::AtFlags::REMOVEDIR).map_err(|_| 500_u16)
+    } else {
+        rustix::fs::unlinkat(fd, name, rustix::fs::AtFlags::empty()).map_err(|_| 500_u16)
+    }
+}
+
+fn validate_tree_at(parent: &std::fs::File, name: &std::ffi::OsStr) -> Result<(), u16> {
+    let fd = rustix::fs::openat(
+        parent,
+        name,
+        rustix::fs::OFlags::RDONLY
+            | rustix::fs::OFlags::DIRECTORY
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .map_err(|_| 403_u16)?;
+    let dir = rustix::fs::Dir::new(fd).map_err(|_| 500_u16)?;
+    let mut dir = dir;
+    while let Some(entry) = dir.read() {
+        let entry = entry.map_err(|_| 500_u16)?;
+        let child = entry.file_name();
+        if child.to_bytes() == b"." || child.to_bytes() == b".." {
+            continue;
+        }
+        if child.to_bytes().to_ascii_lowercase().starts_with(b".ht") {
+            return Err(403);
+        }
+        let parent_fd = dir.fd().map_err(|_| 500_u16)?;
+        let stat = rustix::fs::statat(parent_fd, child, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
+            .map_err(|_| 403_u16)?;
+        match rustix::fs::FileType::from_raw_mode(stat.st_mode) {
+            rustix::fs::FileType::Directory => {
+                let child_fd = rustix::fs::openat(
+                    parent_fd,
+                    child,
+                    rustix::fs::OFlags::RDONLY
+                        | rustix::fs::OFlags::DIRECTORY
+                        | rustix::fs::OFlags::NOFOLLOW
+                        | rustix::fs::OFlags::CLOEXEC,
+                    rustix::fs::Mode::empty(),
+                )
+                .map_err(|_| 403_u16)?;
+                let child_file = std::fs::File::from(child_fd);
+                validate_open_tree(&child_file)?;
+            }
+            rustix::fs::FileType::RegularFile => {}
+            _ => return Err(403),
         }
     }
     Ok(())
 }
 
+fn validate_open_tree(directory: &std::fs::File) -> Result<(), u16> {
+    let dir = rustix::fs::Dir::read_from(directory).map_err(|_| 500_u16)?;
+    let mut dir = dir;
+    while let Some(entry) = dir.read() {
+        let entry = entry.map_err(|_| 500_u16)?;
+        let child = entry.file_name();
+        if child.to_bytes() == b"." || child.to_bytes() == b".." {
+            continue;
+        }
+        if child.to_bytes().to_ascii_lowercase().starts_with(b".ht") {
+            return Err(403);
+        }
+        let parent_fd = dir.fd().map_err(|_| 500_u16)?;
+        let stat = rustix::fs::statat(parent_fd, child, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
+            .map_err(|_| 403_u16)?;
+        match rustix::fs::FileType::from_raw_mode(stat.st_mode) {
+            rustix::fs::FileType::Directory => {
+                let child_fd = rustix::fs::openat(
+                    parent_fd,
+                    child,
+                    rustix::fs::OFlags::RDONLY
+                        | rustix::fs::OFlags::DIRECTORY
+                        | rustix::fs::OFlags::NOFOLLOW
+                        | rustix::fs::OFlags::CLOEXEC,
+                    rustix::fs::Mode::empty(),
+                )
+                .map_err(|_| 403_u16)?;
+                validate_open_tree(&std::fs::File::from(child_fd))?;
+            }
+            rustix::fs::FileType::RegularFile => {}
+            _ => return Err(403),
+        }
+    }
+    Ok(())
+}
+
+fn copy_file_at(
+    src_parent: &std::fs::File,
+    src: &std::ffi::OsStr,
+    dst_parent: &std::fs::File,
+    dst: &std::ffi::OsStr,
+    mode: u32,
+) -> Result<(), u16> {
+    let src_fd = rustix::fs::openat(
+        src_parent,
+        src,
+        rustix::fs::OFlags::RDONLY
+            | rustix::fs::OFlags::NONBLOCK
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .map_err(|_| 403_u16)?;
+    if rustix::fs::FileType::from_raw_mode(rustix::fs::fstat(&src_fd).map_err(|_| 403_u16)?.st_mode)
+        != rustix::fs::FileType::RegularFile
+    {
+        return Err(403);
+    }
+    let mut src_file = std::fs::File::from(src_fd);
+    let dst_fd = rustix::fs::openat(
+        dst_parent,
+        dst,
+        rustix::fs::OFlags::WRONLY
+            | rustix::fs::OFlags::CREATE
+            | rustix::fs::OFlags::EXCL
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::from_raw_mode((mode & 0o7777) as _),
+    )
+    .map_err(|_| 500_u16)?;
+    let mut dst_file = std::fs::File::from(dst_fd);
+    let result = std::io::copy(&mut src_file, &mut dst_file).and_then(|_| dst_file.sync_all());
+    drop(dst_file);
+    if result.is_err() {
+        let _ = rustix::fs::unlinkat(dst_parent, dst, rustix::fs::AtFlags::empty());
+        return Err(500);
+    }
+    Ok(())
+}
+
+fn copy_tree_at(
+    src_parent: &std::fs::File,
+    src: &std::ffi::OsStr,
+    dst_parent: &std::fs::File,
+    dst: &std::ffi::OsStr,
+    mode: u32,
+) -> Result<(), u16> {
+    rustix::fs::mkdirat(
+        dst_parent,
+        dst,
+        rustix::fs::Mode::from_raw_mode(((mode | ((mode & 0o444) >> 2) | 0o100) & 0o7777) as _),
+    )
+    .map_err(|_| 500_u16)?;
+    let src_fd = rustix::fs::openat(
+        src_parent,
+        src,
+        rustix::fs::OFlags::RDONLY
+            | rustix::fs::OFlags::DIRECTORY
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .map_err(|_| 403_u16)?;
+    let dst_fd = rustix::fs::openat(
+        dst_parent,
+        dst,
+        rustix::fs::OFlags::RDONLY
+            | rustix::fs::OFlags::DIRECTORY
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .map_err(|_| 500_u16)?;
+    let src_dir = rustix::fs::Dir::new(src_fd).map_err(|_| 500_u16)?;
+    let mut src_dir = src_dir;
+    let dst_file = std::fs::File::from(dst_fd);
+    while let Some(entry) = src_dir.read() {
+        let entry = entry.map_err(|_| 500_u16)?;
+        let child = entry.file_name();
+        if child.to_bytes() == b"." || child.to_bytes() == b".." {
+            continue;
+        }
+        if child.to_bytes().to_ascii_lowercase().starts_with(b".ht") {
+            return Err(403);
+        }
+        let parent_fd = src_dir.fd().map_err(|_| 500_u16)?;
+        let stat = rustix::fs::statat(parent_fd, child, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
+            .map_err(|_| 403_u16)?;
+        let child_type = rustix::fs::FileType::from_raw_mode(stat.st_mode);
+        if child_type == rustix::fs::FileType::Symlink {
+            return Err(403);
+        }
+        if child_type != rustix::fs::FileType::Directory
+            && child_type != rustix::fs::FileType::RegularFile
+        {
+            return Err(403);
+        }
+        if child_type == rustix::fs::FileType::Directory {
+            copy_tree_at(
+                &std::fs::File::from(
+                    rustix::fs::openat(
+                        parent_fd,
+                        b".".as_slice(),
+                        rustix::fs::OFlags::RDONLY
+                            | rustix::fs::OFlags::DIRECTORY
+                            | rustix::fs::OFlags::CLOEXEC,
+                        rustix::fs::Mode::empty(),
+                    )
+                    .map_err(|_| 500_u16)?,
+                ),
+                std::ffi::OsStr::new(child.to_str().map_err(|_| 403_u16)?),
+                &dst_file,
+                std::ffi::OsStr::new(child.to_str().map_err(|_| 403_u16)?),
+                mode,
+            )?;
+        } else {
+            copy_file_at(
+                &std::fs::File::from(
+                    rustix::fs::openat(
+                        parent_fd,
+                        b".".as_slice(),
+                        rustix::fs::OFlags::RDONLY
+                            | rustix::fs::OFlags::DIRECTORY
+                            | rustix::fs::OFlags::CLOEXEC,
+                        rustix::fs::Mode::empty(),
+                    )
+                    .map_err(|_| 500_u16)?,
+                ),
+                std::ffi::OsStr::new(child.to_str().map_err(|_| 403_u16)?),
+                &dst_file,
+                std::ffi::OsStr::new(child.to_str().map_err(|_| 403_u16)?),
+                mode,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 #[cfg(unix)]
 fn apply_unix_mode(path: &Path, mode: u32) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt as _;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
 }
 
+#[cfg(test)]
 #[cfg(not(unix))]
 fn apply_unix_mode(_path: &Path, _mode: u32) -> std::io::Result<()> {
     Ok(())
@@ -1213,6 +1662,65 @@ mod tests {
             204
         );
         assert_eq!(delete_target_sync(&moved), Err(404));
+
+        let collection = resolve_dav_target(&root_str, false, "/docs/collection", "/")
+            .map_err(|c| format!("err {c}"))?;
+        assert_eq!(
+            mkcol_sync(&collection, 0o755).map_err(|c| format!("err {c}"))?,
+            201
+        );
+        let child = resolve_dav_target(&root_str, false, "/docs/collection/child.txt", "/")
+            .map_err(|c| format!("err {c}"))?;
+        assert_eq!(
+            put_file_sync(&child, b"data", false, 0o644).map_err(|c| format!("err {c}"))?,
+            201
+        );
+        let hidden_child = collection.target_path.join(".htaccess");
+        fs::write(&hidden_child, b"deny")?;
+        assert_eq!(delete_target_sync(&collection), Err(403));
+        fs::remove_file(&hidden_child)?;
+        assert_eq!(
+            delete_target_sync(&collection).map_err(|c| format!("err {c}"))?,
+            204
+        );
+        assert!(!collection.target_path.exists());
+
+        let tree = resolve_dav_target(&root_str, false, "/docs/tree", "/")
+            .map_err(|c| format!("err {c}"))?;
+        assert_eq!(
+            mkcol_sync(&tree, 0o755).map_err(|c| format!("err {c}"))?,
+            201
+        );
+        let tree_child = resolve_dav_target(&root_str, false, "/docs/tree/file.txt", "/")
+            .map_err(|c| format!("err {c}"))?;
+        assert_eq!(
+            put_file_sync(&tree_child, b"tree", false, 0o644).map_err(|c| format!("err {c}"))?,
+            201
+        );
+        let tree_copy = resolve_dav_target(&root_str, false, "/docs/tree-copy", "/")
+            .map_err(|c| format!("err {c}"))?;
+        assert_eq!(
+            copy_or_move_sync(
+                &tree,
+                &tree_copy,
+                false,
+                false,
+                false,
+                0o644,
+                &DisableSymlinks::Off
+            )
+            .map_err(|c| format!("err {c}"))?,
+            201
+        );
+        assert_eq!(fs::read(tree_copy.target_path.join("file.txt"))?, b"tree");
+        assert_eq!(
+            delete_target_sync(&tree).map_err(|c| format!("err {c}"))?,
+            204
+        );
+        assert_eq!(
+            delete_target_sync(&tree_copy).map_err(|c| format!("err {c}"))?,
+            204
+        );
         Ok(())
     }
 
@@ -1230,5 +1738,40 @@ mod tests {
             resolve_dav_target("/tmp", false, "/../etc/passwd", "/").err(),
             Some(403)
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parent_handle_rejects_symlink_escape() -> Result<(), Box<dyn std::error::Error>> {
+        let root = TestDir::new()?;
+        let outside = TestDir::new()?;
+        let link = root.path().join("link");
+        std::os::unix::fs::symlink(outside.path(), &link)?;
+        let target = link.join("file.txt");
+        assert!(matches!(open_parent_handle(&target, root.path()), Err(403)));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn move_rejects_symlinks_inside_directory_tree() -> Result<(), Box<dyn std::error::Error>> {
+        let root = TestDir::new()?;
+        let outside = TestDir::new()?;
+        let source = root.path().join("source");
+        fs::create_dir(&source)?;
+        fs::write(outside.path().join("secret"), b"secret")?;
+        std::os::unix::fs::symlink(outside.path().join("secret"), source.join("link"))?;
+        let root_str = root.path().to_string_lossy().into_owned();
+        let src = resolve_dav_target(&root_str, false, "/source", "/")
+            .map_err(|code| format!("err {code}"))?;
+        let dst = resolve_dav_target(&root_str, false, "/moved", "/")
+            .map_err(|code| format!("err {code}"))?;
+        assert_eq!(
+            copy_or_move_sync(&src, &dst, true, false, false, 0o644, &DisableSymlinks::Off),
+            Err(403)
+        );
+        assert!(source.exists());
+        assert!(!dst.target_path.exists());
+        Ok(())
     }
 }

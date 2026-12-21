@@ -116,6 +116,7 @@ To guarantee **true drop-in behavioral fidelity** (not just our interpretation o
      - `NGN-SEC-035`: Unconditional canonical root containment (`403 Forbidden`) on static file symlinks escaping `root`, even when `disable_symlinks off;` is configured.
      - `NGN-SEC-019`: RFC 9110 `414 URI Too Long` / `431 Request Header Fields Too Large` for oversized request lines/headers exceeding `large_client_header_buffers`.
      - `NGN-SEC-005`: Default `upstream_deny_cidrs` SSRF protection blocking loopback, link-local/metadata, IPv4-mapped IPv6 (`::ffff:0:0/96`), and `unix:` sockets on dynamic `$var` `proxy_pass` targets (overridable via `upstream_deny_cidrs off;`).
+     - `NGN-SEC-076`: `autoindex` enumeration stops after 4,096 visible entries to bound memory and CPU on adversarially large directories.
      - Safe `if` execution preserving parent `proxy_pass`/`try_files`/`add_header`, and `add_header ... inherit;`.
 
 ### 4.2 Verified `v0.1.0` Suite Counts

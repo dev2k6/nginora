@@ -317,7 +317,7 @@ impl CertPersistence {
         run_blocking(move || {
             ensure_dir_0700(&root)?;
             let path = root.join("account.json");
-            atomic_write_0600(&path, credentials_json.expose().as_bytes())
+            atomic_write_0600(&root, &path, credentials_json.expose().as_bytes())
         })
         .await
     }
@@ -325,13 +325,14 @@ impl CertPersistence {
     /// Loads `<root>/account.json` if it exists, rejecting symlinks (`NGN-SEC-070`) and
     /// group/world-accessible permissions (`mode & 0o077 != 0`).
     pub async fn load_account_json(&self) -> Result<Option<SecretString>, AcmeError> {
+        let root = self.root.clone();
         let path = self.account_path();
         run_blocking(move || {
             let Some(_meta) = reject_if_symlink(&path)? else {
                 return Ok(None);
             };
             verify_secret_file_mode_0600(&path)?;
-            let content = read_regular_file_nofollow(&path, true)?;
+            let content = read_regular_file_nofollow(&root, &path, true)?;
             Ok(Some(SecretString::new(content)))
         })
         .await
@@ -352,14 +353,16 @@ impl CertPersistence {
             let meta_bytes = serde_json::to_vec_pretty(&cert.to_meta())?;
             // Write public chain first, then private key with strict 0600 mode, then meta commit marker.
             atomic_write_0600(
+                &root,
                 &cert_dir.join("fullchain.pem"),
                 cert.fullchain_pem.as_bytes(),
             )?;
             atomic_write_0600(
+                &root,
                 &cert_dir.join("privkey.pem"),
                 cert.privkey_pem.expose().as_bytes(),
             )?;
-            atomic_write_0600(&cert_dir.join("meta.json"), &meta_bytes)?;
+            atomic_write_0600(&root, &cert_dir.join("meta.json"), &meta_bytes)?;
             Ok(())
         })
         .await
@@ -372,8 +375,10 @@ impl CertPersistence {
         primary_domain: &str,
     ) -> Result<Option<IssuedCertificate>, AcmeError> {
         let cert_dir = self.cert_dir_for(primary_domain)?;
+        let root = self.root.clone();
         let fallback_domain = normalize_sni_domain(primary_domain);
-        run_blocking(move || load_cert_from_dir_sync(&cert_dir, Some(&fallback_domain))).await
+        run_blocking(move || load_cert_from_dir_sync(&root, &cert_dir, Some(&fallback_domain)))
+            .await
     }
 
     /// Scans `<root>/certs/*` on `spawn_blocking` and loads all persisted certificate bundles,
@@ -398,6 +403,7 @@ impl CertPersistence {
                 ));
             }
 
+            let _certs_fd = open_storage_directory(&root, &certs_root)?;
             let entries = fs::read_dir(&certs_root).map_err(|e| AcmeError::io(&certs_root, e))?;
             let mut loaded = Vec::new();
             for entry_res in entries {
@@ -415,7 +421,7 @@ impl CertPersistence {
                     name.strip_prefix("_wildcard_.")
                         .map_or_else(|| name.to_owned(), |rest| format!("*.{rest}"))
                 });
-                if let Some(cert) = load_cert_from_dir_sync(&path, dir_name.as_deref())? {
+                if let Some(cert) = load_cert_from_dir_sync(&root, &path, dir_name.as_deref())? {
                     loaded.push(cert);
                 }
             }
@@ -679,26 +685,160 @@ fn reject_if_symlink(path: &Path) -> Result<Option<fs::Metadata>, AcmeError> {
 
 /// Opens `path` with `O_NOFOLLOW | O_NONBLOCK`, verifies on the open FD that it is a regular file
 /// (and `mode & 0o077 == 0` when `require_0600` is set), and reads up to `MAX_STORAGE_FILE_BYTES`.
-fn read_regular_file_nofollow(path: &Path, require_0600: bool) -> Result<String, AcmeError> {
-    let mut opts = OpenOptions::new();
-    opts.read(true);
+fn open_storage_directory(storage_root: &Path, directory: &Path) -> Result<File, AcmeError> {
+    let Some(root_lstat) = reject_if_symlink(storage_root)? else {
+        return Err(AcmeError::io(
+            storage_root,
+            std::io::Error::new(std::io::ErrorKind::NotFound, "ACME storage root is missing"),
+        ));
+    };
+    if !root_lstat.is_dir() {
+        return Err(AcmeError::io(
+            storage_root,
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "ACME storage root is not a directory",
+            ),
+        ));
+    }
+    let relative = directory.strip_prefix(storage_root).map_err(|_| {
+        AcmeError::io(
+            directory,
+            std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "path is outside ACME storage root",
+            ),
+        )
+    })?;
+    let mut current = storage_root.to_path_buf();
+    for component in relative.components() {
+        if let std::path::Component::Normal(name) = component {
+            current.push(name);
+            let Some(meta) = reject_if_symlink(&current)? else {
+                return Err(AcmeError::io(
+                    &current,
+                    std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        "ACME storage directory is missing",
+                    ),
+                ));
+            };
+            if !meta.is_dir() {
+                return Err(AcmeError::io(
+                    &current,
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "ACME storage path component is not a directory",
+                    ),
+                ));
+            }
+        } else {
+            return Err(AcmeError::io(
+                directory,
+                std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "invalid ACME storage path component",
+                ),
+            ));
+        }
+    }
+    let canonical_root =
+        fs::canonicalize(storage_root).map_err(|err| AcmeError::io(storage_root, err))?;
+    let canonical_directory =
+        fs::canonicalize(directory).map_err(|err| AcmeError::io(directory, err))?;
+    if !canonical_directory.starts_with(&canonical_root) {
+        return Err(AcmeError::io(
+            directory,
+            std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "ACME directory escapes storage root",
+            ),
+        ));
+    }
+    let directory_meta =
+        fs::metadata(&canonical_directory).map_err(|err| AcmeError::io(directory, err))?;
+    let fd = rustix::fs::open(
+        &canonical_directory,
+        rustix::fs::OFlags::RDONLY
+            | rustix::fs::OFlags::DIRECTORY
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .map(std::fs::File::from)
+    .map_err(|err| {
+        AcmeError::io(
+            directory,
+            std::io::Error::from_raw_os_error(err.raw_os_error()),
+        )
+    })?;
+    let fd_meta = fd.metadata().map_err(|err| AcmeError::io(directory, err))?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(OFlag::O_NOFOLLOW.bits() | OFlag::O_NONBLOCK.bits());
-    }
-
-    let file = match opts.open(path) {
-        Ok(f) => f,
-        #[cfg(unix)]
-        Err(err) if err.raw_os_error() == Some(nix::libc::ELOOP) => {
-            return Err(AcmeError::SymlinkRejected {
-                path: path.to_path_buf(),
-            });
+        use std::os::unix::fs::MetadataExt as _;
+        if directory_meta.dev() != fd_meta.dev() || directory_meta.ino() != fd_meta.ino() {
+            return Err(AcmeError::io(
+                directory,
+                std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "ACME directory changed during open",
+                ),
+            ));
         }
-        Err(err) => return Err(AcmeError::io(path, err)),
-    };
+        if relative.as_os_str().is_empty()
+            && (root_lstat.dev() != fd_meta.dev() || root_lstat.ino() != fd_meta.ino())
+        {
+            return Err(AcmeError::io(
+                directory,
+                std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "ACME storage root changed during open",
+                ),
+            ));
+        }
+    }
+    Ok(fd)
+}
 
+fn read_regular_file_nofollow(
+    storage_root: &Path,
+    path: &Path,
+    require_0600: bool,
+) -> Result<String, AcmeError> {
+    let parent = path.parent().ok_or_else(|| {
+        AcmeError::io(
+            path,
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing parent"),
+        )
+    })?;
+    let parent_fd = open_storage_directory(storage_root, parent)?;
+    let file_name = path.file_name().ok_or_else(|| {
+        AcmeError::io(
+            path,
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing filename"),
+        )
+    })?;
+    let fd = rustix::fs::openat(
+        &parent_fd,
+        file_name,
+        rustix::fs::OFlags::RDONLY
+            | rustix::fs::OFlags::NONBLOCK
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .map(std::fs::File::from)
+    .map_err(|err| {
+        if err == rustix::io::Errno::LOOP {
+            AcmeError::SymlinkRejected {
+                path: path.to_path_buf(),
+            }
+        } else {
+            AcmeError::io(path, std::io::Error::from_raw_os_error(err.raw_os_error()))
+        }
+    })?;
+
+    let file = fd;
     let fd_meta = file.metadata().map_err(|e| AcmeError::io(path, e))?;
     if !fd_meta.is_file() {
         return Err(AcmeError::io(
@@ -744,6 +884,7 @@ fn read_regular_file_nofollow(path: &Path, require_0600: bool) -> Result<String,
 }
 
 fn load_cert_from_dir_sync(
+    storage_root: &Path,
     cert_dir: &Path,
     fallback_domain: Option<&str>,
 ) -> Result<Option<IssuedCertificate>, AcmeError> {
@@ -759,6 +900,7 @@ fn load_cert_from_dir_sync(
             ),
         ));
     }
+    let _cert_dir_fd = open_storage_directory(storage_root, cert_dir)?;
 
     let fullchain_path = cert_dir.join("fullchain.pem");
     let privkey_path = cert_dir.join("privkey.pem");
@@ -772,13 +914,13 @@ fn load_cert_from_dir_sync(
 
     verify_secret_file_mode_0600(&privkey_path)?;
 
-    let fullchain_pem = read_regular_file_nofollow(&fullchain_path, false)?;
-    let privkey_raw = read_regular_file_nofollow(&privkey_path, true)?;
+    let fullchain_pem = read_regular_file_nofollow(storage_root, &fullchain_path, false)?;
+    let privkey_raw = read_regular_file_nofollow(storage_root, &privkey_path, true)?;
     verify_leaf_cert_matches_private_key(&fullchain_pem, &privkey_raw)?;
     let privkey_pem = SecretString::new(privkey_raw);
 
     if reject_if_symlink(&meta_path)?.is_some() {
-        let meta_raw = read_regular_file_nofollow(&meta_path, false)?;
+        let meta_raw = read_regular_file_nofollow(storage_root, &meta_path, false)?;
         let meta: StoredCertMeta = serde_json::from_str(&meta_raw)?;
         return Ok(Some(IssuedCertificate {
             primary_domain: meta.primary_domain,
@@ -913,14 +1055,18 @@ pub fn verify_secret_file_mode_0600(path: &Path) -> Result<(), AcmeError> {
 /// Atomically writes `contents` to `target_path` by creating a sibling `.tmp.<pid>.<seq>.<nanos>`
 /// file with `0600` + `O_NOFOLLOW` permissions BEFORE writing any bytes, flushing via `sync_all()`,
 /// rejecting symlinks at `target_path`, and renaming over `target_path`.
-fn atomic_write_0600(target_path: &Path, contents: &[u8]) -> Result<(), AcmeError> {
+fn atomic_write_0600(
+    storage_root: &Path,
+    target_path: &Path,
+    contents: &[u8],
+) -> Result<(), AcmeError> {
     let parent = target_path.parent().ok_or_else(|| {
         AcmeError::io(
             target_path,
             std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing parent directory"),
         )
     })?;
-    let Some(parent_meta) = reject_if_symlink(parent)? else {
+    let Some(parent_lstat) = reject_if_symlink(parent)? else {
         return Err(AcmeError::io(
             parent,
             std::io::Error::new(
@@ -929,7 +1075,7 @@ fn atomic_write_0600(target_path: &Path, contents: &[u8]) -> Result<(), AcmeErro
             ),
         ));
     };
-    if !parent_meta.is_dir() {
+    if !parent_lstat.is_dir() {
         return Err(AcmeError::io(
             parent,
             std::io::Error::new(
@@ -938,7 +1084,100 @@ fn atomic_write_0600(target_path: &Path, contents: &[u8]) -> Result<(), AcmeErro
             ),
         ));
     }
+    let Some(root_lstat) = reject_if_symlink(storage_root)? else {
+        return Err(AcmeError::io(
+            storage_root,
+            std::io::Error::new(std::io::ErrorKind::NotFound, "ACME storage root is missing"),
+        ));
+    };
+    if !root_lstat.is_dir() {
+        return Err(AcmeError::io(
+            storage_root,
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "ACME storage root is not a directory",
+            ),
+        ));
+    }
+    let canonical_root =
+        fs::canonicalize(storage_root).map_err(|err| AcmeError::io(storage_root, err))?;
+    let root_fd = rustix::fs::open(
+        &canonical_root,
+        rustix::fs::OFlags::RDONLY
+            | rustix::fs::OFlags::DIRECTORY
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .map(std::fs::File::from)
+    .map_err(|err| {
+        AcmeError::io(
+            storage_root,
+            std::io::Error::from_raw_os_error(err.raw_os_error()),
+        )
+    })?;
+    let root_fd_meta = root_fd
+        .metadata()
+        .map_err(|err| AcmeError::io(storage_root, err))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if root_lstat.dev() != root_fd_meta.dev() || root_lstat.ino() != root_fd_meta.ino() {
+            return Err(AcmeError::io(
+                storage_root,
+                std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "ACME storage root changed during open",
+                ),
+            ));
+        }
+    }
+    let canonical_parent = fs::canonicalize(parent).map_err(|err| AcmeError::io(parent, err))?;
+    if !canonical_parent.starts_with(&canonical_root) {
+        return Err(AcmeError::io(
+            parent,
+            std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "ACME storage parent escapes storage root",
+            ),
+        ));
+    }
+    let parent_meta = fs::metadata(&canonical_parent).map_err(|err| AcmeError::io(parent, err))?;
     let _ = reject_if_symlink(target_path)?;
+
+    let parent_fd = rustix::fs::open(
+        &canonical_parent,
+        rustix::fs::OFlags::RDONLY
+            | rustix::fs::OFlags::DIRECTORY
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .map(std::fs::File::from)
+    .map_err(|err| {
+        AcmeError::io(
+            parent,
+            std::io::Error::from_raw_os_error(err.raw_os_error()),
+        )
+    })?;
+    let opened_parent_meta = parent_fd
+        .metadata()
+        .map_err(|err| AcmeError::io(parent, err))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if parent_meta.dev() != opened_parent_meta.dev()
+            || parent_meta.ino() != opened_parent_meta.ino()
+        {
+            return Err(AcmeError::io(
+                parent,
+                std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "ACME storage parent changed during open",
+                ),
+            ));
+        }
+    }
 
     let file_name = target_path
         .file_name()
@@ -950,55 +1189,80 @@ fn atomic_write_0600(target_path: &Path, contents: &[u8]) -> Result<(), AcmeErro
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.subsec_nanos());
-    let tmp_path = parent.join(format!(".{file_name}.tmp.{pid}.{seq}.{nanos:08x}"));
-
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600).custom_flags(OFlag::O_NOFOLLOW.bits());
-    }
+    let tmp_name = std::ffi::OsString::from(format!(".{file_name}.tmp.{pid}.{seq}.{nanos:08x}"));
+    let target_name = target_path.file_name().ok_or_else(|| {
+        AcmeError::io(
+            target_path,
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing filename"),
+        )
+    })?;
 
     let write_result = (|| -> Result<(), AcmeError> {
-        let mut file = opts
-            .open(&tmp_path)
-            .map_err(|e| AcmeError::io(&tmp_path, e))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(fs::Permissions::from_mode(0o600))
-                .map_err(|e| AcmeError::io(&tmp_path, e))?;
-        }
+        let fd = rustix::fs::openat(
+            &parent_fd,
+            &tmp_name,
+            rustix::fs::OFlags::WRONLY
+                | rustix::fs::OFlags::CREATE
+                | rustix::fs::OFlags::EXCL
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::from_raw_mode(0o600),
+        )
+        .map(std::fs::File::from)
+        .map_err(|err| {
+            AcmeError::io(
+                parent.join(&tmp_name),
+                std::io::Error::from_raw_os_error(err.raw_os_error()),
+            )
+        })?;
+        let mut file = fd;
         file.write_all(contents)
-            .map_err(|e| AcmeError::io(&tmp_path, e))?;
-        file.sync_all().map_err(|e| AcmeError::io(&tmp_path, e))?;
+            .map_err(|e| AcmeError::io(parent.join(&tmp_name), e))?;
+        file.sync_all()
+            .map_err(|e| AcmeError::io(parent.join(&tmp_name), e))?;
         drop(file);
 
         let _ = reject_if_symlink(target_path)?;
-        fs::rename(&tmp_path, target_path).map_err(|e| AcmeError::io(target_path, e))?;
-
-        // Directory metadata fsync via O_DIRECTORY | O_NOFOLLOW FD on Unix for crash durability.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            if let Ok(dir_file) = OpenOptions::new()
-                .read(true)
-                .custom_flags(OFlag::O_DIRECTORY.bits() | OFlag::O_NOFOLLOW.bits())
-                .open(parent)
-            {
-                let _ = dir_file.sync_all();
-            }
-        }
-        #[cfg(not(unix))]
-        if let Ok(dir_file) = File::open(parent) {
-            let _ = dir_file.sync_all();
-        }
+        rustix::fs::renameat(&parent_fd, &tmp_name, &parent_fd, target_name).map_err(|err| {
+            AcmeError::io(
+                target_path,
+                std::io::Error::from_raw_os_error(err.raw_os_error()),
+            )
+        })?;
+        let _ = parent_fd.sync_all();
         Ok(())
     })();
 
     if write_result.is_err() {
-        let _ = fs::remove_file(&tmp_path);
+        let _ = rustix::fs::unlinkat(&parent_fd, &tmp_name, rustix::fs::AtFlags::empty());
     }
     write_result
+}
+
+#[cfg(test)]
+mod storage_tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_secret_write_rejects_parent_symlink_escape() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let nonce = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let base = std::env::temp_dir().join(format!(
+            "nginora_acme_atomic_parent_{}_{}",
+            std::process::id(),
+            nonce
+        ));
+        let root = base.join("storage");
+        let outside = base.join("outside");
+        fs::create_dir_all(&root)?;
+        fs::create_dir_all(outside.join("domain"))?;
+        std::os::unix::fs::symlink(&outside, root.join("certs"))?;
+
+        let target = root.join("certs/domain/privkey.pem");
+        assert!(atomic_write_0600(&root, &target, b"private-key").is_err());
+        assert!(!outside.join("domain/privkey.pem").exists());
+        fs::remove_dir_all(base)?;
+        Ok(())
+    }
 }

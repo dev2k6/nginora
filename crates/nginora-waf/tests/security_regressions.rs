@@ -26,9 +26,9 @@ use nginora_waf::{
     REDIS_GCRA_LUA_SCRIPT, RateLimitZoneRegistry, RealIpResolver, RequestInspectionInput,
     Stage2Input, VerifyChallengeOutcome, WafAction, WafEngine, decompress_bounded,
     decompress_bounded_stream, extract_regex_anchors, format_distributed_rate_limit_key,
-    inspect_body_gate, inspect_body_gate_with_te, join_cookie_headers, normalize_payload,
-    parse_custom_ruleset, parse_form_urlencoded_tokens, parse_json_tokens, parse_multipart_tokens,
-    parse_xml_tokens, solve_pow,
+    inspect_body_gate, inspect_body_gate_with_te, join_cookie_headers, load_custom_ruleset_file,
+    normalize_payload, parse_custom_ruleset, parse_form_urlencoded_tokens, parse_json_tokens,
+    parse_multipart_tokens, parse_xml_tokens, solve_pow,
 };
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -1558,6 +1558,22 @@ fn audit_062_zstd_ratio_and_mmdb_from_file_bounds() -> TestResult {
     assert!(
         MmdbReader::from_file(std::path::Path::new("/nonexistent/nginora/GeoIP.mmdb")).is_err()
     );
+    #[cfg(unix)]
+    {
+        let fifo_dir = std::env::temp_dir().join(format!(
+            "nginora-waf-file-type-{}-{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        std::fs::create_dir_all(&fifo_dir)?;
+        let fifo = fifo_dir.join("named-pipe");
+        nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::from_bits_truncate(0o600))?;
+        let started = Instant::now();
+        assert!(MmdbReader::from_file(&fifo).is_err());
+        assert!(load_custom_ruleset_file(&fifo).is_err());
+        assert!(started.elapsed() < Duration::from_secs(1));
+        std::fs::remove_dir_all(fifo_dir)?;
+    }
     Ok(())
 }
 
@@ -1613,6 +1629,27 @@ fn audit_068_yaml_alias_bomb_and_secret_file_permissions() -> TestResult {
             ..JsChallengeConfig::default()
         };
         assert!(JsChallengeEngine::compile(&ok_cfg, None).is_ok());
+
+        let outside_path = tmp_dir.join("outside.key");
+        std::fs::write(&outside_path, "0123456789abcdef0123456789abcdef")?;
+        std::fs::set_permissions(&outside_path, std::fs::Permissions::from_mode(0o600))?;
+        let symlink_path = tmp_dir.join("linked.key");
+        std::os::unix::fs::symlink(&outside_path, &symlink_path)?;
+        let symlink_cfg = JsChallengeConfig {
+            secret_file: Some(SecretString::new(
+                symlink_path.to_string_lossy().into_owned(),
+            )),
+            ..JsChallengeConfig::default()
+        };
+        assert!(JsChallengeEngine::compile(&symlink_cfg, None).is_err());
+
+        let fifo_path = tmp_dir.join("fifo.key");
+        nix::unistd::mkfifo(&fifo_path, nix::sys::stat::Mode::from_bits_truncate(0o600))?;
+        let fifo_cfg = JsChallengeConfig {
+            secret_file: Some(SecretString::new(fifo_path.to_string_lossy().into_owned())),
+            ..JsChallengeConfig::default()
+        };
+        assert!(JsChallengeEngine::compile(&fifo_cfg, None).is_err());
     }
 
     let short_cfg = JsChallengeConfig {

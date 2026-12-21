@@ -6,7 +6,7 @@
 //! immutable `Arc<[u8]>` buffer with zero per-lookup locks.
 
 use std::collections::BTreeMap;
-use std::fs::File;
+use std::fs::OpenOptions;
 use std::io::Read;
 use std::net::IpAddr;
 use std::path::Path;
@@ -136,15 +136,32 @@ impl MmdbReader {
 
     /// Reads an `.mmdb` v2 file from disk into an immutable `Arc<[u8]>` reader.
     pub fn from_file(path: &Path) -> Result<Self, WafError> {
-        let file = File::open(path).map_err(|e| {
+        let mut options = OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(nix::libc::O_NONBLOCK | nix::libc::O_CLOEXEC);
+        }
+        let file = options.open(path).map_err(|e| {
             WafError::Compilation(format!(
                 "failed to open MMDB file '{}': {e}",
                 path.display()
             ))
         })?;
-        if let Ok(meta) = file.metadata()
-            && meta.len() > MAX_MMDB_FILE_BYTES as u64
-        {
+        let meta = file.metadata().map_err(|e| {
+            WafError::Compilation(format!(
+                "failed to inspect MMDB file '{}': {e}",
+                path.display()
+            ))
+        })?;
+        if !meta.is_file() {
+            return Err(WafError::Compilation(format!(
+                "MMDB path '{}' must be a regular file",
+                path.display()
+            )));
+        }
+        if meta.len() > MAX_MMDB_FILE_BYTES as u64 {
             return Err(WafError::Compilation(format!(
                 "MMDB file '{}' exceeds maximum size of {} bytes",
                 path.display(),

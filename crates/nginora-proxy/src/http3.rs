@@ -32,10 +32,11 @@ use subtle::ConstantTimeEq;
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::sync::Semaphore;
 use tracing::{debug, warn};
 use zeroize::Zeroizing;
 
-use crate::tls::{normalize_sni_host, read_private_key_zeroizing};
+use crate::tls::{normalize_sni_host, read_private_key_zeroizing, read_tls_file_bounded};
 
 /// ALPN protocol identifier for HTTP/3 (RFC 9114 §3.1).
 pub const H3_ALPN: &[u8] = b"h3";
@@ -43,10 +44,25 @@ pub const H3_ALPN: &[u8] = b"h3";
 pub const DEFAULT_H3_MAX_FIELD_SECTION_SIZE: u64 = 65_536;
 /// Default maximum HTTP/3 request body size buffered per stream (16 MiB).
 pub const DEFAULT_H3_MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum aggregate request-body buffering across active HTTP/3 streams (128 MiB).
+pub const MAX_H3_BUFFERED_BODY_BYTES: usize = 128 * 1024 * 1024;
+/// Maximum number of concurrently processed HTTP/3 request streams across all listeners.
+pub const MAX_H3_CONCURRENT_REQUESTS: usize = 16;
+/// Maximum active HTTP/3 connections across all listeners.
+pub const MAX_H3_ACTIVE_CONNECTIONS: usize = 512;
+/// Maximum client-initiated unidirectional streams per HTTP/3 connection.
+pub const MAX_H3_UNI_STREAMS_PER_CONNECTION: u32 = 16;
 /// Default `Alt-Svc` `ma` lifetime in seconds (24 hours).
 pub const DEFAULT_ALT_SVC_MAX_AGE_SECS: u64 = 86_400;
 /// Maximum decoded header lines allowed per HTTP/3 HEADERS block (`NGN-AUDIT-018`).
 pub const MAX_H3_HEADER_COUNT: usize = 100;
+
+fn h3_request_limits(configured_max_body_bytes: usize) -> (usize, usize) {
+    let max_body_bytes = configured_max_body_bytes.clamp(1, MAX_H3_BUFFERED_BODY_BYTES);
+    let max_concurrent_requests =
+        (MAX_H3_BUFFERED_BODY_BYTES / max_body_bytes).clamp(1, MAX_H3_CONCURRENT_REQUESTS);
+    (max_body_bytes, max_concurrent_requests)
+}
 /// Maximum buffered bytes allowed on a client HTTP/3 control stream (`NGN-AUDIT-018`).
 const MAX_H3_CONTROL_BUF_BYTES: usize = 65_536;
 /// Maximum timestamp skew accepted for signed HTTP/3->HTTP/1.1 loopback metadata (`NGN-AUDIT-001`).
@@ -709,12 +725,16 @@ impl Http3CertStore {
             else {
                 continue;
             };
-            let cert_pem = std::fs::read(resolve_h3_path(cert_path, prefix))?;
+            let cert_pem = read_tls_file_bounded(&resolve_h3_path(cert_path, prefix))
+                .map_err(|e| Http3Error::InvalidTls(e.to_string()))?;
             let key_pem: Zeroizing<Vec<u8>> =
                 read_private_key_zeroizing(&resolve_h3_path(key_secret.expose(), prefix))
                     .map_err(|e| Http3Error::InvalidTls(e.to_string()))?;
             let client_ca_pem = match &srv.ssl.client_certificate {
-                Some(ca_path) => Some(std::fs::read(resolve_h3_path(ca_path, prefix))?),
+                Some(ca_path) => Some(
+                    read_tls_file_bounded(&resolve_h3_path(ca_path, prefix))
+                        .map_err(|e| Http3Error::InvalidTls(e.to_string()))?,
+                ),
                 None => None,
             };
             let verify_policy = srv.ssl.verify_client.as_deref().unwrap_or("off");
@@ -1718,10 +1738,22 @@ fn parse_http1_response(
         .next()
         .ok_or_else(|| Http3Error::Backend("empty HTTP/1.1 status line".to_owned()))?;
     let mut status_parts = status_line.split_whitespace();
-    let _proto = status_parts.next();
+    let proto = status_parts
+        .next()
+        .ok_or_else(|| Http3Error::Backend("missing HTTP/1.1 protocol version".to_owned()))?;
+    if !matches!(proto, "HTTP/1.0" | "HTTP/1.1") {
+        return Err(Http3Error::Backend(
+            "unsupported HTTP response version".to_owned(),
+        ));
+    }
     let code_str = status_parts
         .next()
         .ok_or_else(|| Http3Error::Backend("missing HTTP/1.1 status code".to_owned()))?;
+    if code_str.len() != 3 || !code_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(Http3Error::Backend(
+            "malformed HTTP/1.1 status code".to_owned(),
+        ));
+    }
     let code: u16 = code_str
         .parse()
         .map_err(|_| Http3Error::Backend(format!("invalid HTTP/1.1 status '{code_str}'")))?;
@@ -1737,17 +1769,53 @@ fn parse_http1_response(
             continue;
         }
         let Some((name_raw, val_raw)) = line.split_once(':') else {
-            continue;
+            return Err(Http3Error::Backend(
+                "malformed HTTP/1.1 response header".to_owned(),
+            ));
         };
-        let lower_name = name_raw.trim().to_ascii_lowercase();
-        let val_trimmed = val_raw.trim();
-        if lower_name == "transfer-encoding" && val_trimmed.to_ascii_lowercase().contains("chunked")
+        if name_raw.is_empty()
+            || !name_raw
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
         {
+            return Err(Http3Error::Backend(
+                "invalid HTTP/1.1 response header name".to_owned(),
+            ));
+        }
+        let lower_name = name_raw.to_ascii_lowercase();
+        let val_trimmed = val_raw.trim_matches([' ', '\t']);
+        if val_trimmed
+            .bytes()
+            .any(|b| (b < 0x20 && b != b'\t') || b == 0x7f)
+        {
+            return Err(Http3Error::Backend(
+                "invalid HTTP/1.1 response header value".to_owned(),
+            ));
+        }
+        if lower_name == "transfer-encoding" {
+            if is_chunked || !val_trimmed.eq_ignore_ascii_case("chunked") {
+                return Err(Http3Error::Backend(
+                    "unsupported or duplicate HTTP/1.1 Transfer-Encoding".to_owned(),
+                ));
+            }
             is_chunked = true;
             continue;
         }
         if lower_name == "content-length" {
-            content_length = val_trimmed.parse::<usize>().ok();
+            if val_trimmed.is_empty() || !val_trimmed.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(Http3Error::Backend(
+                    "invalid HTTP/1.1 Content-Length".to_owned(),
+                ));
+            }
+            let parsed = val_trimmed
+                .parse::<usize>()
+                .map_err(|_| Http3Error::Backend("invalid HTTP/1.1 Content-Length".to_owned()))?;
+            if content_length.is_some() {
+                return Err(Http3Error::Backend(
+                    "duplicate HTTP/1.1 Content-Length headers".to_owned(),
+                ));
+            }
+            content_length = Some(parsed);
         }
         if is_hop_by_hop_header(&lower_name) {
             continue;
@@ -1760,14 +1828,30 @@ fn parse_http1_response(
         }
     }
 
+    if is_chunked && content_length.is_some() {
+        return Err(Http3Error::Backend(
+            "conflicting HTTP/1.1 response framing".to_owned(),
+        ));
+    }
+
     let body = if is_head || status == StatusCode::NO_CONTENT || status == StatusCode::NOT_MODIFIED
     {
         Bytes::new()
     } else if is_chunked {
         decode_http1_chunked(body_raw, max_body_bytes)?
     } else if let Some(len) = content_length {
-        Bytes::copy_from_slice(body_raw.get(..len.min(body_raw.len())).unwrap_or(&[]))
+        if len > max_body_bytes || body_raw.len() != len {
+            return Err(Http3Error::Backend(
+                "HTTP/1.1 response body length mismatch or limit exceeded".to_owned(),
+            ));
+        }
+        Bytes::copy_from_slice(body_raw)
     } else {
+        if body_raw.len() > max_body_bytes {
+            return Err(Http3Error::Backend(
+                "HTTP/1.1 response body exceeded size limit".to_owned(),
+            ));
+        }
         Bytes::copy_from_slice(body_raw)
     };
 
@@ -1793,9 +1877,41 @@ fn decode_http1_chunked(mut input: &[u8], max_body_bytes: usize) -> Result<Bytes
             .get(crlf + 2..)
             .ok_or_else(|| Http3Error::Backend("truncated chunked line".to_owned()))?;
         if chunk_len == 0 {
-            if input.starts_with(b"\r\n") || input.windows(4).any(|w| w == b"\r\n\r\n") {
-                saw_terminator = true;
+            let trailer_end = if input.starts_with(b"\r\n") {
+                Some(2)
+            } else {
+                find_header_terminator(input).map(|end| end + 4)
+            };
+            let Some(trailer_end) = trailer_end else {
+                return Err(Http3Error::Backend(
+                    "malformed chunked trailer terminator".to_owned(),
+                ));
+            };
+            if input.get(trailer_end..) != Some(&[][..]) {
+                return Err(Http3Error::Backend(
+                    "bytes after chunked response terminator".to_owned(),
+                ));
             }
+            if trailer_end > 2 {
+                let trailers = input.get(..trailer_end - 4).unwrap_or_default();
+                let Ok(trailers) = std::str::from_utf8(trailers) else {
+                    return Err(Http3Error::Backend("invalid chunked trailers".to_owned()));
+                };
+                for line in trailers.split("\r\n") {
+                    let Some((name, value)) = line.split_once(':') else {
+                        return Err(Http3Error::Backend("malformed chunked trailer".to_owned()));
+                    };
+                    if name.is_empty()
+                        || !name
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+                        || value.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f)
+                    {
+                        return Err(Http3Error::Backend("invalid chunked trailer".to_owned()));
+                    }
+                }
+            }
+            saw_terminator = true;
             break;
         }
         if out.len().saturating_add(chunk_len) > max_body_bytes {
@@ -2442,6 +2558,13 @@ struct BoundQuicListener {
     local_addr: SocketAddr,
 }
 
+#[derive(Clone)]
+struct H3Admission {
+    max_body_bytes: usize,
+    active_requests: Arc<Semaphore>,
+    active_connections: Arc<Semaphore>,
+}
+
 /// Pingora [`Service`] serving HTTP/3 over QUIC (`quinn` + `rustls`, ALPN `h3`).
 pub struct Http3Service {
     name: String,
@@ -2518,10 +2641,11 @@ impl Http3Service {
         self.cert_store.store(Arc::new(next));
     }
 
-    /// Configures maximum HTTP/3 request body size per stream.
+    /// Configures maximum HTTP/3 request body size per stream, capped by the 128 MiB aggregate
+    /// body-buffer budget so concurrent streams remain bounded.
     #[must_use]
     pub fn with_max_body_bytes(mut self, max_body_bytes: usize) -> Self {
-        self.max_body_bytes = max_body_bytes.max(1);
+        self.max_body_bytes = max_body_bytes.clamp(1, MAX_H3_BUFFERED_BODY_BYTES);
         self
     }
 
@@ -2540,6 +2664,11 @@ impl Http3Service {
             .map_err(|e| Http3Error::InvalidTls(format!("QUIC crypto init failed: {e}")))?;
         let mut server_cfg = quinn::ServerConfig::with_crypto(Arc::new(quic_crypto));
         let mut transport = quinn::TransportConfig::default();
+        transport.max_concurrent_bidi_streams(quinn::VarInt::from_u32(
+            u32::try_from(MAX_H3_CONCURRENT_REQUESTS).unwrap_or(16),
+        ));
+        transport
+            .max_concurrent_uni_streams(quinn::VarInt::from_u32(MAX_H3_UNI_STREAMS_PER_CONNECTION));
         transport.keep_alive_interval(Some(Duration::from_secs(15)));
         server_cfg.transport_config(Arc::new(transport));
         Ok(server_cfg)
@@ -2595,12 +2724,17 @@ impl Service for Http3Service {
 
         let endpoints = std::mem::take(&mut self.prebound);
         let mut handles = Vec::with_capacity(endpoints.len());
+        let (max_body_bytes, max_concurrent_requests) = h3_request_limits(self.max_body_bytes);
+        let admission = H3Admission {
+            max_body_bytes,
+            active_requests: Arc::new(Semaphore::new(max_concurrent_requests)),
+            active_connections: Arc::new(Semaphore::new(MAX_H3_ACTIVE_CONNECTIONS)),
+        };
 
         for bound in endpoints {
             let backend = Arc::clone(&self.backend);
             let cert_store = Arc::clone(&self.cert_store);
             let max_field_section_size = self.max_field_section_size;
-            let max_body_bytes = self.max_body_bytes;
             let sd = shutdown.clone();
             handles.push(tokio::spawn(run_quic_endpoint(
                 bound.endpoint,
@@ -2608,7 +2742,7 @@ impl Service for Http3Service {
                 cert_store,
                 backend,
                 max_field_section_size,
-                max_body_bytes,
+                admission.clone(),
                 sd,
             )));
         }
@@ -2635,7 +2769,7 @@ async fn run_quic_endpoint(
     cert_store: Arc<ArcSwap<Http3CertStore>>,
     backend: Arc<dyn Http3BackendHandler>,
     max_field_section_size: u64,
-    max_body_bytes: usize,
+    admission: H3Admission,
     mut shutdown: ShutdownWatch,
 ) {
     let server_port = local_addr.port();
@@ -2651,8 +2785,17 @@ async fn run_quic_endpoint(
                 };
                 let backend_c = Arc::clone(&backend);
                 let store_c = Arc::clone(&cert_store);
+                let connection_permit = match admission.active_connections.clone().try_acquire_owned() {
+                    Ok(permit) => permit,
+                    Err(_) => {
+                        incoming.refuse();
+                        continue;
+                    }
+                };
+                let admission_c = admission.clone();
                 let sd = shutdown.clone();
                 tokio::spawn(async move {
+                    let _connection_permit = connection_permit;
                     match incoming.await {
                         Ok(conn) => {
                             handle_h3_connection(
@@ -2661,7 +2804,7 @@ async fn run_quic_endpoint(
                                 store_c,
                                 backend_c,
                                 max_field_section_size,
-                                max_body_bytes,
+                                admission_c,
                                 sd,
                             )
                             .await;
@@ -2684,7 +2827,7 @@ async fn handle_h3_connection(
     cert_store: Arc<ArcSwap<Http3CertStore>>,
     backend: Arc<dyn Http3BackendHandler>,
     max_field_section_size: u64,
-    max_body_bytes: usize,
+    admission: H3Admission,
     mut shutdown: ShutdownWatch,
 ) {
     let peer_addr = conn.remote_address();
@@ -2797,6 +2940,17 @@ async fn handle_h3_connection(
             bi = conn.accept_bi() => {
                 match bi {
                     Ok((send, recv)) => {
+                        let request_permit = match admission.active_requests.clone().try_acquire_owned() {
+                            Ok(permit) => permit,
+                            Err(_) => {
+                                let code = quinn::VarInt::from_u32(H3_EXCESSIVE_LOAD);
+                                let mut send = send;
+                                let mut recv = recv;
+                                let _ = send.reset(code);
+                                let _ = recv.stop(code);
+                                continue;
+                            }
+                        };
                         let b = Arc::clone(&backend);
                         let sni = server_name.clone();
                         let mtls = mtls_meta.clone();
@@ -2806,9 +2960,15 @@ async fn handle_h3_connection(
                             server_name: sni,
                             mtls_meta: mtls,
                             max_field_section_size,
-                            max_body_bytes,
+                            max_body_bytes: admission.max_body_bytes,
                         };
-                        tokio::spawn(handle_h3_request_stream(send, recv, stream_ctx, b));
+                        tokio::spawn(handle_h3_request_stream(
+                            send,
+                            recv,
+                            stream_ctx,
+                            b,
+                            request_permit,
+                        ));
                     }
                     Err(_) => break,
                 }
@@ -3015,6 +3175,7 @@ async fn handle_h3_request_stream(
     mut recv: quinn::RecvStream,
     stream_ctx: H3StreamCtx,
     backend: Arc<dyn Http3BackendHandler>,
+    _request_permit: tokio::sync::OwnedSemaphorePermit,
 ) {
     let peer_addr = stream_ctx.peer_addr;
     let max_field_section_size = stream_ctx.max_field_section_size;
@@ -3330,24 +3491,25 @@ async fn write_h3_response(
     resp: &Http3Response,
     is_head: bool,
 ) -> Result<(), Http3Error> {
+    let (content_length, send_body) = validate_h3_response(resp, is_head)?;
     let status_str = resp.status.as_u16().to_string();
     let mut header_pairs: Vec<(&str, String)> = Vec::with_capacity(resp.headers.len() + 2);
     header_pairs.push((":status", status_str));
 
-    let mut has_content_length = false;
     for (name, value) in &resp.headers {
         let lower = name.as_str();
         if is_hop_by_hop_header(lower) {
             continue;
         }
-        if lower == "content-length" {
-            has_content_length = true;
-        }
         if let Ok(val_str) = value.to_str() {
             header_pairs.push((lower, val_str.to_owned()));
         }
     }
-    if !has_content_length && !resp.body.is_empty() {
+    if resp.status == StatusCode::RESET_CONTENT {
+        if content_length.is_none() {
+            header_pairs.push(("content-length", "0".to_owned()));
+        }
+    } else if content_length.is_none() && (send_body || (is_head && !resp.body.is_empty())) {
         header_pairs.push(("content-length", resp.body.len().to_string()));
     }
 
@@ -3359,7 +3521,7 @@ async fn write_h3_response(
         .await
         .map_err(|e| Http3Error::Frame(e.to_string()))?;
 
-    if !is_head && !resp.body.is_empty() {
+    if send_body {
         let data_frame = encode_h3_frame(H3_FRAME_DATA, &resp.body)?;
         send.write_all(&data_frame)
             .await
@@ -3371,6 +3533,62 @@ async fn write_h3_response(
     Ok(())
 }
 
+fn validate_h3_response(
+    resp: &Http3Response,
+    is_head: bool,
+) -> Result<(Option<u64>, bool), Http3Error> {
+    if resp.status.is_informational() {
+        return Err(Http3Error::Backend(
+            "informational status cannot be serialized as a final HTTP/3 response".to_owned(),
+        ));
+    }
+
+    let mut content_length = None;
+    for value in resp.headers.get_all(http::header::CONTENT_LENGTH) {
+        let raw = value
+            .to_str()
+            .map_err(|_| Http3Error::Backend("invalid HTTP/3 Content-Length".to_owned()))?;
+        if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(Http3Error::Backend(
+                "invalid HTTP/3 Content-Length".to_owned(),
+            ));
+        }
+        let parsed = raw
+            .parse::<u64>()
+            .map_err(|_| Http3Error::Backend("HTTP/3 Content-Length overflow".to_owned()))?;
+        if content_length.replace(parsed).is_some() {
+            return Err(Http3Error::Backend(
+                "duplicate HTTP/3 Content-Length".to_owned(),
+            ));
+        }
+    }
+
+    if resp.status == StatusCode::NO_CONTENT && content_length.is_some() {
+        return Err(Http3Error::Backend(
+            "204 response must not include Content-Length".to_owned(),
+        ));
+    }
+    if resp.status == StatusCode::RESET_CONTENT && content_length.is_some_and(|len| len != 0) {
+        return Err(Http3Error::Backend(
+            "205 response Content-Length must be zero".to_owned(),
+        ));
+    }
+
+    let body_is_suppressed = is_head
+        || resp.status == StatusCode::NO_CONTENT
+        || resp.status == StatusCode::RESET_CONTENT
+        || resp.status == StatusCode::NOT_MODIFIED;
+    if !body_is_suppressed
+        && content_length.is_some_and(|len| u64::try_from(resp.body.len()) != Ok(len))
+    {
+        return Err(Http3Error::Backend(
+            "HTTP/3 response body length does not match Content-Length".to_owned(),
+        ));
+    }
+
+    Ok((content_length, !body_is_suppressed && !resp.body.is_empty()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3378,6 +3596,104 @@ mod tests {
     use tokio::sync::watch;
 
     type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
+
+    #[test]
+    fn http3_global_request_admission_bounds_body_memory() {
+        assert_eq!(
+            h3_request_limits(DEFAULT_H3_MAX_BODY_BYTES),
+            (DEFAULT_H3_MAX_BODY_BYTES, 8)
+        );
+        assert_eq!(h3_request_limits(1), (1, MAX_H3_CONCURRENT_REQUESTS));
+        assert_eq!(
+            h3_request_limits(usize::MAX),
+            (MAX_H3_BUFFERED_BODY_BYTES, 1)
+        );
+    }
+
+    #[test]
+    fn http3_response_framing_matches_status_and_content_length() {
+        let mut valid = Http3Response {
+            status: StatusCode::OK,
+            headers: HeaderMap::new(),
+            body: Bytes::from_static(b"abc"),
+        };
+        valid
+            .headers
+            .insert(http::header::CONTENT_LENGTH, HeaderValue::from_static("3"));
+        assert!(matches!(
+            validate_h3_response(&valid, false),
+            Ok((Some(3), true))
+        ));
+
+        valid
+            .headers
+            .insert(http::header::CONTENT_LENGTH, HeaderValue::from_static("2"));
+        assert!(validate_h3_response(&valid, false).is_err());
+
+        let mut duplicate = Http3Response {
+            status: StatusCode::OK,
+            headers: HeaderMap::new(),
+            body: Bytes::from_static(b"abc"),
+        };
+        duplicate
+            .headers
+            .append(http::header::CONTENT_LENGTH, HeaderValue::from_static("3"));
+        duplicate
+            .headers
+            .append(http::header::CONTENT_LENGTH, HeaderValue::from_static("3"));
+        assert!(validate_h3_response(&duplicate, false).is_err());
+
+        let no_content = Http3Response {
+            status: StatusCode::NO_CONTENT,
+            headers: HeaderMap::new(),
+            body: Bytes::from_static(b"must not be sent"),
+        };
+        assert!(matches!(
+            validate_h3_response(&no_content, false),
+            Ok((None, false))
+        ));
+
+        let not_modified = Http3Response {
+            status: StatusCode::NOT_MODIFIED,
+            headers: HeaderMap::new(),
+            body: Bytes::from_static(b"must not be sent"),
+        };
+        assert!(matches!(
+            validate_h3_response(&not_modified, false),
+            Ok((None, false))
+        ));
+    }
+
+    #[test]
+    fn http1_backend_response_framing_is_strict() {
+        let parse = |raw: &[u8]| parse_http1_response(raw, false, 16);
+        assert!(parse(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc").is_ok());
+        assert!(parse(b"HTTP/1.1 200 OK\r\nContent-Length: +3\r\n\r\nabc").is_err());
+        assert!(parse(b"HTTP/1.1 0200 OK\r\nContent-Length: 3\r\n\r\nabc").is_err());
+        assert!(parse(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nabc").is_err());
+        assert!(
+            parse(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nContent-Length: 4\r\n\r\nabc").is_err()
+        );
+        assert!(parse(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n").is_err());
+        assert!(parse(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: xchunked\r\n\r\n0\r\n\r\n").is_err());
+        assert!(
+            parse(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n")
+                .is_ok()
+        );
+        assert!(parse(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3;ext=yes\r\nabc\r\n0\r\nX-Trailer: ok\r\n\r\n").is_ok());
+        assert!(
+            parse(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n invalid: yes\r\n\r\n"
+            )
+            .is_err()
+        );
+        assert!(
+            parse(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\nextra"
+            )
+            .is_err()
+        );
+    }
 
     struct EchoH3Backend;
 

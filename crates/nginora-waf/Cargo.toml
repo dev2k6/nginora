@@ -23,6 +23,7 @@ md-5.workspace = true
 hmac.workspace = true
 ipnet.workspace = true
 nginora-config.workspace = true
+nix.workspace = true
 openssl.workspace = true
 pingora-limits.workspace = true
 regex.workspace = true

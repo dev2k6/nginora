@@ -75,13 +75,11 @@ impl ClusterReplayCache {
                 "replayed cluster sync request rejected",
             ));
         }
-        if guard.len() >= MAX_CLUSTER_REPLAY_ENTRIES
-            && let Some(oldest_key) = guard
-                .iter()
-                .min_by_key(|(_, seen_ts)| **seen_ts)
-                .map(|(k, _)| k.clone())
-        {
-            guard.remove(&oldest_key);
+        if guard.len() >= MAX_CLUSTER_REPLAY_ENTRIES {
+            return Err(AdminError::rate_limited(
+                "cluster replay protection is at capacity; retry after the replay window",
+                window_secs.max(1),
+            ));
         }
         guard.insert(key, ts_secs);
         Ok(())
@@ -1144,6 +1142,33 @@ mod tests {
                 CLUSTER_REPLAY_WINDOW_SECS,
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn replay_cache_saturation_never_evicts_live_nonce() {
+        let cache = ClusterReplayCache::new();
+        for idx in 0..MAX_CLUSTER_REPLAY_ENTRIES {
+            assert!(
+                cache
+                    .check_and_record(format!("nonce-{idx}"), 100, 100, 60)
+                    .is_ok()
+            );
+        }
+        assert!(
+            cache
+                .check_and_record("nonce-overflow".to_owned(), 100, 100, 60)
+                .is_err()
+        );
+        assert!(
+            cache
+                .check_and_record("nonce-0".to_owned(), 100, 100, 60)
+                .is_err()
+        );
+        assert!(
+            cache
+                .check_and_record("nonce-after-expiry".to_owned(), 100, 161, 60)
+                .is_ok()
         );
     }
 }

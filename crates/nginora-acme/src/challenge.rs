@@ -30,6 +30,10 @@ pub const ID_PE_ACME_IDENTIFIER_OID: &[u64] = &[1, 3, 6, 1, 5, 5, 7, 1, 31];
 
 /// Maximum accepted length for an RFC 8555 HTTP-01 challenge token.
 const MAX_ACME_TOKEN_LEN: usize = 256;
+/// Maximum simultaneous HTTP-01 authorizations retained by one process.
+pub const MAX_HTTP01_CHALLENGES: usize = 4_096;
+/// Maximum key-authorization payload retained per challenge.
+const MAX_HTTP01_KEY_AUTH_BYTES: usize = 4_096;
 
 /// Validates that `token` conforms strictly to RFC 8555 §8.3 base64url characters (`[A-Za-z0-9_-]+`).
 ///
@@ -83,13 +87,40 @@ impl Http01ChallengeMap {
 
     /// Publishes an active `(token, key_authorization)` pair atomically via copy-on-write [`ArcSwap::rcu`].
     pub fn insert(&self, token: impl Into<String>, key_authorization: impl AsRef<str>) {
+        let _ = self.try_insert(token, key_authorization);
+    }
+
+    /// Inserts a challenge if its token, key authorization, and aggregate capacity are valid.
+    pub fn try_insert(
+        &self,
+        token: impl Into<String>,
+        key_authorization: impl AsRef<str>,
+    ) -> Result<(), &'static str> {
         let token_str = token.into();
-        let auth_arc: Arc<str> = Arc::from(key_authorization.as_ref());
+        let key_authorization = key_authorization.as_ref();
+        if !is_valid_acme_token(&token_str) {
+            return Err("invalid HTTP-01 challenge token");
+        }
+        if key_authorization.is_empty() || key_authorization.len() > MAX_HTTP01_KEY_AUTH_BYTES {
+            return Err("HTTP-01 key authorization is empty or oversized");
+        }
+        let auth_arc: Arc<str> = Arc::from(key_authorization);
+        let mut inserted = false;
         self.inner.rcu(|current| {
+            inserted = false;
+            if !current.contains_key(&token_str) && current.len() >= MAX_HTTP01_CHALLENGES {
+                return (**current).clone();
+            }
             let mut next = (**current).clone();
             next.insert(token_str.clone(), Arc::clone(&auth_arc));
+            inserted = true;
             next
         });
+        if inserted {
+            Ok(())
+        } else {
+            Err("HTTP-01 challenge capacity reached")
+        }
     }
 
     /// Removes a completed or expired challenge `token` atomically.

@@ -12,6 +12,7 @@
 //!   `spawn_blocking`), executing per-request cleanly in memory without blocking Tokio workers.
 
 use std::collections::BTreeMap;
+use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -197,10 +198,44 @@ impl WasmFilterPlugin {
         config_json: Option<String>,
     ) -> Result<Self, WasmError> {
         let path_ref = path.as_ref();
-        let bytes = std::fs::read(path_ref).map_err(|err| WasmError::Io {
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(nix::libc::O_NONBLOCK | nix::libc::O_CLOEXEC);
+        }
+        let file = options.open(path_ref).map_err(|err| WasmError::Io {
             path: path_ref.display().to_string(),
             message: err.to_string(),
         })?;
+        let metadata = file.metadata().map_err(|err| WasmError::Io {
+            path: path_ref.display().to_string(),
+            message: err.to_string(),
+        })?;
+        if !metadata.is_file() {
+            return Err(WasmError::Io {
+                path: path_ref.display().to_string(),
+                message: "WebAssembly module path is not a regular file".to_owned(),
+            });
+        }
+        if metadata.len() > MAX_WASM_MODULE_BYTES as u64 {
+            return Err(WasmError::InvalidModule(format!(
+                "module exceeds maximum size of {MAX_WASM_MODULE_BYTES} bytes"
+            )));
+        }
+        let mut bytes = Vec::with_capacity(usize::try_from(metadata.len()).unwrap_or(0));
+        file.take((MAX_WASM_MODULE_BYTES as u64).saturating_add(1))
+            .read_to_end(&mut bytes)
+            .map_err(|err| WasmError::Io {
+                path: path_ref.display().to_string(),
+                message: err.to_string(),
+            })?;
+        if bytes.len() > MAX_WASM_MODULE_BYTES {
+            return Err(WasmError::InvalidModule(format!(
+                "module exceeds maximum size of {MAX_WASM_MODULE_BYTES} bytes"
+            )));
+        }
         Self::from_bytes(&bytes, config_json)
     }
 
@@ -3453,6 +3488,27 @@ mod tests {
             WasmFilterPlugin::from_bytes(&b.build(), None),
             Err(WasmError::InvalidModule(_))
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wasm_file_loader_rejects_fifo_without_blocking() -> Result<(), Box<dyn std::error::Error>> {
+        use std::time::Duration;
+        let dir = std::env::temp_dir().join(format!(
+            "nginora-wasm-fifo-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir)?;
+        let fifo = dir.join("module.wasm");
+        nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::from_bits_truncate(0o600))?;
+        let started = std::time::Instant::now();
+        assert!(WasmFilterPlugin::from_file_blocking(&fifo, None).is_err());
+        assert!(started.elapsed() < Duration::from_secs(1));
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
     }
 
     #[test]

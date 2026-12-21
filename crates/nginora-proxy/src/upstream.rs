@@ -12,8 +12,8 @@ use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use crossbeam_utils::CachePadded;
 use hickory_resolver::TokioResolver;
-use hickory_resolver::config::{NameServerConfigGroup, ResolverConfig, ResolverOpts};
-use hickory_resolver::name_server::TokioConnectionProvider;
+use hickory_resolver::config::{NameServerConfig, ResolverConfig, ResolverOpts};
+use hickory_resolver::net::runtime::TokioRuntimeProvider;
 use ipnet::IpNet;
 use nginora_config::{
     DnsResolverConfig, DynamicUpstreamServer, HealthCheckConfig, HealthCheckType, LbAlgorithm,
@@ -541,16 +541,25 @@ impl PeerSet {
 
         let mut inet_to_primary = BTreeMap::new();
         let ketama_ring = if build_ketama {
-            let mut buckets = Vec::new();
-            for (idx, peer) in primaries.iter().enumerate() {
-                if let Some(inet) = peer.inet_addr
-                    && peer.admin_state == ServerOverrideState::Active
-                {
-                    inet_to_primary.entry(inet).or_insert(idx);
-                    buckets.push(KetamaBucket::new(inet, peer.weight.max(1)));
+            let total_weight = primaries.iter().fold(0_u64, |total, peer| {
+                total.saturating_add(u64::from(peer.weight.max(1)))
+            });
+            if total_weight > nginora_config::MAX_CONSISTENT_HASH_TOTAL_WEIGHT {
+                // Snapshot compilation rejects this configuration. Keep this public constructor
+                // panic-free if called directly with an unvalidated config.
+                None
+            } else {
+                let mut buckets = Vec::new();
+                for (idx, peer) in primaries.iter().enumerate() {
+                    if let Some(inet) = peer.inet_addr
+                        && peer.admin_state == ServerOverrideState::Active
+                    {
+                        inet_to_primary.entry(inet).or_insert(idx);
+                        buckets.push(KetamaBucket::new(inet, peer.weight.max(1)));
+                    }
                 }
+                (!buckets.is_empty()).then(|| KetamaContinuum::new(&buckets))
             }
-            (!buckets.is_empty()).then(|| KetamaContinuum::new(&buckets))
         } else {
             None
         };
@@ -2125,7 +2134,7 @@ pub const MAX_DNS_CACHE_ENTRIES: usize = 4_096;
 /// Async non-blocking DNS resolver supporting custom nameservers, TTL clamping, stale-on-error,
 /// bounded RCU cache capacity, and `upstream_deny_cidrs` SSRF enforcement.
 pub struct AsyncDnsResolver {
-    resolver: TokioResolver,
+    resolver: Option<TokioResolver>,
     min_ttl: Duration,
     max_ttl: Duration,
     fixed_ttl: Option<Duration>,
@@ -2156,33 +2165,14 @@ impl AsyncDnsResolver {
             .max(Duration::from_millis(100));
         opts.timeout = timeout;
 
-        let resolver_cfg = if let Some(dns_cfg) = cfg
-            && !dns_cfg.servers.is_empty()
-        {
-            let mut ips = Vec::new();
-            let mut custom_port = 53_u16;
-            for srv in &dns_cfg.servers {
-                if let Ok(sa) = srv.parse::<InetSocketAddr>() {
-                    ips.push(sa.ip());
-                    custom_port = sa.port();
-                } else if let Ok(ip) = srv.parse::<IpAddr>() {
-                    ips.push(ip);
-                }
-            }
-            if ips.is_empty() {
-                ResolverConfig::default()
-            } else {
-                let ns_group = NameServerConfigGroup::from_ips_clear(&ips, custom_port, true);
-                ResolverConfig::from_parts(None, Vec::new(), ns_group)
-            }
-        } else {
-            ResolverConfig::default()
-        };
+        let resolver_cfg = cfg.map_or_else(ResolverConfig::default, |dns_cfg| {
+            resolver_config_from_servers(&dns_cfg.servers)
+        });
 
         let mut builder =
-            TokioResolver::builder_with_config(resolver_cfg, TokioConnectionProvider::default());
+            TokioResolver::builder_with_config(resolver_cfg, TokioRuntimeProvider::default());
         *builder.options_mut() = opts;
-        let resolver = builder.build();
+        let resolver = builder.build().ok();
 
         Self {
             resolver,
@@ -2253,7 +2243,10 @@ impl AsyncDnsResolver {
             }
         }
 
-        match tokio::time::timeout(self.timeout, self.resolver.lookup_ip(host)).await {
+        let Some(resolver) = self.resolver.as_ref() else {
+            return self.stale_or_err(host, "DNS resolver initialization failed", deny_cidrs);
+        };
+        match tokio::time::timeout(self.timeout, resolver.lookup_ip(host)).await {
             Ok(Ok(lookup)) => {
                 let ips: Vec<IpAddr> = lookup.iter().collect();
                 if ips.is_empty() {
@@ -2303,6 +2296,31 @@ impl AsyncDnsResolver {
             host: host.to_owned(),
             message: reason.to_owned(),
         })
+    }
+}
+
+fn resolver_config_from_servers(servers: &[String]) -> ResolverConfig {
+    let name_servers: Vec<NameServerConfig> = servers
+        .iter()
+        .filter_map(|server| {
+            let (ip, port) = if let Ok(addr) = server.parse::<InetSocketAddr>() {
+                (addr.ip(), addr.port())
+            } else if let Ok(ip) = server.parse::<IpAddr>() {
+                (ip, 53)
+            } else {
+                return None;
+            };
+            let mut config = NameServerConfig::udp_and_tcp(ip);
+            for connection in &mut config.connections {
+                connection.port = port;
+            }
+            Some(config)
+        })
+        .collect();
+    if name_servers.is_empty() {
+        ResolverConfig::default()
+    } else {
+        ResolverConfig::from_name_servers(name_servers)
     }
 }
 
@@ -2422,6 +2440,60 @@ mod tests {
     use super::*;
     use nginora_config::DurationSpec;
     use tokio::net::TcpListener;
+
+    #[test]
+    fn consistent_hash_oversized_weight_does_not_panic() {
+        let cfg = UpstreamConfig {
+            name: "oversized".to_owned(),
+            lb: LbAlgorithm::Hash {
+                key: "$request_uri".to_owned(),
+                consistent: true,
+            },
+            servers: vec![UpstreamServerConfig {
+                addr: "127.0.0.1:9000".to_owned(),
+                weight: u32::MAX,
+                ..UpstreamServerConfig::default()
+            }],
+            ..UpstreamConfig::default()
+        };
+        let pool =
+            UpstreamPool::from_config(&cfg, &RuntimeOverlay::default(), false, Instant::now());
+        assert!(pool.peer_set.load().ketama_ring.is_none());
+    }
+
+    #[test]
+    fn resolver_config_preserves_each_nameserver_port() {
+        let config = resolver_config_from_servers(&[
+            "192.0.2.1:5353".to_owned(),
+            "2001:db8::1".to_owned(),
+            "invalid".to_owned(),
+            "[2001:db8::2]:5354".to_owned(),
+        ]);
+        let ports: Vec<(IpAddr, u16)> = config
+            .name_servers()
+            .iter()
+            .filter_map(|server| {
+                server
+                    .connections
+                    .first()
+                    .map(|connection| (server.ip, connection.port))
+            })
+            .collect();
+        assert_eq!(
+            ports,
+            vec![
+                (IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 5353),
+                (
+                    IpAddr::V6(std::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1)),
+                    53,
+                ),
+                (
+                    IpAddr::V6(std::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 2)),
+                    5354,
+                ),
+            ]
+        );
+    }
 
     #[test]
     fn dns_refresh_preserves_overlay_server_overrides_and_dynamic_servers() {
